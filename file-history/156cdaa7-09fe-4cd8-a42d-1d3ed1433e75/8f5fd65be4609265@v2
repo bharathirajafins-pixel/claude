@@ -1,0 +1,275 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2026, Your Company and contributors
+# For license information, please see license.txt
+
+"""Direct (server-to-server) Net Banking flow.
+
+The customer picks a bank in the Frappe UI, we call Plural's seamless
+payments endpoint with a bank_code, and Plural returns a redirect_url that
+takes the customer straight to that bank's auth page. After authentication
+the bank/Plural redirects back to handle_callback below, and the Plural
+webhook (handled in payment_link.handle_webhook) finalizes the source doc.
+"""
+
+from __future__ import unicode_literals
+
+import frappe
+from frappe import _
+from frappe.utils import flt, get_datetime, get_url, cint
+
+
+@frappe.whitelist()
+def initiate_netbanking_payment(doctype, docname, bank_code):
+	"""Start a Net Banking payment.
+
+	Returns {success, redirect_url, transaction_id} so the caller can
+	send the customer to the bank's auth page.
+	"""
+	from pinelabs_fin.api import services
+	from pinelabs_fin.api import payment_link
+	from pinelabs_fin.api.pinelabs_client import get_pinelabs_client
+
+	context = services.evaluate_pinelabs_context(doctype, docname)
+	if not context.get("can_trigger"):
+		return {"success": False, "error": context.get("reason")}
+
+	config = services.get_payable_doctype_config(doctype) or {}
+	if cint(config.get("allow_direct_netbanking")) != 1:
+		return {"success": False, "error": _("Direct Net Banking is not enabled for {0}.").format(doctype)}
+
+	bank = _resolve_bank(bank_code)
+	if not bank:
+		return {"success": False, "error": _("Unknown or inactive bank code: {0}").format(bank_code)}
+
+	doc = frappe.get_doc(doctype, docname)
+	amount = context["payable_amount"]
+	customer_details = payment_link._get_customer_details(doc)
+
+	payload = _build_netbanking_payload(
+		docname=docname,
+		amount=amount,
+		bank_code=bank.name,
+		customer_details=customer_details,
+	)
+
+	client = get_pinelabs_client()
+	response = client.create_netbanking_payment(payload)
+
+	if not response.get("success"):
+		return {"success": False, "error": response.get("error", _("Failed to initiate Net Banking payment"))}
+
+	_upsert_netbanking_log(doc, response, amount, bank.name)
+	_save_netbanking_state_to_doc(doc, response)
+
+	return {
+		"success": True,
+		"redirect_url": response.get("redirect_url"),
+		"transaction_id": response.get("transaction_id"),
+		"message": _("Net Banking payment initiated. Redirecting to bank."),
+	}
+
+
+@frappe.whitelist(allow_guest=True)
+def handle_callback(transaction_id=None, merchant_order_reference=None, status=None, **_extra):
+	"""Land here after the bank/Plural redirect.
+
+	The query string typically carries transaction_id and/or merchant ref.
+	We refresh status from Plural (webhook is the source of truth, but the
+	customer is mid-redirect so we want a fresh read), then bounce them
+	back to the source document with a status param the form JS can read.
+	"""
+	from pinelabs_fin.api.pinelabs_client import get_pinelabs_client
+
+	merchant_ref = merchant_order_reference or transaction_id
+	log_name = None
+	if merchant_order_reference:
+		log_name = frappe.db.get_value("Pinelabs Netbanking Log", {"merchant_ref": merchant_order_reference}, "name")
+	if not log_name and transaction_id:
+		log_name = frappe.db.get_value(
+			"Pinelabs Netbanking Log", {"pine_transaction_id": transaction_id}, "name"
+		)
+
+	target_url = "/app"
+	if log_name:
+		log = frappe.get_doc("Pinelabs Netbanking Log", log_name)
+		if transaction_id:
+			client = get_pinelabs_client()
+			result = client.get_netbanking_status(transaction_id)
+			if result.get("success"):
+				_apply_status(log, result.get("data") or {}, source="callback")
+
+		if log.source_doctype and log.source_docname:
+			target_url = f"/app/{log.source_doctype.replace(' ', '-').lower()}/{log.source_docname}?pinelabs_status={log.status or 'Pending'}"
+	elif merchant_ref:
+		target_url = f"/app?pinelabs_status=unknown&ref={merchant_ref}"
+
+	frappe.local.response["type"] = "redirect"
+	frappe.local.response["location"] = target_url
+
+
+def apply_webhook_update(log, payload, event_type=None):
+	"""Entry point used by payment_link.handle_webhook when the matched log
+	is a Pinelabs Netbanking Log.
+	"""
+	_apply_status(log, payload or {}, event_type=event_type, source="webhook")
+
+
+def _resolve_bank(bank_code):
+	if not bank_code:
+		return None
+	if not frappe.db.exists("Pinelabs Bank", bank_code):
+		return None
+	bank = frappe.get_doc("Pinelabs Bank", bank_code)
+	if not cint(bank.is_active):
+		return None
+	return bank
+
+
+def _build_netbanking_payload(docname, amount, bank_code, customer_details):
+	"""Plural seamless payment payload (Net Banking).
+
+	Field names follow the published Pine Labs reference; if the merchant
+	account uses a slightly different schema (e.g. payment_method casing),
+	override via site_config or adjust here.
+	"""
+	amount_in_paisa = int(round(flt(amount) * 100))
+	callback_url = get_url(
+		"/api/method/pinelabs_fin.api.endpoints.netbanking_callback"
+	)
+
+	return {
+		"merchant_order_reference": docname,
+		"amount": {"value": amount_in_paisa, "currency": "INR"},
+		"description": f"Net Banking payment for {docname}",
+		"customer": {
+			"email_id": customer_details.get("email_id"),
+			"first_name": customer_details.get("first_name"),
+			"mobile_number": customer_details.get("mobile_number"),
+			"country_code": customer_details.get("country_code"),
+		},
+		"payment_option": {
+			"payment_method": "NETBANKING",
+			"netbanking_details": {"bank_code": bank_code},
+		},
+		"callback_url": callback_url,
+	}
+
+
+def _upsert_netbanking_log(doc, response, amount, bank_code):
+	"""Create or refresh the netbanking log row for this document."""
+	existing_name = frappe.db.get_value(
+		"Pinelabs Netbanking Log", {"merchant_ref": doc.name}, "name"
+	)
+
+	values = {
+		"pine_transaction_id": response.get("transaction_id"),
+		"bank_code": bank_code,
+		"redirect_url": response.get("redirect_url"),
+		"status": "Pending",
+		"amount": amount,
+		"source_doctype": doc.doctype,
+		"source_docname": doc.name,
+		"customer_mobile": doc.get("contact_mobile") or doc.get("mobile_no"),
+		"customer_email": doc.get("contact_email") or doc.get("email_id"),
+	}
+
+	if existing_name:
+		log = frappe.get_doc("Pinelabs Netbanking Log", existing_name)
+		log.db_set(values, update_modified=True, notify=False)
+		log.db_set("completed_at", None, update_modified=False, notify=False)
+		log.db_set("webhook_payload", None, update_modified=False, notify=False)
+		frappe.db.commit()
+		return log.name
+
+	values.update({
+		"doctype": "Pinelabs Netbanking Log",
+		"merchant_ref": doc.name,
+		"created_at": get_datetime(),
+	})
+	log = frappe.get_doc(values)
+	log.insert(ignore_permissions=True)
+	frappe.db.commit()
+	return log.name
+
+
+def _save_netbanking_state_to_doc(doc, response):
+	"""Store the redirect URL and a Pending status on the source doc.
+
+	Reuses the same custom fields the Pay-by-Link flow writes to
+	(pinelabs_payment_link_url / pinelabs_payment_status), so the form
+	UI can show a unified payment-state widget.
+	"""
+	updates = {}
+	if hasattr(doc, "pinelabs_payment_link_url"):
+		updates["pinelabs_payment_link_url"] = response.get("redirect_url")
+	if hasattr(doc, "pinelabs_order_id"):
+		updates["pinelabs_order_id"] = response.get("transaction_id")
+	if hasattr(doc, "pinelabs_payment_status"):
+		updates["pinelabs_payment_status"] = "Pending"
+	if updates:
+		doc.db_set(updates, update_modified=True, notify=True)
+
+
+def _apply_status(log, data, event_type=None, source="webhook"):
+	"""Resolve a Plural status / event_type into a Netbanking Log state.
+
+	No-ops when the log is already in a terminal state matching the event.
+	"""
+	import json
+
+	status = (data.get("status") or "").upper()
+
+	is_paid = status in ("PROCESSED", "SUCCESS", "PAID", "CAPTURED") or event_type == "ORDER_PROCESSED"
+	is_failed = status in ("CANCELLED", "FAILURE", "FAILED") or event_type in (
+		"PAYMENT_FAILED", "ORDER_CANCELLED", "ORDER_FAILED"
+	)
+
+	current = (log.status or "").strip()
+	if (is_paid and current == "Paid") or (is_failed and current == "Failed"):
+		try:
+			log.db_set("webhook_payload", json.dumps(data, indent=2), update_modified=False, notify=False)
+		except Exception:
+			pass
+		return
+
+	if is_paid:
+		log.db_set({
+			"status": "Paid",
+			"completed_at": get_datetime(),
+			"webhook_payload": json.dumps(data, indent=2),
+		}, update_modified=True, notify=False)
+		_set_source_status(log.source_doctype, log.source_docname, "Paid")
+
+		from pinelabs_fin.api.host_adapter import get_host_adapter
+		adapter = get_host_adapter()
+		adapter.finalize_transaction(log)
+		return
+
+	if is_failed:
+		log.db_set({
+			"status": "Failed",
+			"webhook_payload": json.dumps(data, indent=2),
+		}, update_modified=True, notify=False)
+		_set_source_status(log.source_doctype, log.source_docname, "Failed")
+		return
+
+	# Unknown / still pending — record the payload, leave status alone.
+	try:
+		log.db_set("webhook_payload", json.dumps(data, indent=2), update_modified=False, notify=False)
+	except Exception:
+		pass
+
+
+def _set_source_status(source_doctype, source_docname, value):
+	"""Mirror payment_link._set_source_status — guarded write of pinelabs_payment_status."""
+	if not (source_doctype and source_docname):
+		return
+	if not frappe.db.exists(source_doctype, source_docname):
+		return
+	try:
+		meta = frappe.get_meta(source_doctype)
+	except Exception:
+		return
+	if not meta.get_field("pinelabs_payment_status"):
+		return
+	frappe.db.set_value(source_doctype, source_docname, "pinelabs_payment_status", value)

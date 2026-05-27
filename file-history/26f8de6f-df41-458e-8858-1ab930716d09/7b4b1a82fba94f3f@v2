@@ -1,0 +1,198 @@
+[Home](../README.md) > [Developer Guide](./developer-guide.md)
+
+# Developer Guide
+
+> **🔧 Developer:** This page documents the internal architecture. End users don't need to read it.
+
+## App file tree (annotated)
+
+```
+pinelabs_fin/
+├── hooks.py                       # Frappe lifecycle wiring: app metadata,
+│                                  # scheduler_events, app_include_js.
+├── modules.txt                    # Just "Pinelabs Fin".
+├── patches.txt                    # Lists migration patches in order.
+│
+├── api/                           # HTTP / orchestration layer.
+│   ├── transaction.py             # State machine + Payment Entry creation.
+│   │                              # The only path that creates PEs.
+│   ├── terminal.py                # Pay-on-Machine orchestration.
+│   ├── plural.py                  # Pay-by-Link + Quick NB orchestration.
+│   ├── pinelabs_client.py         # Pine Labs Cloud (terminal) HTTP client.
+│   ├── plural_client.py           # Plural HTTP client (OAuth + REST).
+│   ├── webhook.py                 # Plural webhook handler.
+│   ├── customer_contact.py        # Customer email/mobile resolver.
+│   ├── config.py                  # Test Plural Connection endpoint.
+│   └── test_phase1.py             # Test suite.
+│
+├── pinelabs_fin/doctype/          # Doctype definitions (JSON + controllers).
+│   ├── pinelabs_settings/         # The Single — all config.
+│   ├── pinelabs_machine_config/   # Child of Settings.machines.
+│   ├── pinelabs_machine_mapping/  # Child of Settings.machine_mappings.
+│   ├── pinelabs_payable_doctype/  # Child of Settings.payable_doctypes.
+│   ├── pinelabs_api_endpoints/    # Child of Settings.api_endpoints.
+│   └── pinelabs_transaction/      # Standalone transaction record.
+│
+├── patches/                       # Migration scripts.
+│   ├── install_pinelabs_modes.py            # Seed 4 Modes of Payment + 4 fields.
+│   ├── migrate_machine_warehouse_to_mapping.py # Phase 2 migration.
+│   └── redesign_plural_settings_fields.py   # Plural Settings field rename.
+│
+├── public/js/
+│   └── pinelabs_buttons.js        # Global JS — injects the two buttons.
+│
+└── templates/                     # (Empty — no templates yet.)
+```
+
+## Module responsibilities
+
+### `api/transaction.py` — state machine + PE creation
+
+The only module that mutates Pinelabs Transaction status. Every status change must take a row lock via `_lock_and_reload(name)`. Public helpers:
+
+- `create_transaction(...)` — insert in INITIATED state.
+- `mark_pending(name, **fields)` — INITIATED → PENDING.
+- `mark_success(name, payment_id, **fields)` — → SUCCESS, side-effect: create Payment Entry.
+- `mark_failed(name, error_message, **fields)` — → FAILED.
+- `mark_cancelled(name, reason)` — → CANCELLED.
+- `_create_payment_entry_idempotent(transaction)` — the PE creator. Three idempotency guards (status, link, reference_no).
+- `_apply_mapped_finalization(transaction, config)` — alternative finalization for doctypes with `finalize_via_payment_entry = 0`.
+
+> **⚠️ Warning:** Don't `frappe.db.set_value("Pinelabs Transaction", ..., "status", ...)` directly. Always go through this module so the lock is taken and the PE side-effects fire.
+
+### `api/terminal.py` — Pay-on-Machine orchestration
+
+- `initiate_terminal_payment(reference_doctype, reference_name, mode_of_payment)` — whitelisted. Resolves the machine, creates the transaction, calls `UploadBilledTransaction`.
+- `check_terminal_status(transaction_name)` — whitelisted. Foreground poll calls this every 3 s.
+- `cancel_terminal_payment(transaction_name, reason)` — whitelisted. Calls Pine Labs cancel API + flips status.
+- `reconcile_pending_terminal_payments()` — cron entry point.
+
+### `api/plural.py` — Pay-by-Link + Quick NB
+
+- `initiate_payment_link(reference_doctype, reference_name, flow)` — whitelisted. Creates the transaction, resolves customer contact, calls Plural `/payment-links`.
+- `refresh_payment_link_status(transaction)` — used by both the **Refresh Status** button and the cron.
+- `handle_quick_nb_callback(...)` — whitelisted. Handles the Quick NB return URL.
+- `reconcile_pending_plural_payments()` — cron entry point.
+
+### `api/pinelabs_client.py` — Pine Labs Cloud HTTP client
+
+Wraps the three terminal endpoints:
+
+- `POST /API/CloudBasedIntegration/V1/UploadBilledTransaction`
+- `POST /API/CloudBasedIntegration/V1/GetCloudBasedTxnStatus`
+- `POST /API/CloudBasedIntegration/V1/CancelTransaction`
+
+Loads machine credentials, resolves the active API endpoint from `Pinelabs Settings.api_endpoints`, formats payloads.
+
+> **🔧 Developer:** TLS verification is currently hard-coded `verify=False` in this client (`pinelabs_client.py:293`) because Pine Labs UAT serves self-signed certs. For production, consider gating this on environment. Not a current marketplace blocker because the client connects to a known Pine Labs host, not arbitrary URLs.
+
+### `api/plural_client.py` — Plural HTTP client
+
+- OAuth2 bearer token fetch (`POST /api/pay/v1/access-token`) with in-memory cache, TTL capped at 3500 s (Plural tokens expire at 3600 s; cap leaves 100 s of safety margin).
+- Payment link create (`POST /api/pay/v1/payment-links`).
+- Payment link status (`GET /api/pay/v1/payment-links/merchant/{merchant_ref}`).
+- Seamless transaction create for Quick NB.
+
+> **📝 Note:** The published Pine Labs docs use singular `paymentlink` (no hyphen). The current code uses `/payment-links` to match the local simulator. **Verify against the real Plural environment before going live**, and update the path if Plural rejects with 404.
+
+### `api/webhook.py` — Plural webhook handler
+
+`@frappe.whitelist(allow_guest=True)` — public guest endpoint. HMAC validation, transaction lookup, event classification, dispatch to `mark_success` / `mark_failed`. Full HTTP response code table: [docs/webhooks.md](webhooks.md).
+
+### `api/customer_contact.py` — resolver
+
+`resolve_customer_contact(reference_doctype, reference_name)` walks the priority chain documented in [docs/payment-links.md](payment-links.md#customer-contact-resolution). Returns `(email, mobile, trace)`. The trace is human-readable and shown to the cashier on failure.
+
+Whitelisted helpers (used by the Settings form JS to populate cascading dropdowns):
+
+- `get_doctype_field_options(doctype, fieldname)` — for the "Field in Linked DocType" autocomplete.
+
+### `api/config.py` — Settings form helpers
+
+- `test_plural_connection()` — whitelisted; powers the "Test Plural Connection" button. Calls Plural OAuth and returns success/failure.
+
+## Logging strategy
+
+Two channels for Pay-by-Link diagnostics:
+
+1. **`print(...)`** — captured by bench-start's honcho-prefixed output (`web.1` for web requests, `worker.1` for cron). This is the **primary** debug channel.
+2. **`frappe.logger("pinelabs_paybylink", file_count=5).info(...)`** — intended for `~/<bench>/logs/pinelabs_paybylink.log`. **Unreliable** — Frappe's named-logger handler routing depends on bench config; the file is sometimes created (0 bytes) but never written. Trust the bench-start terminal first.
+
+Twelve labelled log blocks document every Pay-by-Link call. See `PINELABS_FIN_GUIDE.txt` §13 for the full label list.
+
+## Simulator for local development
+
+A standalone simulator at `~/pinelab/pinelab_simulator` emulates Pine Labs Cloud + Plural on `http://127.0.0.1:5000`. Point the app at it:
+
+```bash
+bench --site <site> set-config pine_plural_base_url "http://127.0.0.1:5000"
+```
+
+The simulator's hosted pay page (`http://127.0.0.1:5000/sim/pay-link/<link_id>`) lets you click Pay or Fail manually, which triggers the webhook back to your app.
+
+> **⚠️ Warning:** The simulator defaults its webhook URL to a *wrong* path (`/api/method/pinelabs_fin.api.payment_link.handle_webhook` — note the old `payment_link` module name). Override at startup:
+>
+> ```bash
+> export WEBHOOK_CALLBACK_URL=http://127.0.0.1:8006/api/method/pinelabs_fin.api.webhook.handle_webhook
+> ```
+
+## How to add a new payment mode
+
+Modes of Payment drive what shows in the Pay-on-Machine dialog. To add a new one (e.g. EMI):
+
+1. Create a Mode of Payment record manually (or via a patch). Set:
+   - `enabled = 1`
+   - `pinelabs_enabled = 1`
+   - `pinelabs_flow_type = "Terminal"` or `"Plural"` or `"Both"`
+   - For Terminal: `pinelabs_terminal_code = <the Pine Labs code>` (1=Card, 11=UPI, others per Pine Labs docs)
+   - For Plural: `pinelabs_plural_method = "EMI"` (or whatever string Plural expects)
+2. The dialog query in `pinelabs_buttons.js` already filters by `pinelabs_enabled=1`. No JS change needed.
+
+## How to extend to a new DocType
+
+For Sales Invoice / POS Invoice / Payment Request — already supported, just add a Payable Documents row.
+
+For a custom doctype:
+
+1. Pinelabs Settings → Payable Documents → Add Row.
+2. `doctype_name = "Your Custom Doctype"`.
+3. `amount_field = "your_total_field"` (Currency/Float/Int).
+4. **If you want a Payment Entry created**: leave `finalize_via_payment_entry = 1`. **Note**: `get_payment_entry` only knows Sales Invoice / POS Invoice / Payment Request; for any other doctype, `transaction.py` will `frappe.throw`. Either contribute a patch that extends `get_payment_entry` (upstream ERPNext) or use the next option.
+5. **If you want a status field updated instead**: untick `finalize_via_payment_entry`, set `status_field` + `paid_status_value`. The app updates the source doc and (if `paid_status_value = "Submitted"`) submits it on success.
+
+## Testing strategy
+
+Tests in [pinelabs_fin/api/test_phase1.py](../pinelabs_fin/api/test_phase1.py). Test classes:
+
+- `TestTransactionStateMachine` — state transitions, locking, idempotency rules.
+- `TestTerminalInitiate` — terminal flow happy / failure paths.
+- `TestPaymentEntryGuards` — duplicate PE prevention.
+- `TestRouting` — machine resolution by context.
+
+Run the full suite:
+
+```bash
+bench --site <site> run-tests --app pinelabs_fin
+```
+
+Run a single module / test:
+
+```bash
+bench --site <site> run-tests --app pinelabs_fin --module pinelabs_fin.api.test_phase1
+bench --site <site> run-tests --app pinelabs_fin --test test_initial_status_is_initiated
+```
+
+> **📝 Note:** As of the last run, 6 tests fail because `setUp` fixtures rely on a Sales Invoice that doesn't survive `frappe.db.rollback()` between methods. The fix pattern is already used in `TestRouting` (per-test setup instead of `setUpClass`). Tracked in [MARKETPLACE_PLAN.md](../MARKETPLACE_PLAN.md).
+
+## Coding conventions
+
+- **Indent with tabs** in Python (`pyproject.toml` ruff config sets `indent-style = "tab"`).
+- Line length limit 110.
+- No comments explaining *what* — only *why*, and only when non-obvious.
+- Pinelabs Transaction is the single source of truth for payment state — don't add per-flow log doctypes.
+
+## Next steps
+
+- → [docs/api-reference.md](api-reference.md) — whitelisted endpoints
+- → [docs/security.md](security.md) — HMAC and secret handling
+- → [docs/marketplace-readiness.md](marketplace-readiness.md) — the compliance checklist

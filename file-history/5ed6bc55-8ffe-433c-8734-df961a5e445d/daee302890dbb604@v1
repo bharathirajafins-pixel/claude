@@ -1,0 +1,107 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Architecture
+
+```
+┌────────────────────┐    http://localhost:5000    ┌────────────────────┐
+│ ERPNext / Frappe   │◄───────────────────────────►│ Flask Backend      │
+│ (connector)        │  POST /api/payment          │ (server/app.py)    │
+└────────────────────┘                             └────────────────────┘
+                                                           │
+                                                           ▼
+                                                    ┌─────────────┐
+                                                    │ Web UI      │
+                                                    │ (ui/index)  │
+                                                    └─────────────┘
+```
+
+**Key modules:**
+- `server/app.py` - Flask routes and request handling. Core logic lives in functions, not classes.
+- `server/outcome_engine.py` - Decides payment outcomes based on mode (`manual`, `card_rules`, `random`)
+- `server/response_builder.py` - Formats JSON responses to match Pine Labs API specs
+- `server/config.py` - Tunable parameters (delays, weights, IDs)
+- `server/models.py` - `Transaction` dataclass shared by cloud and Plural flows
+- `server/simulator.py` - Plural payment resolution and webhook dispatch
+- `frappe_integration/pinelab_connector.py` - Client wrapper for ERPNext integration
+
+## Common commands
+
+```bash
+# Start simulator (from server directory)
+cd pinelab_simulator/server
+python app.py
+
+# Run all integration tests
+cd pinelab_simulator/frappe_integration
+python test_integration.py
+
+# Run single test function
+python -c "from test_integration import test_legacy_payment; print(test_legacy_payment())"
+
+# Check status and configuration
+curl http://localhost:5000/api/status
+
+# Reset simulator state
+curl -X POST http://localhost:5000/api/reset
+
+# Update configuration at runtime
+curl -X POST http://localhost:5000/api/config \
+  -H "Content-Type: application/json" \
+  -d '{"outcome_mode": "card_rules", "manual_outcome": "success"}'
+```
+
+## API endpoints
+
+**Legacy flow (single-shot):**
+- `POST /api/payment` - Process payment, return immediate result
+
+**Cloud integration flow:**
+- `POST /API/CloudBasedIntegration/V1/UploadBilledTransaction` - Create transaction, get PTRN
+- `POST /API/CloudBasedIntegration/V1/GetCloudBasedTxnStatus` - Poll status until complete
+- `POST /API/CloudBasedIntegration/V1/CancelTransaction` - Cancel pending transaction
+
+**Plural API (newer flow with redirect pages):**
+- `POST /api/pay/v1/orders/<order_id>/payments` - Create payment, get redirect URL
+- `GET /api/pay/v1/orders/<order_id>/payments/<payment_id>` - Check status
+- `POST /api/pay/v1/payment-links` - Create payment link
+- `GET /api/pay/v1/payment-links/<link_id>` - Check link status
+- `GET /api/pay/v1/emi-plans` - EMI plans lookup
+- `GET /api/pay/v1/payment-methods/netbanking` - Bank list
+
+**Utility endpoints:**
+- `GET /api/status` - Configuration and counters
+- `GET /api/ui-state` - Terminal state for web UI
+- `GET /api/transactions` - Recent transaction history
+- `POST /api/transactions/<ptrn>/resolve` - Resolve pending transaction (manual mode)
+- `POST /api/reset` - Clear all state
+- `GET /api/integration-config` - Machine config for ERPNext doctypes
+
+## Outcome modes
+
+| Mode | Behavior |
+|------|----------|
+| `manual` | All payments use `MANUAL_OUTCOME` (default: `success`) |
+| `card_rules` | Last 4 digits of card number determine outcome (0001-0008) |
+| `random` | Weighted random distribution per `RANDOM_WEIGHTS` |
+
+**Card test numbers (card_rules mode):**
+- `...0001`, `...0007`, `...0008` → success
+- `...0002` → declined (INSUFFICIENT FUNDS)
+- `...0004` → declined (DO NOT HONOUR)
+- `...0005` → declined (INVALID CARD)
+- `...0006` → declined (EXCEEDS LIMIT)
+- `...0003` → timeout
+
+**UPI test VPAs (card_rules mode):**
+- `success@upi`, `success@okaxis` → success
+- `fail@upi` → declined
+- `timeout@upi` → timeout
+
+## Development patterns
+
+- `terminal_state` in `app.py` drives the UI; all updates go through `set_terminal_state()`
+- Thread safety via `lock` around shared state (`transaction_log`, `cloud_transactions`)
+- New Plural payments reuse the `Transaction` model—extend fields as needed
+- Response format: legacy uses `build()`, cloud uses `build_cloud_*()`, Plural uses `build_plural_status_response()`

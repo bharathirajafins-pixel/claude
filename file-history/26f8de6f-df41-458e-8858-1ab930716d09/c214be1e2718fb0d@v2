@@ -1,0 +1,120 @@
+[Home](../README.md) > [Configuration](./configuration.md)
+
+# Configuration
+
+Six steps. All configuration lives in **Pinelabs Settings** (a Frappe Single — one record, accessed by name).
+
+## Step 1 — Open Pinelabs Settings
+
+In the desk: **Awesome Bar → "Pinelabs Settings"**. Tick **Enabled**. Save.
+
+![Pinelabs Settings basic toggle](assets/screenshots/01-settings-basic.png)
+*Caption: The master Enabled toggle is the global kill-switch. Untick it to hide all buttons app-wide.*
+
+## Step 2 — Add at least one machine
+
+Pinelabs Settings → **Machines** child table. Add a row per physical Pine Labs Cloud terminal you operate.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| machine_name | Data | ✅ | — | Human-friendly label (e.g. "Front counter") |
+| client_id | Data | ✅ | — | From your Pine Labs Cloud onboarding email |
+| security_token | Password | ✅ | — | From onboarding email; stored encrypted |
+| merchant_id | Data | ✅ | — | From onboarding email |
+| store_id | Data | ✅ | — | From onboarding email |
+| terminal_id | Data | ✅ | — | From onboarding email; matches the physical device |
+| device_number | Data | ❌ | "" | Optional |
+| enabled | Check | ❌ | 1 | Untick to take a machine offline |
+| is_default | Check | ❌ | 0 | Exactly one machine must have this set |
+| auto_cancel_duration_in_minutes | Int | ❌ | (uses global) | Per-machine override of the global default |
+
+> **⚠️ Warning:** Exactly one row may have `is_default = 1`. Pinelabs Settings validation rejects saves with zero or multiple defaults.
+
+![Machines child table](assets/screenshots/05-machines.png)
+*Caption: Mark one machine as Is Default. Routing falls back to this row when no mapping matches.*
+
+## Step 3 — Choose a routing mode
+
+Pinelabs Settings → **Terminal Routing Mode**:
+
+- **Single Machine** — every terminal payment goes to the `is_default` row. Simplest.
+- **Mapping** — consults the **Machine Mappings** child table by context (user / warehouse / company / POS profile). Falls back to `is_default` when no mapping matches.
+
+Full priority chain documented in [docs/machine-routing.md](machine-routing.md).
+
+## Step 4 — Configure Plural API
+
+Pinelabs Settings → **Plural API Configuration**.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| enable_payment_links | Check | ❌ | 0 | Master switch for the "Send Payment Link" button |
+| plural_client_id | Data | ✅ when enabled | — | From your Plural dashboard |
+| plural_client_secret | Password | ✅ when enabled | — | From Plural dashboard; stored encrypted |
+| payment_link_webhook_secret | Password | ✅ when enabled | — | Used to verify the `X-Verify` HMAC header. **Minimum 16 characters.** |
+| plural_base_url | Data | ❌ | auto-fills sandbox | Sandbox: `https://pluraluat.v2.pinepg.in` · Production: `https://api.pluralpay.in` · Local simulator: `http://127.0.0.1:5000` |
+| payment_link_expiry_minutes | Int | ❌ | 1440 (24 h) | Must be > 0 |
+| last_sync | Datetime | ❌ | (auto) | Read-only — set by the webhook handler |
+
+> **⚠️ Warning:** Webhook Secret must match the value you configure in the Plural dashboard exactly. The handler is **fail-closed** — if the secret is unset or the HMAC doesn't match, every webhook returns HTTP 401 and the transaction stays PENDING.
+
+> **✅ Tip:** After saving credentials, click the **Test Plural Connection** button (added by the Settings form JS). It calls the Plural OAuth endpoint and confirms your credentials produce a valid token before you go live.
+
+![Plural API configuration](assets/screenshots/06-plural-api.png)
+*Caption: Set `plural_base_url` to the sandbox URL for testing, the production URL for live.*
+
+> **📝 Note:** The site_config key `pine_plural_base_url` overrides the Settings field when the field is blank. Useful for pointing a developer site at a local simulator without touching production data.
+
+## Step 5 — Add Payable Documents
+
+Pinelabs Settings → **Payable Documents** child table. Add one row per ERPNext doctype that should show the payment buttons.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| doctype_name | Link → DocType | ✅ | — | Source doctype (e.g. Sales Invoice). Payment Entry is **not** allowed here. |
+| is_enabled | Check | ❌ | 1 | Master toggle for the row |
+| show_on_docstatus | Select | ✅ | `"1"` | `"0"` (Draft) / `"1"` (Submitted) / `"0,1"` (both). Cancelled is always excluded. |
+| enable_pay_on_machine | Check | ❌ | 1 | Show/hide the "Pay on Machine" button on this doctype |
+| enable_send_payment_link | Check | ❌ | 1 | Show/hide the "Send Payment Link" button on this doctype |
+| amount_field | Autocomplete | ✅ | — | Field on the source doc holding the payable amount (e.g. `outstanding_amount`, `grand_total`) |
+| finalize_via_payment_entry | Check | ❌ | 1 | If 0, the app updates `status_field` on the source instead of creating a PE |
+| status_field | Autocomplete | conditional | — | Required when `finalize_via_payment_entry = 0` |
+| paid_status_value | Data | conditional | — | Value written to `status_field` on success (e.g. `Paid`) |
+| link_payment_entry_field | Autocomplete | ❌ | — | Optional field on source doc to store the Pinelabs Transaction id |
+| mobile_fetch_from / mobile_* | Various | ❌ | — | Customer Contact Field Mapping — mobile path |
+| email_fetch_from / email_* | Various | ❌ | — | Customer Contact Field Mapping — email path |
+
+The Customer Contact Field Mapping is how the Pay-by-Link flow finds the customer's mobile and email. See [docs/payment-links.md](payment-links.md#customer-contact-resolution) for the resolver details.
+
+![Payable Documents](assets/screenshots/07-payable-documents.png)
+*Caption: Per-row toggles let you show only one button on a doctype, or restrict to Draft / Submitted independently.*
+
+## Step 6 — Register the Plural webhook URL
+
+In your **Plural dashboard**, configure the webhook endpoint:
+
+- **URL**: `https://<your-erpnext-host>/api/method/pinelabs_fin.api.webhook.handle_webhook`
+- **Method**: `POST`
+- **Header**: `X-Verify` = HMAC-SHA256 of the raw request body, signed with your Webhook Secret, lower-case hex
+- **Secret**: must match `payment_link_webhook_secret` from Step 4
+
+> **⚠️ Warning:** Test against the sandbox first. The HMAC is computed over the **raw** request body, not a re-serialized JSON dict — any middleware that rewrites the body will break verification.
+
+> **✅ Tip:** Whitelist Pine Labs' webhook IPs on your firewall if you have one. Pine Labs publishes the IP list in their integration portal; updating this list is their responsibility, not yours.
+
+## Optional: Technical section
+
+Pinelabs Settings → **Technical** sits between Machine Mappings and Plural API Configuration. Two fields:
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| api_endpoints | Child table | — | Override Pine Labs Cloud (terminal) API URLs per environment. One row must be marked `is_active`. |
+| auto_cancel_duration_minutes | Int | 3 | Default minutes after which a stuck terminal transaction auto-cancels. Per-machine override available on the Machine Config row. |
+
+> **📝 Note:** The previously-shipped `verify_ssl` and `debug_mode` toggles were removed. Verify SSL was never flipped off in production and only affected Plural; Debug Mode was never read by any code path. Outbound HTTPS now always validates certificates (terminal client excepted — see [docs/security.md](security.md)).
+
+## Next steps
+
+- → [docs/terminal-payments.md](terminal-payments.md) — take your first terminal payment
+- → [docs/payment-links.md](payment-links.md) — send your first payment link
+- → [docs/troubleshooting.md](troubleshooting.md) — what to do when something doesn't fire

@@ -1,0 +1,119 @@
+[Home](../README.md) > [Security](./security.md)
+
+# Security
+
+## Webhook HMAC validation
+
+The Plural webhook endpoint is `allow_guest=True` — there's no Frappe session auth. Authenticity rests entirely on the HMAC signature in the `X-Verify` header.
+
+```
+X-Verify = hex(HMAC-SHA256(raw_request_body, webhook_secret))
+```
+
+### Why the raw body matters
+
+Any byte-level modification to the request body — whitespace normalization, key reordering during JSON parse + re-serialize, or character-encoding change — produces a different HMAC. The handler computes the HMAC over the **raw** `request.data` bytes, before Frappe parses the JSON.
+
+> **⚠️ Warning:** Do **not** introduce a custom `before_request` hook that rewrites the request body. Doing so will silently break webhook verification. Any custom middleware must preserve `request.data` byte-for-byte.
+
+### Constant-time comparison
+
+The signature comparison uses `hmac.compare_digest`, which is constant-time relative to the inputs. This defends against timing side-channels — an attacker can't probe one character at a time and time the response to guess the secret. Don't change to `==` for "simplicity"; the timing attack on `==` for HMAC comparison is well-documented.
+
+## Webhook secret requirements
+
+| Requirement | Why |
+|---|---|
+| **Minimum 16 characters** | Below 16 chars the secret is brute-forceable with modest hardware. Settings validation rejects shorter values. |
+| **Random, not derived** | Don't generate from `merchant_id` or any other knowable value. Use `openssl rand -hex 32` or equivalent. |
+| **Stored encrypted** | The Settings field is a `Password` type — Frappe encrypts it at rest with the site key. Reads from Python via `doc.get_password("payment_link_webhook_secret")`. |
+| **Identical on both sides** | The Plural dashboard secret and `Pinelabs Settings → Webhook Secret` must match byte-for-byte. |
+
+## OAuth token handling
+
+The Plural OAuth bearer token (`POST /api/pay/v1/access-token`) is cached in-memory for **at most 3500 seconds** (100s safety margin before Plural's stated 3600s expiry).
+
+### What's logged about tokens
+
+- **Logged**: the fact a token was fetched, the response HTTP code, the time-to-expiry.
+- **NOT logged**: the bearer token itself, the refresh token, or the client secret.
+
+> **⚠️ Warning:** Don't change the logger code to dump the full Plural response body unconditionally — the body contains the bearer token. The current logging redacts the token. If you add a new log line, audit it for credential leakage.
+
+### Token cache busting
+
+`pinelabs_fin/pinelabs_fin/doctype/pinelabs_settings/pinelabs_settings.py:on_update` busts the cached token whenever `plural_client_id`, `plural_client_secret`, or `plural_base_url` change. This ensures rotating credentials takes effect immediately — the next API call fetches a fresh token against the new identity.
+
+> **🔧 Developer:** If you add a new credential field that affects OAuth identity (e.g. a tenant id), extend the bust list in `on_update`.
+
+## Client secret storage
+
+All `Password` field types in this app (`security_token`, `plural_client_secret`, `payment_link_webhook_secret`) are encrypted by Frappe at rest using the per-site encryption key (`site_config.json` → `encryption_key`).
+
+Read in Python via `doc.get_password(fieldname)` — never `doc.fieldname`, which returns the stored ciphertext placeholder, not the cleartext.
+
+> **⚠️ Warning:** Do not commit `site_config.json` to source control. If the encryption key leaks, every Password field on that site is recoverable.
+
+## Pine Labs IP whitelisting
+
+If you operate behind a firewall, restrict the webhook endpoint to Pine Labs' published IPs. The IPs differ per environment (sandbox vs production) and Pine Labs updates them periodically — subscribe to their change announcements.
+
+Defence in depth:
+
+```
+firewall: drop unless from Pine Labs IPs
+   ↓
+Frappe: HMAC validation (primary auth)
+   ↓
+handler: idempotency guards
+```
+
+**HMAC is the primary auth.** IP whitelisting alone is insufficient because:
+
+- IP allowlists drift — Pine Labs adds an IP, you don't update, webhooks fail silently.
+- An attacker on a compromised host inside an allowlisted range could send forged webhooks.
+
+## Production vs. sandbox credential separation
+
+Pine Labs operates two environments:
+
+- **Sandbox**: `https://pluraluat.v2.pinepg.in` — for testing.
+- **Production**: `https://api.pluralpay.in` — for real money.
+
+The credentials are **not interchangeable**. A common failure mode is configuring production credentials but pointing `plural_base_url` at the sandbox URL (or vice versa) — the result is consistent 401s from OAuth.
+
+> **✅ Tip:** Keep two distinct ERPNext sites (`payment-uat.example.com` and `payment.example.com`) with separate credentials. Don't toggle a single site between environments — credential confusion is the leading cause of post-go-live outages.
+
+## What to do if the webhook secret is compromised
+
+1. **Rotate immediately**. Generate a new secret (`openssl rand -hex 32`).
+2. Update `Pinelabs Settings → Webhook Secret`. Save.
+3. Update the same secret in the **Plural dashboard** webhook configuration. Save.
+4. There's a brief window (between updating one side and the other) where webhooks fail with HTTP 401. Affected transactions stay PENDING; the cron picks them up within 60 s once both sides are in sync.
+5. Audit recent `Pinelabs Transaction` records for entries you didn't expect — if any were created by a forged webhook, they'll have `request_payload` that doesn't match any cashier-initiated session.
+
+> **⚠️ Warning:** Don't just rotate one side. If the dashboard secret is rotated but Settings isn't, all genuine webhooks fail. If Settings is rotated but the dashboard isn't, an attacker still has the old secret.
+
+## What to do if a client secret is compromised
+
+Plural Client Secret rotation is a Pine Labs dashboard operation. Once rotated:
+
+1. Update `Pinelabs Settings → Plural Client Secret`. Save.
+2. The `on_update` hook busts the cached OAuth token. The next API call fetches a fresh token against the new secret.
+3. If you have any persistent OAuth tokens cached elsewhere (custom code), invalidate those too.
+
+## Audit trail
+
+Every Pinelabs Transaction stores:
+
+- `request_payload` — what was sent upstream.
+- `response_payload` — what came back, including webhook bodies.
+- `created_at`, `completed_at` — exact timestamps.
+- Frappe's built-in `creation`, `modified`, `owner`, `modified_by` — who/when.
+
+This is sufficient for forensic reconstruction of any payment. Don't expose these fields to non-System-Manager roles via custom permissions.
+
+## Next steps
+
+- → [docs/webhooks.md](webhooks.md) — webhook protocol details
+- → [docs/marketplace-readiness.md](marketplace-readiness.md) — broader compliance checklist

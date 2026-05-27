@@ -1,0 +1,424 @@
+# Claude Prompt: Full Pine Labs POS Simulator — All 8 Payment Modes
+
+---
+
+## CONTEXT
+
+You are implementing a **Pine Labs POS Simulator** — a Flask-based backend that simulates
+the Pine Labs Plural API and Cloud-Based Integration API for ERPNext/Frappe testing.
+
+The simulator already handles:
+- `CARD` (Credit / Debit) via Cloud-Based Integration endpoints
+- `UPI` (QR / Collect / Intent) via Cloud-Based Integration endpoints
+
+You must now **extend** the simulator to handle all 6 additional Pine Labs Plural payment
+modes listed below, while keeping the existing CARD and UPI flows intact.
+
+---
+
+## EXISTING SIMULATOR ARCHITECTURE
+
+```
+server/
+├── app.py              ← Flask app entry point, route registration
+├── config.py           ← Merchant ID, Store ID, Client ID, Terminal ID, ports, delays
+├── simulator.py        ← Core transaction engine (mode logic, outcome resolution)
+├── models.py           ← Transaction data structures
+└── requirements.txt    ← Flask, flask-cors, etc.
+
+ui/
+└── index.html          ← Standalone HTML/JS terminal UI for manual resolution
+
+frappe_integration/
+├── connector.py        ← Python class that wraps all API calls
+└── test_integration.py ← Integration test suite
+```
+
+### Existing Cloud-Based API endpoints (keep these unchanged):
+- `POST /API/CloudBasedIntegration/V1/UploadBilledTransaction`
+- `POST /API/CloudBasedIntegration/V1/GetCloudBasedTxnStatus`
+- `POST /API/CloudBasedIntegration/V1/CancelTransaction`
+
+### Existing simulator API endpoints (keep these unchanged):
+- `GET  /api/status`
+- `GET  /api/transactions`
+- `POST /api/config`
+- `POST /api/reset`
+- `GET  /api/integration-config`
+- `GET  /api/ui-state`
+- `POST /api/transactions/<ptrn>/resolve`
+
+---
+
+## SIMULATOR MODES (keep existing logic, extend it)
+
+The simulator supports three global modes controlled by `POST /api/config`:
+
+| Mode | Behavior |
+|------|----------|
+| `manual` | All transactions stay PENDING until resolved via UI or `/resolve` endpoint |
+| `card_rules` | Outcome determined by test card number (existing logic) |
+| `random` | Weighted random outcome per payment type |
+
+---
+
+## NEW FEATURES TO IMPLEMENT
+
+### 1. Six New Plural API Payment Endpoints
+
+Implement the following **Pine Labs Plural API v2** endpoints in `app.py`:
+
+#### A. Create/Initiate Order Payment
+```
+POST /api/pay/v1/orders/{order_id}/payments
+```
+Request body contains `payment_method` which is one of:
+`NETBANKING`, `WALLET`, `CARD` (with `emi_details`), `CARDLESS_EMI`, `BNPL`, `PAYMENT_LINK`
+
+Response: JSON with `redirect_url`, `order_id`, `transaction_id`, `status: "INITIATED"`
+
+#### B. Get Payment Status
+```
+GET /api/pay/v1/orders/{order_id}/payments/{payment_id}
+```
+Response: JSON with `status` (`PENDING`, `SUCCESS`, `FAILED`), `transaction_id`, `payment_method`
+
+#### C. EMI Plans Lookup
+```
+GET /api/pay/v1/emi-plans
+```
+Query param: `card_bin` (first 6 digits of card number)
+Response: JSON array of EMI plans with bank, tenure, interest rate
+
+#### D. Supported Net Banking Banks
+```
+GET /api/pay/v1/payment-methods/netbanking
+```
+Response: JSON list of `{bank_code, bank_name}` objects
+
+#### E. Create Payment Link
+```
+POST /api/pay/v1/payment-links
+```
+Response: JSON with `payment_link_url`, `payment_link_id`, `expiry`, `status: "ACTIVE"`
+
+#### F. Get Payment Link Status
+```
+GET /api/pay/v1/payment-links/{link_id}
+```
+Response: JSON with `status` (`ACTIVE`, `PAID`, `EXPIRED`, `CANCELLED`)
+
+#### G. Webhook Trigger (simulator-only, for testing)
+```
+POST /api/simulator/trigger-webhook
+```
+Body: `{ "order_id": "...", "outcome": "SUCCESS"|"FAILED"|"PENDING" }`
+This fires a simulated webhook to the configured Frappe callback URL.
+
+---
+
+### 2. Payment Method Routing Logic
+
+In `simulator.py`, add a method `resolve_plural_payment(payment_method, payment_option, mode)`:
+
+| payment_method | Resolution Key | Test Identifiers |
+|---------------|---------------|------------------|
+| `NETBANKING` | `bank_code` | `HDFC`, `ICICI`, `SBI`, `AXIS` → SUCCESS; `FAIL_BANK` → FAILED |
+| `WALLET` | `wallet_type` | `PAYTM`, `PHONEPE`, `AMAZON_PAY` → SUCCESS; `FAIL_WALLET` → FAILED |
+| `CARD` + EMI | `card_bin` | `411111` (HDFC) → SUCCESS; `411112` → FAILED |
+| `CARDLESS_EMI` | `customer_mobile` | ends in `0001`–`0004` → SUCCESS; `0099` → FAILED; `0000` → TIMEOUT |
+| `BNPL` | `customer_mobile` | ends in `0001`–`0004` → SUCCESS; `0099` → FAILED |
+| `PAYMENT_LINK` | link is always ACTIVE on creation; resolve via `/resolve` endpoint |
+
+In `manual` mode: all Plural API payments also stay PENDING until resolved via UI.
+
+---
+
+### 3. Simulated Redirect URLs
+
+For every payment method that returns a `redirect_url`, the simulator should return a
+**real, renderable URL** pointing to the simulator's own hosted redirect page:
+
+```
+http://127.0.0.1:5000/sim/redirect/{order_id}?method={PAYMENT_METHOD}
+```
+
+Implement `GET /sim/redirect/<order_id>` as a simple HTML page (served inline from Flask
+using `render_template_string`) that:
+- Shows the payment method name and amount
+- Has three buttons: **Approve**, **Decline**, **Timeout**
+- On click, POSTs to `/api/transactions/{order_id}/resolve` with the chosen outcome
+- Then displays a success/failure message simulating a bank or wallet response page
+
+This lets testers click through the redirect flow without a real bank portal.
+
+---
+
+### 4. Webhook Simulation
+
+Add `webhook_config` to `config.py`:
+```python
+WEBHOOK_CALLBACK_URL = "http://localhost:8000/api/method/pinelabs.webhook_handler"
+WEBHOOK_SECRET = "SIM_WEBHOOK_SECRET"
+WEBHOOK_ENABLED = True
+```
+
+When a transaction resolves to SUCCESS or FAILED (in any mode), the simulator should:
+1. Build a Pine Labs-format webhook payload
+2. POST it to `WEBHOOK_CALLBACK_URL` (non-blocking, in a thread)
+3. Log the attempt and response code in the transaction record
+
+Webhook payload format:
+```json
+{
+  "merchant_payment_reference": "<order_id>",
+  "payment_status": "SUCCESS",
+  "transaction_id": "<internal_txn_id>",
+  "payment_method": "NETBANKING",
+  "amount": { "value": 150000, "currency": "INR" },
+  "timestamp": "2024-01-01T12:00:00Z",
+  "signature": "<SHA256 HMAC of payload using WEBHOOK_SECRET>"
+}
+```
+
+Add a `POST /api/config` parameter `webhook_url` to update the callback URL at runtime.
+
+---
+
+### 5. EMI Plans Data
+
+Hardcode realistic EMI plan data in a new file `server/emi_data.py`:
+
+```python
+EMI_PLANS = {
+    "411111": [  # HDFC BIN
+        {"bank": "HDFC", "tenure_months": 3,  "interest_rate": 13.0},
+        {"bank": "HDFC", "tenure_months": 6,  "interest_rate": 13.0},
+        {"bank": "HDFC", "tenure_months": 12, "interest_rate": 14.0},
+    ],
+    "411112": [  # ICICI BIN
+        {"bank": "ICICI", "tenure_months": 3,  "interest_rate": 15.0},
+        {"bank": "ICICI", "tenure_months": 6,  "interest_rate": 15.0},
+    ],
+    "411113": [  # AXIS BIN
+        {"bank": "AXIS", "tenure_months": 6,  "interest_rate": 13.5},
+        {"bank": "AXIS", "tenure_months": 12, "interest_rate": 14.5},
+        {"bank": "AXIS", "tenure_months": 24, "interest_rate": 15.0},
+    ],
+    "DEFAULT": [
+        {"bank": "HDFC",  "tenure_months": 6,  "interest_rate": 13.0},
+        {"bank": "ICICI", "tenure_months": 6,  "interest_rate": 15.0},
+        {"bank": "AXIS",  "tenure_months": 6,  "interest_rate": 13.5},
+    ]
+}
+```
+
+The `GET /api/pay/v1/emi-plans?card_bin=XXXXXX` endpoint should:
+- Look up the first 6 digits in `EMI_PLANS`
+- Fall back to `DEFAULT` if not found
+- Return the list with computed monthly instalment amounts given a `?amount=` query param
+
+---
+
+### 6. UI Terminal Extension
+
+Extend `ui/index.html` to add a new **"Plural Payments"** tab alongside the existing
+Cloud Transactions tab. The new tab should show:
+
+- A table of all Plural API payment transactions with columns:
+  `Order ID | Method | Amount | Status | Created | Actions`
+- An **Approve / Decline** button per pending transaction (calls `/api/transactions/{id}/resolve`)
+- A **Trigger Webhook** button per transaction (calls `/api/simulator/trigger-webhook`)
+- A live-refresh toggle (auto-poll every 3 seconds, like the existing tab)
+- A **Payment Link Generator** form: enter amount + description → calls
+  `POST /api/pay/v1/payment-links` → displays the returned URL and a copyable link
+
+---
+
+### 7. Connector Class Extension
+
+Extend `frappe_integration/connector.py` to add methods for all 6 new modes:
+
+```python
+class PineLabsConnector:
+    # Existing methods (keep):
+    def upload_billed_transaction(self, ...): ...
+    def get_cloud_txn_status(self, ...): ...
+    def cancel_transaction(self, ...): ...
+
+    # New methods to add:
+    def initiate_netbanking(self, order_id, amount_paise, bank_code): ...
+    def initiate_wallet(self, order_id, amount_paise, wallet_type): ...
+    def initiate_cc_emi(self, order_id, amount_paise, card_bin, bank_code, tenure): ...
+    def initiate_cardless_emi(self, order_id, amount_paise, provider, mobile): ...
+    def initiate_bnpl(self, order_id, amount_paise, provider, mobile): ...
+    def create_payment_link(self, merchant_ref, amount_paise, mobile, email, expiry_mins=1440): ...
+    def get_payment_link_status(self, link_id): ...
+    def get_emi_plans(self, card_bin, amount_paise): ...
+    def get_payment_status(self, order_id, payment_id): ...
+```
+
+Each method must:
+- Accept a `base_url` from config (default: `http://127.0.0.1:5000`)
+- Return a typed dict or dataclass with the full response
+- Raise a `PineLabsError` on HTTP errors or timeout
+
+---
+
+### 8. Integration Test Extension
+
+Extend `frappe_integration/test_integration.py` with test cases for all new modes:
+
+```python
+# Tests to implement:
+def test_netbanking_success(): ...
+def test_netbanking_failure(): ...
+def test_wallet_paytm_success(): ...
+def test_wallet_phonepe_success(): ...
+def test_wallet_failure(): ...
+def test_cc_emi_plans_lookup(): ...
+def test_cc_emi_payment_success(): ...
+def test_cardless_emi_approved(): ...
+def test_cardless_emi_rejected(): ...
+def test_bnpl_lazypay_success(): ...
+def test_bnpl_failure(): ...
+def test_payment_link_create(): ...
+def test_payment_link_status_active(): ...
+def test_payment_link_status_paid(): ...
+def test_webhook_fires_on_resolve(): ...
+def test_manual_mode_plural_stays_pending(): ...
+```
+
+Each test must:
+1. Set simulator mode via `POST /api/config`
+2. Call the relevant connector method
+3. Assert response structure (keys, status values)
+4. For async flows, poll status or use the `/resolve` endpoint
+
+---
+
+## PAYMENT MODE QUICK REFERENCE
+
+| Mode | Plural Method Key | Redirect? | Webhook? | Settlement |
+|------|------------------|-----------|----------|------------|
+| Net Banking | `NETBANKING` | Yes → bank portal | Yes | T+1 |
+| Digital Wallets | `WALLET` | Yes → wallet app | Yes | T+1 |
+| Credit Card EMI | `CARD` + emi_details | Yes → Pine Labs page | Yes | T+0 |
+| Cardless EMI | `CARDLESS_EMI` | Yes → lender OTP | Yes | T+1 |
+| BNPL | `BNPL` | Yes → provider OTP | Yes | T+1/2 |
+| Pay by Link | `PAYMENT_LINK` | No (link sent async) | Yes | T+1 |
+
+---
+
+## CASH RULE (do not change)
+
+`CASH` payments must **never** be sent to the Pine Labs simulator.
+If any request body contains `payment_method: "CASH"`, return:
+```json
+{ "error": "CASH payments are not supported by Pine Labs. Handle cash inside ERPNext only." }
+```
+with HTTP 400.
+
+---
+
+## SAMPLE REQUEST PAYLOADS
+
+### Net Banking
+```json
+POST /api/pay/v1/orders/ORD001/payments
+{
+  "payment_method": "NETBANKING",
+  "payment_amount": { "value": 150000, "currency": "INR" },
+  "payment_option": { "netbanking_details": { "bank_code": "HDFC" } }
+}
+```
+
+### Digital Wallet
+```json
+POST /api/pay/v1/orders/ORD002/payments
+{
+  "payment_method": "WALLET",
+  "payment_amount": { "value": 50000, "currency": "INR" },
+  "payment_option": { "wallet_details": { "wallet_type": "PAYTM" } }
+}
+```
+
+### Credit Card EMI
+```json
+POST /api/pay/v1/orders/ORD003/payments
+{
+  "payment_method": "CARD",
+  "payment_amount": { "value": 1500000, "currency": "INR" },
+  "payment_option": {
+    "card_details": { "card_type": "CREDIT" },
+    "emi_details": { "bank_code": "HDFC", "tenure": 6, "emi_type": "BANK_EMI" }
+  }
+}
+```
+
+### Cardless EMI
+```json
+POST /api/pay/v1/orders/ORD004/payments
+{
+  "payment_method": "CARDLESS_EMI",
+  "payment_amount": { "value": 800000, "currency": "INR" },
+  "payment_option": {
+    "cardless_emi_details": { "provider": "BAJAJ", "customer_mobile": "9XXXXXXXXX" }
+  }
+}
+```
+
+### BNPL
+```json
+POST /api/pay/v1/orders/ORD005/payments
+{
+  "payment_method": "BNPL",
+  "payment_amount": { "value": 300000, "currency": "INR" },
+  "payment_option": {
+    "bnpl_details": { "provider": "LAZYPAY", "customer_mobile": "9XXXXXXXXX" }
+  }
+}
+```
+
+### Pay by Link
+```json
+POST /api/pay/v1/payment-links
+{
+  "merchant_payment_reference": "SINV-2024-00123",
+  "amount": { "value": 250000, "currency": "INR" },
+  "expiry_in_minutes": 1440,
+  "description": "Payment for Invoice SINV-2024-00123",
+  "customer": { "mobile": "9XXXXXXXXX", "email": "customer@example.com" }
+}
+```
+
+---
+
+## IMPLEMENTATION ORDER
+
+Implement in this order to avoid breaking existing functionality:
+
+1. `server/emi_data.py` — static EMI plan data (no dependencies)
+2. `server/models.py` — extend `Transaction` model with `plural_payment_method`, `redirect_url`, `webhook_fired` fields
+3. `server/simulator.py` — add `resolve_plural_payment()` and webhook dispatch thread
+4. `server/app.py` — add all new routes; add `/sim/redirect/<order_id>` HTML page
+5. `server/config.py` — add `WEBHOOK_CALLBACK_URL`, `WEBHOOK_SECRET`, `WEBHOOK_ENABLED`
+6. `frappe_integration/connector.py` — add all new connector methods
+7. `ui/index.html` — add Plural Payments tab
+8. `frappe_integration/test_integration.py` — add all new test functions
+
+After each file, run `python app.py` and confirm existing CARD and UPI tests still pass.
+
+---
+
+## CONSTRAINTS & NOTES
+
+- Do **not** break existing Cloud-Based Integration endpoints or test cases
+- All amounts are in **paise** (₹1 = 100 paise) in the API; display in ₹ in the UI
+- Use `threading.Thread(daemon=True)` for webhook dispatch (non-blocking)
+- All routes must be CORS-enabled (existing `flask-cors` setup covers this)
+- Simulator redirect pages must be self-contained Flask `render_template_string` responses
+- The connector class must work with both the simulator (`http://127.0.0.1:5000`) and the
+  real Pine Labs API (`https://api.pluralpay.in`) — controlled by `base_url` param
+- Keep all hardcoded test identifiers (bank codes, wallet types, mobile suffixes) in
+  `config.py` or `emi_data.py` — not scattered in `simulator.py` or `app.py`

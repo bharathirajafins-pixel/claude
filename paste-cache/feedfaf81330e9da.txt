@@ -1,0 +1,34 @@
+assets.js:77 localStorage cleared
+assets.js:38 Cleared App Cache.
+assets.js:77 localStorage cleared
+offlineDbService.js?v=1777527470407:1 FIN POS: offlineDbService.js starting...
+fin_pos_page.js:348 FIN POS: Attempting to boot App...
+fin_pos_page.js:352 FIN POS: App init called successfully
+paymentModal.js?v=1777527470407:510 --- Terminal Payment Initiation ---
+paymentModal.js?v=1777527470407:511 Invoice: ACC-PSINV-2026-00218 Amount: 315 Method: upi AutoSubmit: true
+paymentModal.js?v=1777527470407:515 Calling UPI payment API...
+apiService.js?v=1777527470407:521 ApiService.initiateUpiPayment called with: {invoiceName: 'ACC-PSINV-2026-00218', amount: 315, sourceDoctype: 'POS Invoice', machineName: null}
+apiService.js?v=1777527470407:529 ApiService.initiateUpiPayment result: {success: false, error: 'Document has no payable amount.'}
+paymentModal.js?v=1777527470407:524 Payment initiation result: {success: false, error: 'Document has no payable amount.'}
+paymentModal.js?v=1777527470407:551 Payment initiation failed: {success: false, error: 'Document has no payable amount.'}
+_initiateTerminalPayment @ paymentModal.js?v=1777527470407:551
+await in _initiateTerminalPayment
+onRender @ paymentModal.js?v=1777527470407:486
+open @ modal.js?v=1777527470407:58
+open @ paymentModal.js?v=1777527470407:456
+await in open
+(anonymous) @ posScreen.js?v=1777527470407:2483
+_handlePointerActivation @ posScreen.js?v=1777527470407:2156
+handlePaymentActivate @ posScreen.js?v=1777527470407:2475
+paymentModal.js?v=1777527470407:556 Terminal error Error: Document has no payable amount.
+    at Object._initiateTerminalPayment (paymentModal.js?v=1777527470407:553:15)
+_initiateTerminalPayment @ paymentModal.js?v=1777527470407:556
+await in _initiateTerminalPayment
+onRender @ paymentModal.js?v=1777527470407:486
+open @ modal.js?v=1777527470407:58
+open @ paymentModal.js?v=1777527470407:456
+await in open
+(anonymous) @ posScreen.js?v=1777527470407:2483
+_handlePointerActivation @ posScreen.js?v=1777527470407:2156
+handlePaymentActivate @ posScreen.js?v=1777527470407:2475
+paymentModal.js?v=1777527470407:585 User can now retry payment or switch to alternative payment method

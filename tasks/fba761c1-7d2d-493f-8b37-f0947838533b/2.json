@@ -1,0 +1,9 @@
+{
+  "id": "2",
+  "subject": "Create server/simulator.py",
+  "description": "Implement resolve_plural_payment and dispatch_webhook functions for new Plural API payment handling, including outcome logic and webhook sending.",
+  "activeForm": "Creating simulator module",
+  "status": "pending",
+  "blocks": [],
+  "blockedBy": []
+}

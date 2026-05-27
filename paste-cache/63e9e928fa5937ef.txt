@@ -1,0 +1,229 @@
+🎯 Integrated Architecture Plan (Updated)
+New Core Principle from Your Document
+"NO Custom Fields on Sales Invoice"
+Why this is brilliant:
+
+✅ Keeps ERPNext core clean
+✅ Better for marketplace (no conflicts with other apps)
+✅ Easier upgrades (Sales Invoice changes don't break integration)
+✅ Follows Frappe best practices
+
+
+1. Updated DocType Structure
+A. Pine Labs Transaction (NEW - Critical Addition)
+Purpose: Track all payment attempts without touching Sales Invoice
+Fields:
+- reference_doctype (Link - Sales Invoice, POS Invoice, etc.)
+- reference_name (Dynamic Link)
+- transaction_id (Unique - from Pine Labs)
+- flow_type (Select: Terminal / Plural)
+- payment_method (Data: CARD, UPI, NB, WALLET)
+- amount (Currency)
+- status (Select: INITIATED / PENDING / SUCCESS / FAILED / CANCELLED)
+- machine (Link: Pinelabs Machine Config - for Terminal only)
+- order_id (Data - for Plural)
+- payment_id (Data - from Pine Labs response)
+- payment_entry (Link - created after success)
+- request_payload (JSON)
+- response_payload (JSON)
+- created_at (Datetime)
+- completed_at (Datetime)
+Benefits:
+
+Single source of truth for all transactions
+Audit trail without polluting Sales Invoice
+Can query transaction history independently
+Works with ANY payable DocType (not just Sales Invoice)
+
+
+B. Mode of Payment Fields (Updated from Previous Plan)
+Add these custom fields:
+- pinelabs_enabled (Checkbox)
+- pinelabs_flow_type (Select: Terminal / Plural / Both)
+- pinelabs_terminal_code (Int - 1 or 11 only)
+- pinelabs_plural_method (Data - CARD, UPI, NB, WALLET)
+Installation creates:
+Mode of Payment NameFlow TypeTerminal CodePlural MethodPineLabs - CardBoth1CARDPineLabs - UPIBoth11UPIPineLabs - NetBankingPluralNULLNBPineLabs - WalletPluralNULLWALLET
+
+2. Updated Button Logic
+Terminal Button: "Pay on Machine"
+Shows ONLY if:
+
+Document has outstanding amount > 0
+Document is submitted (docstatus = 1)
+
+User selects:
+
+Card (Terminal)
+UPI (Terminal)
+
+Backend:
+
+Create Pine Labs Transaction record (status = INITIATED)
+Get machine using selection strategy
+Call Terminal API with terminal_code (1 or 11)
+Poll for response
+ON SUCCESS:
+
+Update transaction (status = SUCCESS, payment_id)
+Create Payment Entry
+Link Payment Entry to transaction
+
+
+ON FAILURE:
+
+Update transaction (status = FAILED)
+Show error to user
+
+
+
+
+Plural Button: "Send Payment Link"
+Shows ONLY if:
+
+Document has outstanding amount > 0
+Document is submitted (docstatus = 1)
+Customer has email/mobile
+
+Backend:
+
+Create Pine Labs Transaction record (status = INITIATED)
+Call Plural API with all methods (CARD, UPI, NB, WALLET)
+Save order_id to transaction
+DO NOT create Payment Entry yet
+Update transaction (status = PENDING)
+
+Webhook receives:
+
+Find transaction by order_id
+ON SUCCESS (status = PROCESSED):
+
+Update transaction (status = SUCCESS, payment_id)
+Create Payment Entry
+Link Payment Entry to transaction
+
+
+ON FAILURE:
+
+Update transaction (status = FAILED)
+
+
+
+
+3. Critical Payment Entry Rules
+Golden Rules (from your document):
+✅ Create Payment Entry ONLY when:
+
+Terminal: Response status = APPROVED/SUCCESS
+Plural: Webhook status = PROCESSED
+
+❌ NEVER create Payment Entry on:
+
+Button click
+Link generation
+Pending status
+
+Duplicate Prevention:
+python# Check if Payment Entry already exists for this transaction
+if frappe.db.exists("Payment Entry", {"reference_no": transaction.payment_id}):
+    return  # Already processed
+
+# Also check in Pine Labs Transaction
+if transaction.payment_entry:
+    return  # Already linked
+Standard ERPNext Pattern:
+pythonfrom erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
+
+pe = get_payment_entry(transaction.reference_doctype, transaction.reference_name)
+pe.mode_of_payment = "PineLabs - Card"  # Based on selected method
+pe.paid_amount = transaction.amount
+pe.received_amount = transaction.amount
+pe.reference_no = transaction.payment_id  # Pine Labs transaction ID
+pe.reference_date = today()
+pe.remarks = f"Pine Labs {transaction.flow_type} Payment"
+
+pe.insert(ignore_permissions=True)
+pe.submit()
+
+# Link back to transaction
+transaction.payment_entry = pe.name
+transaction.status = "SUCCESS"
+transaction.save()
+
+4. Updated Settings Page Design
+Tab 1: Basic Setup
+
+Enable Integration
+Terminal Selection Method (Single / Warehouse / User / Manual)
+Machine Configurations (with Is Default checkbox)
+
+Tab 2: Mode of Payment
+(This replaces the old Payment Modes table)
+Read-only section showing:
+
+"Pine Labs modes are configured in Mode of Payment master"
+Button: "View Pine Labs Payment Modes" (opens filtered list)
+
+Why read-only:
+
+Modes are now in Mode of Payment DocType (standard ERPNext)
+No duplication in Settings
+
+Tab 3: Advanced Routing
+
+Warehouse Mapping (if selected)
+User Mapping (if selected)
+Cost Center Mapping (Phase 3)
+
+Tab 4: Payment Links (Plural)
+
+Plural Credential Scope (Company-wide / Per Machine)
+Company-wide credentials section
+Webhook URL (read-only with copy button)
+Webhook Secret
+
+Tab 5: Payable Documents
+
+Payable Doctypes table
+⚠️ Validation: Payment Entry CANNOT be added here
+
+Tab 6: Technical
+
+API Endpoints
+Debug settings
+Transaction cleanup rules
+
+
+5. Data Flow Diagrams
+Terminal Payment Flow:
+User clicks "Pay on Machine"
+↓
+Select Card/UPI
+↓
+System creates Pine Labs Transaction (INITIATED)
+↓
+Get machine via selection strategy
+↓
+Call Terminal API
+↓
+Response received
+↓
+├─ SUCCESS → Create Payment Entry → Update transaction (SUCCESS)
+└─ FAILED → Update transaction (FAILED) → Show error
+Plural Payment Flow:
+User clicks "Send Payment Link"
+↓
+System creates Pine Labs Transaction (INITIATED)
+↓
+Call Plural API (all methods)
+↓
+Link sent to customer
+↓
+Update transaction (PENDING)
+↓
+[Customer pays externally]
+↓
+Webhook received
+↓
+├─ PROCESSED → Create Payment Entry → Update transaction (SUCCESS)
+└─ FAILED → Update transaction (FAILED)

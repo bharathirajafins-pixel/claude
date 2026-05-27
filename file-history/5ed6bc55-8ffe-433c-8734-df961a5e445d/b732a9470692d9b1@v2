@@ -1,0 +1,1311 @@
+class PineLabsTerminal {
+    constructor() {
+        const host = window.location.hostname || "127.0.0.1";
+        this.baseUrl = `http://${host}:5000`;
+        this.mode = "manual";
+        this.manualOutcome = "success";
+        this.lastUiSignature = null;
+        this.lastKnownResult = null;
+        this.currentUiState = null;
+        this.pinDots = 0;
+        this.pinInterval = null;
+
+        this.screenBody = document.getElementById("screen-body");
+        this.screenModeLabel = document.getElementById("screen-mode-label");
+        this.screenTimeLabel = document.getElementById("screen-time-label");
+        this.screenFooterText = document.getElementById("screen-footer-text");
+
+        this.connectionPill = document.getElementById("connection-pill");
+        this.baseUrlLabel = document.getElementById("base-url-label");
+
+        this.modeSelect = document.getElementById("mode-select");
+        this.manualOutcomeSelect = document.getElementById("manual-outcome-select");
+        this.modeDisplay = document.getElementById("mode-display");
+        this.manualOutcomeDisplay = document.getElementById("manual-outcome-display");
+        this.applyConfigBtn = document.getElementById("apply-config-btn");
+
+        this.amountInput = document.getElementById("amount-input");
+        this.referenceInput = document.getElementById("reference-input");
+        this.paymentModeSelect = document.getElementById("payment-mode-select");
+        this.cardNumberInput = document.getElementById("card-number-input");
+        this.upiVpaInput = document.getElementById("upi-vpa-input");
+        this.sendDemoBtn = document.getElementById("send-demo-btn");
+        this.presetButtons = Array.from(document.querySelectorAll(".preset-btn"));
+
+        this.resultStatus = document.getElementById("result-status");
+        this.resultMessage = document.getElementById("result-message");
+        this.resultAmount = document.getElementById("result-amount");
+        this.resultReference = document.getElementById("result-reference");
+        this.resultTransactionId = document.getElementById("result-transaction-id");
+        this.doctypeConfig = document.getElementById("doctype-config");
+        this.liveActionStatus = document.getElementById("live-action-status");
+        this.liveActionMode = document.getElementById("live-action-mode");
+        this.liveActionAmount = document.getElementById("live-action-amount");
+        this.liveActionReference = document.getElementById("live-action-reference");
+        this.liveActionTransaction = document.getElementById("live-action-transaction");
+        this.liveActionHelp = document.getElementById("live-action-help");
+        this.liveApproveBtn = document.getElementById("live-approve-btn");
+        this.liveDeclineBtn = document.getElementById("live-decline-btn");
+        this.liveTimeoutBtn = document.getElementById("live-timeout-btn");
+
+        this.activityLog = document.getElementById("terminal-output");
+        this.transactionFeed = document.getElementById("transaction-feed");
+        this.pluralTransactionBody = document.getElementById("plural-transaction-body");
+        this.pluralRefreshToggle = document.getElementById("plural-refresh-toggle");
+        this.generateLinkBtn = document.getElementById("generate-link-btn");
+        this.linkAmountInput = document.getElementById("link-amount");
+        this.linkRefInput = document.getElementById("link-ref");
+        this.linkMobileInput = document.getElementById("link-mobile");
+        this.linkEmailInput = document.getElementById("link-email");
+        this.linkDescInput = document.getElementById("link-desc");
+        this.linkExpiryInput = document.getElementById("link-expiry");
+        this.linkResultArea = document.getElementById("link-result");
+        this.linkUrlDisplay = document.getElementById("link-url-display");
+        this.openLinkBtn = document.getElementById("open-link-btn");
+        this.copyLinkBtn = document.getElementById("copy-link-btn");
+        this.clearLogBtn = document.getElementById("clear-log-btn");
+
+        this.init();
+    }
+
+    init() {
+        this.baseUrlLabel.textContent = `API: ${this.baseUrl}`;
+        this.updateClock();
+        setInterval(() => this.updateClock(), 1000);
+
+        this.applyConfigBtn.addEventListener("click", () => this.applyConfig());
+        this.sendDemoBtn.addEventListener("click", () => this.sendDemoPayment());
+        this.clearLogBtn.addEventListener("click", () => this.renderEmptyLog());
+        this.liveApproveBtn.addEventListener("click", () => this.resolveLivePayment("success"));
+        this.liveDeclineBtn.addEventListener("click", () => this.resolveLivePayment("declined"));
+        this.liveTimeoutBtn.addEventListener("click", () => this.resolveLivePayment("timeout"));
+        this.generateLinkBtn.addEventListener("click", () => this.createPaymentLink());
+        this.copyLinkBtn.addEventListener("click", () => this.copyLinkToClipboard());
+
+        this.presetButtons.forEach((button) => {
+            button.addEventListener("click", () => this.applyPreset(button.dataset.preset));
+        });
+
+        this.renderEmptyLog();
+        this.renderEmptyFeed();
+        this.renderIdleScreen();
+        this.renderLiveActionPanel();
+        this.refreshStatus();
+        this.refreshUiState();
+        this.refreshTransactions();
+        this.refreshIntegrationConfig();
+
+        setInterval(() => this.refreshStatus(), 4000);
+        setInterval(() => this.refreshUiState(), 500);
+        setInterval(() => this.refreshTransactions(), 3000);
+    }
+
+    updateClock() {
+        this.screenTimeLabel.textContent = new Date().toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit"
+        });
+    }
+
+    async refreshStatus() {
+        try {
+            const response = await fetch(`${this.baseUrl}/api/status`);
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
+
+            const data = await response.json();
+            this.mode = data.outcome_mode || this.mode;
+            this.manualOutcome = data.manual_outcome || this.manualOutcome;
+            this.updateConfigDisplay();
+            this.connectionPill.textContent = "Simulator connected";
+            this.connectionPill.style.background = "rgba(22, 145, 92, 0.14)";
+            this.connectionPill.style.color = "#16915c";
+        } catch (error) {
+            this.connectionPill.textContent = "Simulator offline";
+            this.connectionPill.style.background = "rgba(196, 54, 54, 0.14)";
+            this.connectionPill.style.color = "#c43636";
+            this.addLog("Simulator not reachable.", "error", error.message);
+        }
+    }
+
+    updateConfigDisplay() {
+        this.modeSelect.value = this.mode;
+        this.manualOutcomeSelect.value = this.manualOutcome;
+        this.modeDisplay.textContent = this.mode;
+        this.manualOutcomeDisplay.textContent = this.manualOutcome;
+        this.screenModeLabel.textContent = `${this.mode} mode`;
+        this.renderLiveActionPanel();
+    }
+
+    async applyConfig() {
+        const mode = this.modeSelect.value;
+        const manualOutcome = this.manualOutcomeSelect.value;
+
+        try {
+            const response = await fetch(`${this.baseUrl}/api/config`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                    outcome_mode: mode,
+                    manual_outcome: manualOutcome
+                })
+            });
+
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
+
+            this.mode = mode;
+            this.manualOutcome = manualOutcome;
+            this.updateConfigDisplay();
+            this.addLog("Simulator settings applied.", "complete", `Mode ${mode} | Manual ${manualOutcome}`);
+        } catch (error) {
+            this.addLog("Could not update simulator settings.", "error", error.message);
+        }
+    }
+
+    applyPreset(preset) {
+        const presets = {
+            "success-card": {
+                mode: "card_rules",
+                paymentMode: "CARD",
+                amount: "1500",
+                reference: "CARD-SUCCESS",
+                card: "4111111111110001",
+                upi: "success@okaxis"
+            },
+            "decline-card": {
+                mode: "card_rules",
+                paymentMode: "CARD",
+                amount: "1500",
+                reference: "CARD-DECLINE",
+                card: "4111111111110002",
+                upi: "success@okaxis"
+            },
+            "timeout-card": {
+                mode: "card_rules",
+                paymentMode: "CARD",
+                amount: "1500",
+                reference: "CARD-TIMEOUT",
+                card: "4111111111110003",
+                upi: "success@okaxis"
+            },
+            "success-upi": {
+                mode: "card_rules",
+                paymentMode: "UPI",
+                amount: "1500",
+                reference: "UPI-SUCCESS",
+                card: "4111111111110001",
+                upi: "success@okaxis"
+            }
+        };
+
+        const config = presets[preset];
+        if (!config) {
+            return;
+        }
+
+        this.modeSelect.value = config.mode;
+        this.manualOutcomeSelect.value = "success";
+        this.paymentModeSelect.value = config.paymentMode;
+        this.amountInput.value = config.amount;
+        this.referenceInput.value = config.reference;
+        this.cardNumberInput.value = config.card;
+        this.upiVpaInput.value = config.upi;
+        this.applyConfig();
+        this.addLog("Preset loaded.", "complete", config.reference);
+    }
+
+    async sendDemoPayment() {
+        const amount = parseFloat(this.amountInput.value);
+        const reference = this.referenceInput.value.trim() || `TEST${Date.now()}`;
+        const paymentMode = this.paymentModeSelect.value;
+
+        if (Number.isNaN(amount) || amount <= 0) {
+            this.addLog("Invalid amount.", "error", "Amount must be greater than zero.");
+            return;
+        }
+
+        const requestData = {
+            Amount: Math.round(amount * 100),
+            MerchantID: "MID20241001",
+            TerminalID: "TID00700007",
+            TransactionType: "SALE",
+            PaymentMode: paymentMode,
+            MerchantReferenceNumber: reference
+        };
+
+        if (paymentMode === "CARD") {
+            requestData.CardNumber = this.cardNumberInput.value.replace(/\s/g, "");
+            requestData.CardType = "VISA";
+        } else {
+            requestData.UPIVpa = this.upiVpaInput.value.trim();
+        }
+
+        this.addLog("Demo request sent.", "processing", `${paymentMode} | ₹${amount.toFixed(2)} | ${reference}`);
+
+        try {
+            const response = await fetch(`${this.baseUrl}/api/payment`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify(requestData)
+            });
+
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
+        } catch (error) {
+            this.addLog("Demo request failed.", "error", error.message);
+        }
+    }
+
+    async refreshUiState() {
+        try {
+            const response = await fetch(`${this.baseUrl}/api/ui-state`);
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
+
+            const state = await response.json();
+            this.currentUiState = state;
+            const signature = `${state.phase}|${state.updated_at}`;
+            if (signature !== this.lastUiSignature) {
+                this.lastUiSignature = signature;
+                this.logTerminalState(state);
+            }
+
+            if (state.result) {
+                this.lastKnownResult = {
+                    request: {
+                        Amount: state.amount,
+                        MerchantReferenceNumber: state.reference,
+                        PaymentMode: state.payment_mode
+                    },
+                    response: state.result
+                };
+                this.updateResultPanel(this.lastKnownResult.request, this.lastKnownResult.response);
+            }
+
+            this.renderMachineScreen(state);
+            this.renderLiveActionPanel(state);
+        } catch (error) {
+            this.renderIdleScreen("Simulator connection unavailable.");
+            this.renderLiveActionPanel();
+        }
+    }
+
+    logTerminalState(state) {
+        const phaseText = state.phase ? `${state.phase}` : "screen";
+        this.addLog(`Terminal ${phaseText}.`, "", state.title || state.message || "State updated.");
+    }
+
+    renderMachineScreen(state) {
+        // Stop any running PIN animation when screen changes away from pin_entry
+        if (state.screen !== "pin_entry" && this.pinInterval) {
+            clearInterval(this.pinInterval);
+            this.pinInterval = null;
+            this.pinDots = 0;
+        }
+
+        switch (state.screen) {
+            case "amount_received":
+                this.renderAmountReceivedScreen(state);
+                break;
+            case "method_selected":
+                this.renderMethodSelectedScreen(state);
+                break;
+            case "insert_card":
+                this.renderInsertCardScreen(state);
+                break;
+            case "pin_entry":
+                this.renderPinEntryScreen(state);
+                break;
+            case "card_processing":
+                this.renderProcessingScreen(state, "Card");
+                break;
+            case "upi_qr":
+                this.renderUpiQrScreen(state);
+                break;
+            case "upi_waiting":
+                this.renderUpiQrScreen(state);
+                break;
+            case "upi_verifying":
+                this.renderProcessingScreen(state, "UPI");
+                break;
+            case "printing":
+                this.renderReceiptScreen(state);
+                break;
+            case "returning_to_pos":
+                this.renderReturningScreen(state);
+                break;
+            case "result":
+                this.renderResultScreen(state);
+                break;
+            case "idle":
+            default:
+                this.renderIdleScreen();
+                break;
+        }
+    }
+
+    // ── Idle Screen ──
+    renderIdleScreen(customSubtitle = null) {
+        this.screenFooterText.textContent = "Ready";
+        this.screenBody.innerHTML = `
+            <div class="screen-view idle-view">
+                <div class="idle-logo-area">
+                    <div class="idle-logo">
+                        <div class="idle-logo-icon">P</div>
+                        <div class="idle-logo-text">Pine Labs</div>
+                        <div class="idle-logo-model">A920 Terminal</div>
+                    </div>
+                </div>
+                <div class="idle-card-art">
+                    <div class="card-slot-visual">
+                        <div class="card-slot-arrow">&#8593;</div>
+                        <div class="card-slot-line"></div>
+                    </div>
+                    <div class="idle-prompt">Insert / Swipe / Tap Card</div>
+                    <div class="idle-hint">${this.escapeHtml(customSubtitle || "or scan QR for UPI payment")}</div>
+                </div>
+                <div class="idle-status-row">
+                    <div class="idle-status-item">
+                        <span class="idle-dot online"></span>
+                        <span>Network OK</span>
+                    </div>
+                    <div class="idle-status-item">
+                        <span class="idle-dot online"></span>
+                        <span>${this.escapeHtml(this.mode)} mode</span>
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+
+    // ── Amount Received Screen ──
+    renderAmountReceivedScreen(state) {
+        this.screenFooterText.textContent = "Payment request received";
+        this.screenBody.innerHTML = `
+            <div class="screen-view">
+                <div class="phase-pill">${this.escapeHtml(state.phase || "")}</div>
+                <div class="machine-amount-display">
+                    <div class="amount-label">TOTAL AMOUNT</div>
+                    <div class="amount-value">${this.escapeHtml(this.formatAmount(state.amount))}</div>
+                </div>
+                <div class="machine-divider"></div>
+                <div class="machine-detail-list">
+                    <div class="machine-detail-row">
+                        <span>Invoice</span>
+                        <strong>${this.escapeHtml(state.reference || "-")}</strong>
+                    </div>
+                    <div class="machine-detail-row">
+                        <span>Type</span>
+                        <strong>SALE</strong>
+                    </div>
+                    <div class="machine-detail-row">
+                        <span>Source</span>
+                        <strong>ERPNext POS</strong>
+                    </div>
+                </div>
+                <div class="message-strip">${this.escapeHtml(state.message || "")}</div>
+            </div>
+        `;
+    }
+
+    // ── Method Selected Screen ──
+    renderMethodSelectedScreen(state) {
+        const isUpi = (state.payment_mode || "").toUpperCase() === "UPI";
+        this.screenFooterText.textContent = `${state.payment_mode} selected`;
+        this.screenBody.innerHTML = `
+            <div class="screen-view">
+                <div class="phase-pill">${this.escapeHtml(state.phase || "")}</div>
+                <div class="machine-amount-display">
+                    <div class="amount-label">AMOUNT</div>
+                    <div class="amount-value">${this.escapeHtml(this.formatAmount(state.amount))}</div>
+                </div>
+                <div class="machine-divider"></div>
+                <div class="method-selected-badge ${isUpi ? "upi" : "card"}">
+                    <span class="method-icon">${isUpi ? "&#9741;" : "&#9114;"}</span>
+                    <span class="method-name">${this.escapeHtml(state.payment_mode || "CARD")}</span>
+                </div>
+                <div class="machine-detail-list">
+                    <div class="machine-detail-row">
+                        <span>Invoice</span>
+                        <strong>${this.escapeHtml(state.reference || "-")}</strong>
+                    </div>
+                </div>
+                <div class="message-strip">${this.escapeHtml(state.message || "Preparing payment screen...")}</div>
+            </div>
+        `;
+    }
+
+    // ── Insert Card Screen ──
+    renderInsertCardScreen(state) {
+        this.screenFooterText.textContent = "Waiting for card";
+        this.screenBody.innerHTML = `
+            <div class="screen-view">
+                <div class="phase-pill">${this.escapeHtml(state.phase || "")}</div>
+                <div class="machine-amount-display">
+                    <div class="amount-label">AMOUNT</div>
+                    <div class="amount-value">${this.escapeHtml(this.formatAmount(state.amount))}</div>
+                </div>
+                <div class="machine-divider"></div>
+                <div class="card-interaction-area">
+                    <div class="card-action-row">
+                        <div class="card-action">
+                            <div class="card-action-icon insert-icon">
+                                <div class="card-icon-chip"></div>
+                            </div>
+                            <span>INSERT</span>
+                        </div>
+                        <div class="card-action">
+                            <div class="card-action-icon swipe-icon">
+                                <div class="swipe-arrow">&#8594;</div>
+                            </div>
+                            <span>SWIPE</span>
+                        </div>
+                        <div class="card-action">
+                            <div class="card-action-icon tap-icon">
+                                <div class="tap-waves">
+                                    <span></span><span></span><span></span>
+                                </div>
+                            </div>
+                            <span>TAP</span>
+                        </div>
+                    </div>
+                </div>
+                <div class="machine-detail-list">
+                    <div class="machine-detail-row">
+                        <span>Invoice</span>
+                        <strong>${this.escapeHtml(state.reference || "-")}</strong>
+                    </div>
+                </div>
+                <div class="message-strip">Present card to complete payment</div>
+            </div>
+        `;
+    }
+
+    // ── PIN Entry Screen ──
+    renderPinEntryScreen(state) {
+        this.screenFooterText.textContent = "Enter PIN";
+
+        // Start PIN dot animation if not already running
+        if (!this.pinInterval) {
+            this.pinDots = 0;
+            this.pinInterval = setInterval(() => {
+                this.pinDots = (this.pinDots + 1) % 5;
+                if (this.pinDots === 0) this.pinDots = 1;
+                const dotsEl = document.getElementById("pin-dots-display");
+                if (dotsEl) {
+                    dotsEl.innerHTML = '<span class="pin-dot filled"></span>'.repeat(this.pinDots) +
+                        '<span class="pin-dot empty"></span>'.repeat(4 - this.pinDots);
+                }
+            }, 600);
+        }
+
+        this.screenBody.innerHTML = `
+            <div class="screen-view">
+                <div class="phase-pill">${this.escapeHtml(state.phase || "")}</div>
+                <div class="machine-amount-display small">
+                    <div class="amount-label">AMOUNT</div>
+                    <div class="amount-value">${this.escapeHtml(this.formatAmount(state.amount))}</div>
+                </div>
+                <div class="pin-entry-area">
+                    <div class="pin-label">ENTER PIN</div>
+                    <div class="pin-dots" id="pin-dots-display">
+                        <span class="pin-dot empty"></span>
+                        <span class="pin-dot empty"></span>
+                        <span class="pin-dot empty"></span>
+                        <span class="pin-dot empty"></span>
+                    </div>
+                    <div class="pin-keypad">
+                        <div class="pin-key">1</div>
+                        <div class="pin-key">2</div>
+                        <div class="pin-key">3</div>
+                        <div class="pin-key">4</div>
+                        <div class="pin-key">5</div>
+                        <div class="pin-key">6</div>
+                        <div class="pin-key">7</div>
+                        <div class="pin-key">8</div>
+                        <div class="pin-key">9</div>
+                        <div class="pin-key fn-key">&#9003;</div>
+                        <div class="pin-key">0</div>
+                        <div class="pin-key fn-key enter-key">&#10003;</div>
+                    </div>
+                </div>
+                <div class="message-strip">${this.escapeHtml(state.message || "Secure PIN entry in progress")}</div>
+            </div>
+        `;
+    }
+
+    // ── Processing Screen ──
+    renderProcessingScreen(state, label) {
+        this.screenFooterText.textContent = `Processing ${label} payment`;
+        this.screenBody.innerHTML = `
+            <div class="screen-view processing-view">
+                <div class="phase-pill">${this.escapeHtml(state.phase || "")}</div>
+                <div class="processing-center">
+                    <div class="processing-orb"></div>
+                    <div class="processing-label">${this.escapeHtml(state.title || "Processing")}</div>
+                    <div class="processing-sublabel">${this.escapeHtml(state.subtitle || "Please wait...")}</div>
+                </div>
+                <div class="machine-detail-list compact">
+                    <div class="machine-detail-row">
+                        <span>Type</span>
+                        <strong>${this.escapeHtml(label)}</strong>
+                    </div>
+                    <div class="machine-detail-row">
+                        <span>Amount</span>
+                        <strong>${this.escapeHtml(this.formatAmount(state.amount))}</strong>
+                    </div>
+                    <div class="machine-detail-row">
+                        <span>Invoice</span>
+                        <strong>${this.escapeHtml(state.reference || "-")}</strong>
+                    </div>
+                </div>
+                <div class="processing-warning">DO NOT REMOVE CARD</div>
+            </div>
+        `;
+    }
+
+    // ── UPI QR Screen ──
+    renderUpiQrScreen(state) {
+        const countdown = state.countdown_seconds ?? 90;
+        this.screenFooterText.textContent = `QR active - ${countdown}s remaining`;
+        this.screenBody.innerHTML = `
+            <div class="screen-view">
+                <div class="phase-pill">${this.escapeHtml(state.phase || "")}</div>
+                <div class="machine-amount-display small">
+                    <div class="amount-label">PAY</div>
+                    <div class="amount-value">${this.escapeHtml(this.formatAmount(state.amount))}</div>
+                </div>
+                <div class="qr-shell">
+                    <div class="qr-grid" aria-hidden="true">
+                        ${this.renderQrBlocks()}
+                    </div>
+                    <div class="qr-caption">SCAN WITH ANY UPI APP</div>
+                </div>
+                <div class="upi-countdown">
+                    <div class="countdown-bar">
+                        <div class="countdown-fill" style="width: ${Math.min(100, (countdown / 90) * 100)}%"></div>
+                    </div>
+                    <div class="countdown-text">${countdown}s remaining</div>
+                </div>
+                <div class="machine-detail-list compact">
+                    <div class="machine-detail-row">
+                        <span>Invoice</span>
+                        <strong>${this.escapeHtml(state.reference || "-")}</strong>
+                    </div>
+                    <div class="machine-detail-row">
+                        <span>Status</span>
+                        <strong>${this.escapeHtml(state.message || "Awaiting payment")}</strong>
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+
+    // ── Receipt Screen ──
+    renderReceiptScreen(state) {
+        this.screenFooterText.textContent = "Printing receipt";
+        const result = state.result || (this.lastKnownResult ? this.lastKnownResult.response : {});
+        const summary = this.getResultSummary(result);
+
+        this.screenBody.innerHTML = `
+            <div class="screen-view">
+                <div class="phase-pill">${this.escapeHtml(state.phase || "")}</div>
+                <div class="receipt-paper">
+                    <div class="receipt-header">
+                        <div class="receipt-merchant">PINE LABS</div>
+                        <div class="receipt-tid">TID: TID00700007</div>
+                        <div class="receipt-mid">MID: MID20241001</div>
+                    </div>
+                    <div class="receipt-divider">- - - - - - - - - - - - - -</div>
+                    <div class="receipt-body">
+                        <div class="receipt-row">
+                            <span>TYPE</span>
+                            <span>SALE</span>
+                        </div>
+                        <div class="receipt-row">
+                            <span>AMOUNT</span>
+                            <span>${this.escapeHtml(this.formatAmount(state.amount))}</span>
+                        </div>
+                        <div class="receipt-row">
+                            <span>INVOICE</span>
+                            <span>${this.escapeHtml(state.reference || "-")}</span>
+                        </div>
+                        <div class="receipt-row">
+                            <span>STATUS</span>
+                            <span>${this.escapeHtml(summary.badgeText)}</span>
+                        </div>
+                        <div class="receipt-row">
+                            <span>RRN</span>
+                            <span>${this.escapeHtml(result.RRN || "-")}</span>
+                        </div>
+                        <div class="receipt-row">
+                            <span>AUTH CODE</span>
+                            <span>${this.escapeHtml(result.AuthorizationCode || "-")}</span>
+                        </div>
+                    </div>
+                    <div class="receipt-divider">- - - - - - - - - - - - - -</div>
+                    <div class="receipt-footer">
+                        <div class="receipt-print-anim">
+                            <span></span><span></span><span></span>
+                        </div>
+                        <div>Printing...</div>
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+
+    // ── Returning to POS Screen ──
+    renderReturningScreen(state) {
+        this.screenFooterText.textContent = "Sending result to POS";
+        this.screenBody.innerHTML = `
+            <div class="screen-view processing-view">
+                <div class="phase-pill">${this.escapeHtml(state.phase || "")}</div>
+                <div class="processing-center">
+                    <div class="sending-icon">
+                        <div class="send-arrow">&#8594;</div>
+                        <div class="send-pulse"></div>
+                    </div>
+                    <div class="processing-label">Returning to POS</div>
+                    <div class="processing-sublabel">Sending payment result to ERPNext</div>
+                </div>
+                <div class="machine-detail-list compact">
+                    <div class="machine-detail-row">
+                        <span>Invoice</span>
+                        <strong>${this.escapeHtml(state.reference || "-")}</strong>
+                    </div>
+                    <div class="machine-detail-row">
+                        <span>Action</span>
+                        <strong>JSON response sent</strong>
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+
+    // ── Result Screen ──
+    renderResultScreen(state) {
+        const result = state.result || (this.lastKnownResult ? this.lastKnownResult.response : {});
+        const summary = this.getResultSummary(result);
+        this.screenFooterText.textContent = `${summary.badgeText}`;
+
+        let resultIcon = "";
+        if (summary.badgeClass === "approved") {
+            resultIcon = `<div class="result-icon approved"><span>&#10003;</span></div>`;
+        } else if (summary.badgeClass === "declined") {
+            resultIcon = `<div class="result-icon declined"><span>&#10007;</span></div>`;
+        } else {
+            resultIcon = `<div class="result-icon timeout"><span>&#8987;</span></div>`;
+        }
+
+        this.screenBody.innerHTML = `
+            <div class="screen-view result-view">
+                <div class="phase-pill">${this.escapeHtml(state.phase || "")}</div>
+                ${resultIcon}
+                <div class="result-main-text ${summary.badgeClass}">${this.escapeHtml(summary.badgeText.toUpperCase())}</div>
+                <div class="machine-amount-display small">
+                    <div class="amount-value">${this.escapeHtml(this.formatAmount(state.amount))}</div>
+                </div>
+                <div class="machine-divider"></div>
+                <div class="machine-detail-list">
+                    <div class="machine-detail-row">
+                        <span>Invoice</span>
+                        <strong>${this.escapeHtml(state.reference || "-")}</strong>
+                    </div>
+                    <div class="machine-detail-row">
+                        <span>Response</span>
+                        <strong>${this.escapeHtml(result.ResponseCode || "-")}</strong>
+                    </div>
+                    <div class="machine-detail-row">
+                        <span>TXN ID</span>
+                        <strong>${this.escapeHtml(result.TransactionID || result.PlutusTransactionReferenceID || "N/A")}</strong>
+                    </div>
+                    <div class="machine-detail-row">
+                        <span>Message</span>
+                        <strong>${this.escapeHtml(result.Message || summary.detail)}</strong>
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+
+    renderInfoGrid(state, items) {
+        return `
+            <div class="info-grid">
+                ${items.map(([label, value]) => `
+                    <div class="info-card">
+                        <span>${this.escapeHtml(label)}</span>
+                        <strong>${this.escapeHtml(value)}</strong>
+                    </div>
+                `).join("")}
+            </div>
+        `;
+    }
+
+    renderQrBlocks() {
+        const pattern = [
+            "111001011011",
+            "100101110001",
+            "101111001101",
+            "001010101011",
+            "111010111001",
+            "100111000111",
+            "101001111001",
+            "001110010111",
+            "111001101001",
+            "100111011101",
+            "101000110111",
+            "110101001011"
+        ];
+
+        return pattern.map((row) => (
+            row.split("").map((cell) => `<span class="qr-cell ${cell === "1" ? "filled" : ""}"></span>`).join("")
+        )).join("");
+    }
+
+    renderLiveActionPanel(state = null) {
+        const activeState = state || this.currentUiState;
+        const hasActiveTransaction = Boolean(activeState && activeState.active_transaction_id);
+        const canResolve = Boolean(
+            hasActiveTransaction &&
+            Array.isArray(activeState.available_actions) &&
+            activeState.available_actions.length
+        );
+
+        if (canResolve) {
+            this.liveActionStatus.textContent = "Waiting for simulator action";
+            this.liveActionStatus.className = "result-pill processing";
+        } else if (hasActiveTransaction) {
+            this.liveActionStatus.textContent = "Auto mode active";
+            this.liveActionStatus.className = "result-pill neutral";
+        } else {
+            this.liveActionStatus.textContent = "No pending payment";
+            this.liveActionStatus.className = "result-pill neutral";
+        }
+        this.liveActionMode.textContent = activeState?.payment_mode || "-";
+        this.liveActionAmount.textContent = this.formatAmount(activeState?.amount);
+        this.liveActionReference.textContent = activeState?.reference || "-";
+        this.liveActionTransaction.textContent = activeState?.active_transaction_id || "-";
+
+        if (canResolve) {
+            this.liveActionHelp.textContent = "Customer is at the payment step now. Choose the result you want ERP POS to receive on the next status poll.";
+        } else if (this.mode === "manual") {
+            this.liveActionHelp.textContent = "Use manual mode to control a live ERP POS payment after the QR or card screen appears.";
+        } else {
+            this.liveActionHelp.textContent = "Live action buttons are used only in manual mode. Card rules and random mode still auto-decide the result.";
+        }
+
+        this.liveApproveBtn.disabled = !canResolve;
+        this.liveDeclineBtn.disabled = !canResolve;
+        this.liveTimeoutBtn.disabled = !canResolve;
+    }
+
+    async resolveLivePayment(outcome) {
+        const transactionId = this.currentUiState?.active_transaction_id;
+        if (!transactionId) {
+            this.addLog("No pending transaction.", "error", "Start a CARD or UPI payment from ERP POS first.");
+            return;
+        }
+
+        this.liveApproveBtn.disabled = true;
+        this.liveDeclineBtn.disabled = true;
+        this.liveTimeoutBtn.disabled = true;
+
+        try {
+            const response = await fetch(`${this.baseUrl}/api/transactions/${transactionId}/resolve`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({ outcome })
+            });
+
+            const data = await response.json();
+            if (!response.ok) {
+                throw new Error(data.error || `HTTP ${response.status}`);
+            }
+
+            this.addLog("Simulator payment action selected.", "complete", `${outcome.toUpperCase()} for ${data.reference}`);
+            this.liveActionStatus.textContent = `${outcome} selected`;
+            this.liveActionStatus.className = "result-pill processing";
+            this.liveActionHelp.textContent = "Waiting for ERP POS to poll the new status and react.";
+            this.refreshUiState();
+            this.refreshTransactions();
+        } catch (error) {
+            this.addLog("Could not update live payment.", "error", error.message);
+            this.renderLiveActionPanel();
+        }
+    }
+
+    updateResultPanel(requestData, responseData) {
+        const amountText = this.formatAmount(requestData.Amount);
+        const reference = requestData.MerchantReferenceNumber || "-";
+        const transactionId = responseData.TransactionID || responseData.PlutusTransactionReferenceID || "N/A";
+        const summary = this.getResultSummary(responseData, "result");
+
+        this.resultStatus.className = `result-pill ${summary.badgeClass}`;
+        this.resultStatus.textContent = summary.badgeText;
+        this.resultMessage.textContent = summary.detail || summary.message;
+        this.resultAmount.textContent = amountText;
+        this.resultReference.textContent = reference;
+        this.resultTransactionId.textContent = transactionId;
+    }
+
+    getResultSummary(responseData, kind = "") {
+        const responseCode = responseData.ResponseCode;
+        const responseMessage = String(responseData.ResponseMessage || "");
+        const status = String(responseData.Status || "");
+
+        if (responseData.ResponseCode === "00" && responseData.Status === "APPROVED") {
+            return {
+                badgeClass: "approved",
+                badgeText: "Approved",
+                message: "Approved",
+                detail: responseData.Message || "Transaction approved successfully"
+            };
+        }
+
+        if (responseCode === 0 && /TXN APPROVED|APPROVED/i.test(responseMessage)) {
+            return {
+                badgeClass: "approved",
+                badgeText: "Approved",
+                message: "Approved",
+                detail: responseMessage || "Transaction approved successfully"
+            };
+        }
+
+        if (status === "DECLINED") {
+            return {
+                badgeClass: "declined",
+                badgeText: "Declined",
+                message: "Declined",
+                detail: responseData.Message || "Transaction declined"
+            };
+        }
+
+        if (responseCode === 1001 || responseCode === "1001" || responseCode === 202 || /PENDING|UPLOADED/i.test(responseMessage)) {
+            return {
+                badgeClass: "processing",
+                badgeText: "Pending",
+                message: "Pending",
+                detail: responseMessage || "Transaction is still processing"
+            };
+        }
+
+        if (responseCode === 1008 || /VOIDED|CANCELLED/i.test(responseMessage)) {
+            return {
+                badgeClass: "declined",
+                badgeText: "Cancelled",
+                message: "Cancelled",
+                detail: responseMessage || "Transaction cancelled"
+            };
+        }
+
+        if (responseData.ResponseCode === "91" || status === "TIMEOUT" || /NO RESPONSE|TIMEOUT/i.test(responseMessage)) {
+            return {
+                badgeClass: "timeout",
+                badgeText: "Timeout",
+                message: "Timeout",
+                detail: responseData.Message || responseMessage || "No bank response"
+            };
+        }
+
+        if (kind === "cloud_upload" && responseCode === 0) {
+            return {
+                badgeClass: "processing",
+                badgeText: "Initiated",
+                message: "Initiated",
+                detail: responseMessage || "Transaction initiated successfully"
+            };
+        }
+
+        if (kind === "cloud_manual_resolution") {
+            return {
+                badgeClass: "processing",
+                badgeText: "Selected",
+                message: "Selected",
+                detail: responseMessage || "Simulator outcome selected"
+            };
+        }
+
+        return {
+            badgeClass: "failed",
+            badgeText: "Failed",
+            message: "Failed",
+            detail: responseData.Message || responseMessage || "Transaction failed"
+        };
+    }
+
+    renderPluralFeed(entries) {
+        // Handle both legacy plural and new pay_by_link_v2
+        const pblEntries = entries.filter(e => e.kind === "pay_by_link_v2");
+        
+        if (!pblEntries.length) {
+            this.renderEmptyPluralFeed();
+            return;
+        }
+
+        this.pluralTransactionBody.innerHTML = "";
+        pblEntries.forEach((entry) => {
+            const txn = entry.response || {};
+            const linkId = txn.payment_link_id;
+            const merchantRef = txn.merchant_payment_link_reference;
+            const amount = this.formatAmount(txn.amount_paise);
+            const linkStatus = txn.link_status;
+            const orderStatus = txn.order_status;
+            const webhookStatus = txn.webhook_status || "none";
+            const created = this.formatTime(entry.timestamp);
+            const linkUrl = `${this.baseUrl}/sim/pay-link/${linkId}`;
+
+            const row = document.createElement("tr");
+            row.innerHTML = `
+                <td><small>${this.escapeHtml(linkId)}</small></td>
+                <td><strong>${this.escapeHtml(merchantRef)}</strong></td>
+                <td>${this.escapeHtml(amount)}</td>
+                <td><span class="status-badge ${this.getStatusColor(linkStatus)}">${this.escapeHtml(linkStatus)}</span></td>
+                <td><span class="status-badge ${this.getStatusColor(orderStatus)}">${this.escapeHtml(orderStatus)}</span></td>
+                <td><span class="status-badge ${this.getWebhookColor(webhookStatus)}">${this.escapeHtml(webhookStatus)}</span></td>
+                <td><small>${this.escapeHtml(created)}</small></td>
+                <td class="action-cell">
+                    <div class="action-buttons">
+                        <a href="${linkUrl}" target="_blank" class="mini-action-btn">Open Link</a>
+                        <button class="mini-action-btn" onclick="terminal.copyToClipboard('${linkUrl}')">Copy URL</button>
+                        ${linkStatus === 'PAYMENT_INITIATED' ? `
+                            <button class="mini-action-btn mini-approve" onclick="terminal.resolvePbl('${linkId}', 'SUCCESS')">Approve</button>
+                            <button class="mini-action-btn mini-decline" onclick="terminal.resolvePbl('${linkId}', 'FAILED')">Decline</button>
+                        ` : ""}
+                        ${(linkStatus === 'CREATED' || linkStatus === 'CLICKED') ? `
+                            <button class="mini-action-btn" onclick="terminal.cancelPbl('${linkId}')">Cancel</button>
+                        ` : ""}
+                        <button class="mini-action-btn" onclick="terminal.resendPbl('${linkId}')">Resend</button>
+                    </div>
+                </td>
+            `;
+            this.pluralTransactionBody.appendChild(row);
+        });
+    }
+
+    getStatusColor(status) {
+        const colors = {
+            'CREATED': 'blue',
+            'CLICKED': 'amber',
+            'PAYMENT_INITIATED': 'amber',
+            'PROCESSED': 'green',
+            'ATTEMPTED': 'orange',
+            'FAILED': 'red',
+            'CANCELLED': 'grey',
+            'EXPIRED': 'grey',
+            'PENDING': 'amber',
+            'AUTHORIZED': 'green'
+        };
+        return colors[status] || 'grey';
+    }
+
+    getWebhookColor(status) {
+        if (status === 'FIRED') return 'green';
+        if (status === 'RETRY_EXHAUSTED') return 'red';
+        return 'grey';
+    }
+
+    async resolvePbl(linkId, outcome) {
+        try {
+            const resp = await fetch(`${this.baseUrl}/api/pay/v1/payment-links/${linkId}/sim-resolve`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ outcome: outcome, payment_method: 'UPI' })
+            });
+            if (resp.ok) {
+                this.addLog(`Link ${linkId} resolved: ${outcome}`, 'complete');
+                this.refreshTransactions();
+            }
+        } catch (e) {
+            this.addLog('Resolve failed', 'error', e.message);
+        }
+    }
+
+    async cancelPbl(linkId) {
+        try {
+            const token = await this.getInternalToken();
+            const resp = await fetch(`${this.baseUrl}/api/pay/v1/payment-links/${linkId}`, {
+                method: 'DELETE',
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+            if (resp.ok) {
+                this.addLog(`Link ${linkId} cancelled`, 'complete');
+                this.refreshTransactions();
+            }
+        } catch (e) {
+            this.addLog('Cancel failed', 'error', e.message);
+        }
+    }
+
+    async resendPbl(linkId) {
+        try {
+            const token = await this.getInternalToken();
+            const resp = await fetch(`${this.baseUrl}/api/pay/v1/payment-links/${linkId}/resend`, {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+            if (resp.ok) {
+                this.addLog(`Resend notification for ${linkId}`, 'complete');
+            }
+        } catch (e) {
+            this.addLog('Resend failed', 'error', e.message);
+        }
+    }
+
+    copyToClipboard(text) {
+        navigator.clipboard.writeText(text).then(() => {
+            this.addLog('Copied to clipboard', 'complete', text);
+        });
+    }
+
+    async getInternalToken() {
+        const resp = await fetch(`${this.baseUrl}/api/auth/v1/token`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                client_id: 'SIM_CLIENT_ID_DEMO',
+                client_secret: 'SIM_CLIENT_SECRET_DEMO',
+                grant_type: 'client_credentials'
+            })
+        });
+        const data = await resp.json();
+        return data.access_token;
+    }
+
+    renderEmptyPluralFeed() {
+        if (this.pluralTransactionBody) {
+            this.pluralTransactionBody.innerHTML = '<tr><td colspan="8" class="empty-state">No Plural payments found.</td></tr>';
+        }
+    }
+
+    async createPaymentLink() {
+        const amount = parseFloat(this.linkAmountInput.value);
+        const reference = this.linkRefInput.value.trim();
+        const mobile = this.linkMobileInput.value;
+        const email = this.linkEmailInput.value;
+        const desc = this.linkDescInput.value || `Payment for ${reference}`;
+        const expiryHours = parseInt(this.linkExpiryInput.value) || 24;
+
+        if (isNaN(amount) || amount <= 0) {
+            this.addLog("Invalid amount.", "error");
+            return;
+        }
+
+        try {
+            const token = await this.getInternalToken();
+            
+            // Format expiry date for now + hours
+            const expiryDate = new Date();
+            expiryDate.setHours(expiryDate.getHours() + expiryHours);
+
+            const response = await fetch(`${this.baseUrl}/api/pay/v1/payment-links`, {
+                method: "POST",
+                headers: { 
+                    "Content-Type": "application/json",
+                    "Authorization": `Bearer ${token}`,
+                    "Request-ID": crypto.randomUUID(),
+                    "Request-Timestamp": new Date().toISOString()
+                },
+                body: JSON.stringify({
+                    merchant_payment_link_reference: reference,
+                    amount: { value: Math.round(amount * 100), currency: "INR" },
+                    description: desc,
+                    expiry_date: expiryDate.toISOString(),
+                    customer: {
+                        first_name: "Test Customer",
+                        mobile_number: mobile,
+                        email_id: email
+                    }
+                })
+            });
+
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || "Failed to create link");
+
+            this.linkUrlDisplay.textContent = data.payment_link_url;
+            this.openLinkBtn.href = data.payment_link_url;
+            this.linkResultArea.classList.remove("hidden");
+            this.addLog("Payment link created.", "complete", reference);
+            this.refreshTransactions();
+        } catch (error) {
+            this.addLog("Link creation failed.", "error", error.message);
+        }
+    }
+
+    refreshTransactions() {
+        fetch(`${this.baseUrl}/api/transactions`)
+            .then((response) => {
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status}`);
+                }
+                return response.json();
+            })
+            .then((entries) => {
+                // Filter out PBL entries from the main feed
+                const normalLogs = entries.filter(e => e.kind !== "pay_by_link_v2");
+                this.renderTransactionFeed(normalLogs.slice(0, 8));
+                
+                if (this.pluralRefreshToggle && this.pluralRefreshToggle.checked) {
+                    this.renderPluralFeed(entries);
+                }
+            })
+            .catch(() => {
+                this.renderEmptyFeed();
+                this.renderEmptyPluralFeed();
+            });
+    }
+
+    async refreshIntegrationConfig() {
+        try {
+            const response = await fetch(`${this.baseUrl}/api/integration-config`);
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
+
+            const data = await response.json();
+            const machine = data.pinelabs_machine_config || {};
+
+            this.doctypeConfig.innerHTML = `
+                <div class="result-card">
+                    <span>Simulator Settings</span>
+                    <strong>Base URL: ${this.escapeHtml(data.base_url || "-")}</strong>
+                    <p>Token Endpoint: ${this.escapeHtml(data.token_endpoint || "-")}</p>
+                    <p>Create Link: ${this.escapeHtml(data.create_link_endpoint || "-")}</p>
+                    <p>Client ID: ${this.escapeHtml(data.client_id || "-")}</p>
+                </div>
+                <div class="result-card">
+                    <span>Webhook Config</span>
+                    <strong>URL: ${this.escapeHtml(data.webhook_callback_url || "-")}</strong>
+                    <p>Enabled: ${this.escapeHtml(data.webhook_enabled)}</p>
+                    <p>Mode: ${this.escapeHtml(data.simulator_mode)}</p>
+                </div>
+                <div class="result-card">
+                    <span>Machine Config</span>
+                    <strong>Merchant ID: ${this.escapeHtml(machine.merchant_id || "-")}</strong>
+                    <p>Terminal ID: ${this.escapeHtml(machine.terminal_id || "-")}</p>
+                    <p>Device No: ${this.escapeHtml(machine.device_number || "-")}</p>
+                </div>
+            `;
+        } catch (error) {
+            this.doctypeConfig.innerHTML = `
+                <div class="result-card">
+                    <span>Error</span>
+                    <strong>Could not load doctype setup</strong>
+                    <p>${this.escapeHtml(error.message)}</p>
+                </div>
+            `;
+        }
+    }
+
+    renderTransactionFeed(entries) {
+        if (!entries.length) {
+            this.renderEmptyFeed();
+            return;
+        }
+
+        this.transactionFeed.innerHTML = "";
+        entries.forEach((entry) => {
+            const requestData = entry.request || {};
+            const responseData = entry.response || {};
+            const kind = entry.kind || "";
+            const summary = this.getResultSummary(responseData, kind);
+            const item = document.createElement("details");
+            item.className = `feed-item ${summary.badgeClass}`;
+            item.innerHTML = `
+                <summary class="feed-summary">
+                    <div class="feed-top">
+                        <span class="feed-type">${this.escapeHtml(summary.badgeText)}</span>
+                        <small>${this.escapeHtml(this.formatTime(entry.timestamp))}</small>
+                    </div>
+                    <span>Reference</span>
+                    <strong>${this.escapeHtml(requestData.MerchantReferenceNumber || requestData.TransactionNumber || "-")}</strong>
+                    <p>${this.escapeHtml(this.formatAmount(requestData.Amount))} | ${this.escapeHtml(responseData.Message || responseData.Status || responseData.ResponseMessage || "")}</p>
+                    <small>ID: ${this.escapeHtml(responseData.TransactionID || responseData.PlutusTransactionReferenceID || "N/A")}</small>
+                    <small>Log Type: ${this.escapeHtml(kind || "payment")}</small>
+                </summary>
+                <div class="feed-detail">
+                    <div class="json-block">
+                        <span>Request</span>
+                        <pre>${this.escapeHtml(this.formatJson(requestData))}</pre>
+                    </div>
+                    <div class="json-block">
+                        <span>Response</span>
+                        <pre>${this.escapeHtml(this.formatJson(responseData))}</pre>
+                    </div>
+                </div>
+            `;
+            this.transactionFeed.appendChild(item);
+        });
+    }
+
+    addLog(title, className = "", detail = "") {
+        const empty = this.activityLog.querySelector(".empty-state");
+        if (empty) {
+            empty.remove();
+        }
+
+        const item = document.createElement("article");
+        item.className = `log-item ${className}`;
+        item.innerHTML = `
+            <span>${this.escapeHtml(new Date().toLocaleTimeString())}</span>
+            <strong>${this.escapeHtml(title)}</strong>
+            <p>${this.escapeHtml(detail || "No extra details")}</p>
+        `;
+        this.activityLog.prepend(item);
+
+        while (this.activityLog.children.length > 10) {
+            this.activityLog.removeChild(this.activityLog.lastChild);
+        }
+    }
+
+    renderEmptyLog() {
+        this.activityLog.innerHTML = '<div class="empty-state">Machine state changes will appear here.</div>';
+    }
+
+    renderEmptyFeed() {
+        this.transactionFeed.innerHTML = '<div class="empty-state">Recent payments will appear here.</div>';
+    }
+
+    formatAmount(amountPaise) {
+        if (amountPaise in [null, undefined, ""]) {
+            return "-";
+        }
+        return `₹${(Number(amountPaise) / 100).toFixed(2)}`;
+    }
+
+    formatTime(timestamp) {
+        if (!timestamp) {
+            return "now";
+        }
+        const date = new Date(timestamp);
+        return Number.isNaN(date.getTime()) ? "now" : date.toLocaleTimeString();
+    }
+
+    formatJson(value) {
+        return JSON.stringify(value || {}, null, 2);
+    }
+
+    escapeHtml(value) {
+        return String(value)
+            .replaceAll("&", "&amp;")
+            .replaceAll("<", "&lt;")
+            .replaceAll(">", "&gt;")
+            .replaceAll('"', "&quot;")
+            .replaceAll("'", "&#39;");
+    }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+    window.terminal = new PineLabsTerminal();
+});

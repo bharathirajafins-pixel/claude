@@ -1,0 +1,33 @@
+// -*- coding: utf-8 -*-
+// Copyright (c) 2026, Pinelabs Fin contributors
+// For license information, please see license.txt
+
+const MAPPING_TYPE_TO_DOCTYPE = {
+	User: "User",
+	Warehouse: "Warehouse",
+	Company: "Company",
+	"POS Profile": "POS Profile",
+};
+
+frappe.ui.form.on("Pinelabs Machine Mapping", {
+	mapping_type(frm) {
+		const target = MAPPING_TYPE_TO_DOCTYPE[frm.doc.mapping_type] || "";
+		// Setting reference_doctype reroutes the Dynamic Link picker to the
+		// right doctype. Clear reference_name when the type changes so a
+		// stale value doesn't carry over.
+		if (frm.doc.reference_doctype !== target) {
+			frm.set_value("reference_doctype", target);
+			frm.set_value("reference_name", null);
+		}
+	},
+	refresh(frm) {
+		// On a fresh form, set the default reference_doctype so the picker
+		// is immediately usable.
+		if (frm.is_new() && frm.doc.mapping_type && !frm.doc.reference_doctype) {
+			frm.set_value(
+				"reference_doctype",
+				MAPPING_TYPE_TO_DOCTYPE[frm.doc.mapping_type] || "",
+			);
+		}
+	},
+});

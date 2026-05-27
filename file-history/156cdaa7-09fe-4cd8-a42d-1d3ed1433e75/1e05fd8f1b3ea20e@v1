@@ -1,0 +1,124 @@
+# -*- coding: utf-8 -*-
+import frappe
+import unittest
+import json
+import hmac
+import hashlib
+from pinelabs_fin.api.payment_link import generate_payment_link, handle_webhook
+
+class TestPaymentLink(unittest.TestCase):
+	def setUp(self):
+		# Create Mode of Payment and Account
+		mop_name = "PineLabs - Card"
+		if not frappe.db.exists("Mode of Payment", mop_name):
+			mop = frappe.get_doc({
+				"doctype": "Mode of Payment",
+				"mode_of_payment": mop_name,
+				"enabled": 1,
+				"accounts": [{
+					"company": "_Test Company",
+					"default_account": "Cash - _TC"
+				}]
+			}).insert(ignore_permissions=True)
+		else:
+			mop = frappe.get_doc("Mode of Payment", mop_name)
+			if not any(a.company == "_Test Company" for a in mop.accounts):
+				mop.append("accounts", {
+					"company": "_Test Company",
+					"default_account": "Cash - _TC"
+				})
+				mop.save(ignore_permissions=True)
+
+		# Setup Pinelabs Settings
+		settings = frappe.get_single("Pinelabs Settings")
+		settings.enabled = 1
+		if not settings.payment_modes:
+			settings.append("payment_modes", {
+				"mode_of_payment": "PineLabs - Card",
+				"label": "Card",
+				"allowed_payment_mode": 1
+			})
+		settings.flags.ignore_mandatory = True
+		settings.save(ignore_permissions=True)
+
+		# Create a test Sales Invoice
+		self.invoice = frappe.get_doc({
+			"doctype": "Sales Invoice",
+			"customer": "_Test Customer",
+			"company": "_Test Company",
+			"debit_to": "_Test Receivable - _TC",
+			"items": [{
+				"item_code": "_Test Item",
+				"qty": 1,
+				"rate": 100
+			}],
+			"due_date": frappe.utils.nowdate()
+		})
+		self.invoice.insert()
+		self.invoice.submit()
+
+	def tearDown(self):
+		frappe.db.rollback()
+
+	def test_signature_validation(self):
+		# Set a test secret
+		frappe.conf.pine_webhook_secret = "test_secret"
+		
+		payload = {
+			"event_type": "ORDER_PROCESSED",
+			"data": {
+				"merchant_order_reference": self.invoice.name,
+				"status": "PROCESSED",
+				"order_id": "v1-pl-123",
+				"payment_mode": "Card"
+			}
+		}
+		raw_data_str = json.dumps(payload, separators=(',', ':'))
+		raw_data_bytes = raw_data_str.encode("utf-8")
+		
+		sig = hmac.new(b"test_secret", raw_data_bytes, hashlib.sha256).hexdigest()
+		
+		# Mock frappe.request
+		class MockRequest:
+			method = "POST"
+			headers = {"X-Verify": sig}
+			def get_json(self): return payload
+			def get_data(self, as_text=False): 
+				return raw_data_str if as_text else raw_data_bytes
+		
+		frappe.request = MockRequest()
+		
+		# This should not throw if signature is valid
+		try:
+			# We need to mock the log check too or create a log
+			frappe.get_doc({
+				"doctype": "Pinelabs Payment Link Log",
+				"merchant_ref": self.invoice.name,
+				"pine_order_id": "v1-pl-123",
+				"payment_link": "http://link",
+				"amount": 100,
+				"status": "Pending",
+				"source_doctype": "Sales Invoice",
+				"source_docname": self.invoice.name,
+				"expiry_time": frappe.utils.now_datetime()
+			}).insert()
+			
+			result = handle_webhook()
+			self.assertTrue(result.get("success"), msg=f"Webhook failed: {result.get('message')}")
+			
+			# Verify invoice status
+			self.invoice.reload()
+			self.assertEqual(self.invoice.pinelabs_payment_status, "Paid")
+			
+			# Verify Payment Entry creation (since invoice was submitted)
+			pe = frappe.db.get_value("Payment Entry", {"reference_no": "v1-pl-123"}, "name")
+			self.assertTrue(pe)
+			
+		except Exception as e:
+			import traceback
+			self.fail(f"handle_webhook raised {type(e).__name__} unexpectedly: {e}\n{traceback.format_exc()}")
+		finally:
+			# Clean up mock
+			frappe.request = None
+			if hasattr(frappe.conf, "pine_webhook_secret"):
+				del frappe.conf.pine_webhook_secret

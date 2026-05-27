@@ -1,0 +1,331 @@
+import frappe
+from frappe import _
+from frappe.utils import flt
+
+
+TERMINAL_PAYMENT_HANDLER_HOOK = "fin_pos_terminal_payment_handlers"
+
+
+def _iter_terminal_handlers():
+	handlers = frappe.get_hooks(TERMINAL_PAYMENT_HANDLER_HOOK, default=[])
+	frappe.logger().warning(f"FIN POS registered terminal handlers: {handlers}")
+	for path in handlers:
+		try:
+			handler_cls = frappe.get_attr(path)
+			yield handler_cls()
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), f"FIN POS Terminal Handler Load Failed: {path}")
+
+
+def _get_handler_for_mode(mode_of_payment):
+	for handler in _iter_terminal_handlers():
+		try:
+			if handler.supports_mode(mode_of_payment):
+				return handler
+		except Exception:
+			frappe.log_error(
+				frappe.get_traceback(),
+				f"FIN POS Terminal Handler supports_mode Failed: {handler.__class__.__name__}",
+			)
+	return None
+
+
+def _get_handler_for_transaction(transaction_reference):
+	for handler in _iter_terminal_handlers():
+		try:
+			if handler.has_transaction(transaction_reference):
+				return handler
+		except Exception:
+			frappe.log_error(
+				frappe.get_traceback(),
+				f"FIN POS Terminal Handler has_transaction Failed: {handler.__class__.__name__}",
+			)
+	return None
+
+
+def _throw_no_handler(mode_of_payment=None):
+	if mode_of_payment:
+		frappe.throw(
+			_("No terminal payment plugin is configured for Mode of Payment {0}.").format(
+				frappe.bold(mode_of_payment)
+			)
+	)
+	frappe.throw(_("No terminal payment plugin is configured."))
+
+
+@frappe.whitelist()
+def get_terminal_payment_config(mode_of_payment=None):
+	handler = (
+		_get_handler_for_mode(mode_of_payment) if mode_of_payment else next(_iter_terminal_handlers(), None)
+	)
+	if not handler:
+		return {"enabled": False, "available": False}
+	return handler.get_config(mode_of_payment=mode_of_payment)
+
+
+@frappe.whitelist()
+def initiate_terminal_payment(
+	invoice_name,
+	amount,
+	mode_of_payment,
+	source_system=None,
+	source_doctype=None,
+	source_docname=None,
+):
+	frappe.logger().warning(
+		f"FIN POS initiate_terminal_payment: mode_of_payment={mode_of_payment}, amount={amount}"
+	)
+	handler = _get_handler_for_mode(mode_of_payment)
+	frappe.logger().warning(f"FIN POS handler found: {handler}")
+	if not handler:
+		_throw_no_handler(mode_of_payment)
+
+	return handler.initiate_payment(
+		invoice_name=invoice_name,
+		amount=amount,
+		mode_of_payment=mode_of_payment,
+		metadata={
+			"source_system": source_system,
+			"source_doctype": source_doctype,
+			"source_docname": source_docname,
+		},
+	)
+
+
+@frappe.whitelist()
+def get_terminal_payment_status(transaction_reference):
+	handler = _get_handler_for_transaction(transaction_reference)
+	if not handler:
+		return {
+			"success": False,
+			"status": "Unknown",
+			"transaction_reference": transaction_reference,
+			"invoice_name": None,
+			"invoice_doctype": None,
+			"invoice_finalized": False,
+			"finalization_status": "missing",
+			"error": _("No terminal payment plugin could resolve this transaction."),
+		}
+
+	return handler.check_status(transaction_reference=transaction_reference)
+
+
+@frappe.whitelist()
+def cancel_terminal_payment(transaction_reference):
+	handler = _get_handler_for_transaction(transaction_reference)
+	if not handler:
+		return {
+			"success": False,
+			"status": "Unknown",
+			"transaction_reference": transaction_reference,
+			"invoice_name": None,
+			"invoice_doctype": None,
+			"invoice_finalized": False,
+			"finalization_status": "missing",
+			"error": _("No terminal payment plugin could resolve this transaction."),
+		}
+
+	return handler.cancel_payment(transaction_reference=transaction_reference)
+
+
+# ========================================================================
+# PINE LABS SPECIFIC PAYMENT APIS
+# ========================================================================
+
+@frappe.whitelist()
+def create_draft_invoice_for_payment(event):
+    """Create a draft POS Invoice when a payment button is clicked.
+    Expected `event` dict keys:
+        - pos_session_name: name of the POS Session document
+        - customer: customer identifier (optional if session already has one)
+    Returns a dict with the newly created invoice's doctype, name, and payable amount.
+    """
+    try:
+        # Load the POS Session containing items and tax info
+        pos_session = frappe.get_doc('POS Session', event.get('pos_session_name'))
+        if not pos_session:
+            frappe.throw("POS Session not found", frappe.DoesNotExistError)
+
+        # Ensure there are line items to invoice
+        if not getattr(pos_session, 'items', []):
+            frappe.throw("POS Session has no items to invoice", frappe.ValidationError)
+
+        # Create a new draft POS Invoice
+        invoice_doc = frappe.new_doc('POS Invoice')
+        invoice_doc.set_values({
+            'payment_method': getattr(pos_session, 'payment_method', 'POS'),
+            'point_of_sale': pos_session.name,
+            'customer': event.get('customer') or getattr(pos_session, 'customer', None),
+            'taxes_and_charges': getattr(pos_session, 'taxes_and_charges', []),
+            'items': [
+                {
+                    'item_code': item.item_code,
+                    'qty': flt(item.qty),
+                    'rate': flt(item.rate)
+                } for item in getattr(pos_session, 'items', [])
+            ],
+            'docstatus': 0  # Draft status
+        })
+
+        # Calculate taxes, totals, and payable amount
+        invoice_doc.calculate_taxes_and_totals()
+        # Ensure payable_amount is populated (fallback to grand_total)
+        if not getattr(invoice_doc, 'payable_amount', None):
+            invoice_doc.payable_amount = flt(invoice_doc.grand_total)
+
+        # Save the draft invoice (ignore permissions as POS may have limited rights)
+        invoice_doc.save(ignore_permissions=True)
+
+        return {
+            'doctype': invoice_doc.doctype,
+            'name': invoice_doc.name,
+            'amount': invoice_doc.payable_amount
+        }
+    except Exception as e:
+        frappe.log_error(frappe.get_traceback(), "FIN POS Draft Invoice Creation Failed")
+        raise
+
+@frappe.whitelist()
+def initiate_upi_payment(
+	invoice_name,
+	amount,
+	source_doctype="POS Invoice",
+	machine_name=None,
+):
+	"""Initiate UPI payment via Pine Labs terminal.
+	Ensures the invoice has a payable_amount calculated.
+	"""
+	try:
+		# Load the invoice document
+		doc = frappe.get_doc(source_doctype, invoice_name)
+		# Ensure payable_amount is present
+		if not getattr(doc, "payable_amount", None):
+			# Calculate taxes and totals to populate payable_amount
+			doc.calculate_taxes_and_totals()
+			# Fallback to grand_total if payable_amount still missing
+			if not getattr(doc, "payable_amount", None):
+				doc.payable_amount = flt(doc.grand_total)
+			# Save the updated invoice (ignore permissions)
+			doc.save(ignore_permissions=True)
+
+		# Use the calculated payable amount if amount not provided or mismatched
+		if not amount or flt(amount) != flt(doc.payable_amount):
+			amount = doc.payable_amount
+
+		frappe.logger().info(f"FIN POS: Initiating UPI payment for invoice {invoice_name}, amount {amount}")
+
+		# Import the function to call it directly
+		from pinelabs_fin.api.pos_endpoints import initiate_payment as pinelabs_initiate
+
+		result = pinelabs_initiate(
+			invoice_name=invoice_name,
+			amount=amount,
+			payment_mode="UPI",
+			allowed_payment_mode=11,  # UPI code
+			mode_of_payment=None,  # Will be auto-resolved by pinelabs_fin
+			source_doctype=source_doctype,
+			source_docname=invoice_name,
+			machine_name=machine_name,
+		)
+
+		frappe.logger().info(f"FIN POS: UPI payment initiation result: {result}")
+		return result
+
+	except ImportError as e:
+		frappe.log_error(frappe.get_traceback(), "FIN POS Pine Labs App Not Installed")
+		frappe.logger().error(f"FIN POS: Pine Labs import error: {str(e)}")
+		return {
+			"success": False,
+			"error": "Pine Labs app not installed",
+			"message": _("Pine Labs integration is not installed. Please contact administrator.")
+		}
+	except Exception as e:
+		frappe.log_error(frappe.get_traceback(), "FIN POS UPI Payment Initiation Failed")
+		frappe.logger().error(f"FIN POS: UPI payment error: {str(e)}")
+		return {
+			"success": False,
+			"error": str(e),
+			"message": _("Failed to initiate UPI payment. Error: {0}").format(str(e))
+		}
+
+
+@frappe.whitelist()
+def initiate_card_payment(
+	invoice_name,
+	amount,
+	source_doctype="POS Invoice",
+	machine_name=None,
+):
+	"""Initiate Card payment via Pine Labs terminal."""
+	try:
+		frappe.logger().info(f"FIN POS: Initiating Card payment for invoice {invoice_name}, amount {amount}")
+
+		# Import the function to call it directly
+		from pinelabs_fin.api.pos_endpoints import initiate_payment as pinelabs_initiate
+
+		result = pinelabs_initiate(
+			invoice_name=invoice_name,
+			amount=amount,
+			payment_mode="Card",
+			allowed_payment_mode=1,  # Card code
+			mode_of_payment=None,  # Will be auto-resolved by pinelabs_fin
+			source_doctype=source_doctype,
+			source_docname=invoice_name,
+			machine_name=machine_name,
+		)
+
+		frappe.logger().info(f"FIN POS: Card payment initiation result: {result}")
+		return result
+
+	except ImportError as e:
+		frappe.log_error(frappe.get_traceback(), "FIN POS Pine Labs App Not Installed")
+		frappe.logger().error(f"FIN POS: Pine Labs import error: {str(e)}")
+		return {
+			"success": False,
+			"error": "Pine Labs app not installed",
+			"message": _("Pine Labs integration is not installed. Please contact administrator.")
+		}
+	except Exception as e:
+		frappe.log_error(frappe.get_traceback(), "FIN POS Card Payment Initiation Failed")
+		frappe.logger().error(f"FIN POS: Card payment error: {str(e)}")
+		return {
+			"success": False,
+			"error": str(e),
+			"message": _("Failed to initiate Card payment. Error: {0}").format(str(e))
+		}
+
+
+@frappe.whitelist()
+def check_pinelabs_payment_status(transaction_reference):
+	"""Check payment status from Pine Labs terminal."""
+	try:
+		frappe.logger().info(f"FIN POS: Checking payment status for reference {transaction_reference}")
+
+		# Import the function to call it directly
+		from pinelabs_fin.api.pos_endpoints import check_payment_status as pinelabs_check_status
+
+		result = pinelabs_check_status(transaction_reference=transaction_reference)
+
+		frappe.logger().info(f"FIN POS: Payment status result: {result}")
+		return result
+
+	except ImportError as e:
+		frappe.log_error(frappe.get_traceback(), "FIN POS Pine Labs App Not Installed")
+		frappe.logger().error(f"FIN POS: Pine Labs import error: {str(e)}")
+		return {
+			"success": False,
+			"status": "Unknown",
+			"transaction_reference": transaction_reference,
+			"error": "Pine Labs app not installed",
+			"message": _("Pine Labs integration is not installed. Please contact administrator.")
+		}
+	except Exception as e:
+		frappe.log_error(frappe.get_traceback(), "FIN POS Payment Status Check Failed")
+		frappe.logger().error(f"FIN POS: Payment status error: {str(e)}")
+		return {
+			"success": False,
+			"status": "Unknown",
+			"transaction_reference": transaction_reference,
+			"error": str(e),
+			"message": _("Failed to check payment status. Error: {0}").format(str(e))
+		}

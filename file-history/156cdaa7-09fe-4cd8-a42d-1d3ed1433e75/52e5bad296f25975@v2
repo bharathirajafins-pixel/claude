@@ -1,0 +1,206 @@
+// -*- coding: utf-8 -*-
+// Copyright (c) 2024, Your Company and contributors
+// For license information, please see license.txt
+
+frappe.ui.form.on('Sales Invoice', {
+    refresh: function(frm) {
+        // Only show button for submitted invoices with outstanding amount
+        if (frm.doc.docstatus === 1 && frm.doc.outstanding_amount > 0) {
+            // Check if payment link already exists and is not paid
+            if (!frm.doc.pinelabs_payment_link_url || frm.doc.pinelabs_payment_status !== 'Paid') {
+
+                if (!frm.doc.pinelabs_payment_link_url) {
+                    frm.add_custom_button(__('Generate Pay Link'), function() {
+                        pinelabs_generate_link(frm);
+                    }, __('Pine Labs'));
+                } else {
+                    frm.add_custom_button(__('Check Payment Status'), function() {
+                        pinelabs_check_link_status(frm);
+                    }, __('Pine Labs'));
+
+                    frm.add_custom_button(__('View Pay Link'), function() {
+                        window.open(frm.doc.pinelabs_payment_link_url, '_blank');
+                    }, __('Pine Labs'));
+
+                    frm.add_custom_button(__('Regenerate Pay Link'), function() {
+                        frappe.confirm(__('This will generate a new payment link. Continue?'), function() {
+                            pinelabs_generate_link(frm);
+                        });
+                    }, __('Pine Labs'));
+                }
+
+                // Direct Net Banking — gated server-side by allow_direct_netbanking;
+                // we always show the entry point and let the backend reject if disabled.
+                if (frm.doc.pinelabs_payment_status !== 'Paid') {
+                    frm.add_custom_button(__('Pay via Net Banking'), function() {
+                        pinelabs_open_netbanking_dialog(frm);
+                    }, __('Pine Labs'));
+                }
+            }
+
+            // Show payment status indicator
+            if (frm.doc.pinelabs_payment_status) {
+                let status_color = {
+                    'Pending': 'orange',
+                    'Paid': 'green',
+                    'Failed': 'red',
+                    'Expired': 'gray'
+                }[frm.doc.pinelabs_payment_status] || 'gray';
+
+                // Safely handle indicator clearing to avoid 'clear_indicator' errors in some Frappe versions
+                if (frm.dashboard && frm.dashboard.clear_indicators) {
+                    frm.dashboard.clear_indicators();
+                }
+
+                frm.dashboard.add_indicator(
+                    __('Pine Labs Link: {0}', [frm.doc.pinelabs_payment_status]),
+                    status_color
+                );
+            }
+        }
+    }
+});
+
+function pinelabs_generate_link(frm) {
+    console.log("[Pinelabs] Clicked 'Generate Pay Link' for:", frm.doctype, frm.docname);
+    
+    frappe.call({
+        method: 'pinelabs_fin.api.endpoints.generate_payment_link',
+        args: {
+            doctype: frm.doctype,
+            docname: frm.docname,
+            expiry_minutes: 1440
+        },
+        freeze: true,
+        freeze_message: __('Generating Payment Link...'),
+        callback: function(r) {
+            console.log("[Pinelabs] API Response for generate_payment_link:", r);
+            if (r.message && r.message.success) {
+                frappe.show_alert({
+                    message: __('Payment link generated and sent to customer.'),
+                    indicator: 'green'
+                });
+                frm.reload_doc();
+            } else {
+                console.error("[Pinelabs] Generate Link Failed:", r.message ? r.message.error : "Unknown Error");
+                frappe.msgprint({
+                    title: __('Error'),
+                    message: (r.message && r.message.error) || __('Failed to generate payment link'),
+                    indicator: 'red'
+                });
+            }
+        }
+    });
+}
+
+function pinelabs_check_link_status(frm) {
+    console.log("[Pinelabs] Clicked 'Check Payment Status' for:", frm.doctype, frm.docname);
+
+    frappe.call({
+        method: 'pinelabs_fin.api.endpoints.check_payment_link_status',
+        args: {
+            docname: frm.docname,
+            doctype: frm.doctype
+        },
+        freeze: true,
+        freeze_message: __('Checking Payment Status...'),
+        callback: function(r) {
+            console.log("[Pinelabs] API Response for check_payment_link_status:", r);
+            if (r.message && r.message.success) {
+                frappe.show_alert({
+                    message: __('Status: {0}', [r.message.status]),
+                    indicator: r.message.status === 'PROCESSED' ? 'green' : 'blue'
+                });
+                frm.reload_doc();
+            } else {
+                console.error("[Pinelabs] Status Check Failed:", r.message ? r.message.error : "Unknown Error");
+                frappe.msgprint({
+                    title: __('Status Check Failed'),
+                    message: (r.message && r.message.error) || __('Could not fetch status from Pine Labs'),
+                    indicator: 'red'
+                });
+            }
+        }
+    }
+);
+}
+
+// Add similar handler for Payment Request
+frappe.ui.form.on('Payment Request', {
+    refresh: function(frm) {
+        if (frm.doc.docstatus === 1 && !frm.doc.pinelabs_payment_link_url) {
+            frm.add_custom_button(__('Generate Pay Link'), function() {
+                pinelabs_generate_link(frm);
+            }, __('Pine Labs'));
+        } else if (frm.doc.pinelabs_payment_link_url && frm.doc.pinelabs_payment_status !== 'Paid') {
+            frm.add_custom_button(__('Check Pay Link Status'), function() {
+                pinelabs_check_link_status(frm);
+            }, __('Pine Labs'));
+        }
+
+        if (frm.doc.docstatus === 1 && frm.doc.pinelabs_payment_status !== 'Paid') {
+            frm.add_custom_button(__('Pay via Net Banking'), function() {
+                pinelabs_open_netbanking_dialog(frm);
+            }, __('Pine Labs'));
+        }
+    }
+});
+
+
+function pinelabs_open_netbanking_dialog(frm) {
+    const d = new frappe.ui.Dialog({
+        title: __('Pay via Net Banking'),
+        fields: [
+            {
+                label: __('Bank'),
+                fieldname: 'bank_code',
+                fieldtype: 'Link',
+                options: 'Pinelabs Bank',
+                reqd: 1,
+                get_query: function() {
+                    return { filters: { is_active: 1 } };
+                }
+            },
+            {
+                fieldtype: 'HTML',
+                fieldname: 'help',
+                options:
+                    '<div class="text-muted small">'
+                    + __('You will be redirected to the selected bank for authentication.')
+                    + '</div>'
+            }
+        ],
+        primary_action_label: __('Continue to Bank'),
+        primary_action: function(values) {
+            d.hide();
+            pinelabs_initiate_netbanking(frm, values.bank_code);
+        }
+    });
+    d.show();
+}
+
+
+function pinelabs_initiate_netbanking(frm, bank_code) {
+    frappe.call({
+        method: 'pinelabs_fin.api.endpoints.initiate_netbanking_payment',
+        args: {
+            doctype: frm.doctype,
+            docname: frm.docname,
+            bank_code: bank_code
+        },
+        freeze: true,
+        freeze_message: __('Initiating Net Banking payment...'),
+        callback: function(r) {
+            if (r.message && r.message.success && r.message.redirect_url) {
+                window.location.href = r.message.redirect_url;
+                return;
+            }
+            const err = (r.message && r.message.error) || __('Failed to initiate Net Banking payment');
+            frappe.msgprint({
+                title: __('Net Banking Error'),
+                message: err,
+                indicator: 'red'
+            });
+        }
+    });
+}

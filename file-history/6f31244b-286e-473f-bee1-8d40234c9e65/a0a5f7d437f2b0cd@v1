@@ -1,0 +1,33 @@
+# # Import pos_items module (contains the override function)
+# from . import pos_items
+
+# # Apply monkey patch to override _build_search_plan in posawesome
+# # Note: The import path must match what works in pos_items.py
+# try:
+#     # Try the import path that works in pos_items.py: posawesome.posawesome.api.items
+#     # This uses 'from ... import' which is different from 'import ... as'
+#     import sys
+#     import importlib
+    
+#     # Import the module using the same path as pos_items.py
+#     posawesome_items_module = importlib.import_module('posawesome.posawesome.api.items')
+#     # Override the function
+#     posawesome_items_module._build_search_plan = pos_items._build_search_plan
+# except (ImportError, AttributeError, ModuleNotFoundError):
+#     # If import fails, skip the override (posawesome might not be installed or not loaded yet)
+#     # The override will be applied when pos_items is actually used
+#     pass
+
+from . import pos_items, customers, stock_utils
+import posawesome.posawesome.api.items as posawesome_items
+import posawesome.posawesome.api.customers as posawesome_customers
+
+# Override the functions
+posawesome_items._build_search_plan = pos_items._build_search_plan
+posawesome_customers.create_customer = customers.create_customer
+posawesome_customers.get_customer_names = customers.get_customer_names
+posawesome_customers.get_customers_count = customers.get_customers_count
+
+# Apply stock validation fix
+stock_utils._apply_stock_validation_fix()
+ 

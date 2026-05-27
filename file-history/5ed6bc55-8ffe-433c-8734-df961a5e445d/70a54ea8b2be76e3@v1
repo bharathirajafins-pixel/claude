@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""
+Integration test for the Pine Labs Pay by Link Simulator.
+"""
+
+import sys
+import time
+import requests
+from pinelab_connector import get_connector
+
+BASE_URL = "http://127.0.0.1:5000"
+
+def print_header(title):
+    print("\n" + "=" * 60)
+    print(title)
+    print("=" * 60)
+
+def reset_simulator():
+    requests.post(f"{BASE_URL}/api/reset", timeout=5)
+
+# --- Token Tests ---
+def test_token_fetch_success():
+    print("Testing token fetch success...")
+    connector = get_connector(use_simulator=True)
+    token = connector._get_token()
+    assert token.startswith("SIM_BEARER_TOKEN_"), f"Invalid token format: {token}"
+    print(f"  Token fetched: {token[:20]}...")
+    return True
+
+def test_api_call_without_token():
+    print("Testing API call without token (expected 401)...")
+    resp = requests.post(f"{BASE_URL}/api/pay/v1/payment-links", json={})
+    assert resp.status_code == 401, f"Expected 401, got {resp.status_code}"
+    print(f"  Received 401 as expected")
+    return True
+
+# --- Payment Link Lifecycle Tests ---
+def test_create_payment_link():
+    print("Testing payment link creation...")
+    connector = get_connector(use_simulator=True)
+    response = connector.create_payment_link(
+        merchant_ref="SINV-2024-TEST-001",
+        amount_paise=250000,
+        customer_first_name="Rajesh",
+        customer_mobile="9876543210",
+        customer_email="customer@email.com",
+        description="Test Payment",
+        expiry_date="2025-05-06T23:59:59Z"
+    )
+    assert "payment_link_id" in response, f"Missing payment_link_id: {response}"
+    assert response.get("status") == "CREATED", f"Expected CREATED, got {response.get('status')}"
+    print(f"  Link created: {response.get('payment_link_id')}")
+    return True
+
+def test_get_link_by_id():
+    print("Testing get link by ID...")
+    connector = get_connector(use_simulator=True)
+    create_resp = connector.create_payment_link(
+        merchant_ref="SINV-GET-001",
+        amount_paise=100000,
+        customer_first_name="Test",
+        customer_mobile="9999999999",
+        customer_email="test@test.com"
+    )
+    link_id = create_resp["payment_link_id"]
+    
+    status_resp = connector.get_payment_link_by_id(link_id)
+    assert status_resp["payment_link_id"] == link_id
+    assert "order_id" in status_resp
+    assert "order_status" in status_resp
+    print(f"  Link status fetched: {status_resp['status']}")
+    return True
+
+def test_get_link_by_merchant_ref():
+    print("Testing get link by merchant reference...")
+    connector = get_connector(use_simulator=True)
+    ref = f"REF-{time.time()}"
+    create_resp = connector.create_payment_link(
+        merchant_ref=ref,
+        amount_paise=100000,
+        customer_first_name="Test",
+        customer_mobile="9999999999",
+        customer_email="test@test.com"
+    )
+    
+    status_resp = connector.get_payment_link_by_merchant_ref(ref)
+    assert status_resp["merchant_payment_link_reference"] == ref
+    print(f"  Link fetched by ref: {ref}")
+    return True
+
+# --- Status Progression Tests ---
+def test_status_progression():
+    print("Testing status progression (CREATED -> CLICKED -> PROCESSED)...")
+    connector = get_connector(use_simulator=True)
+    create_resp = connector.create_payment_link(
+        merchant_ref="SINV-PROG-001",
+        amount_paise=100000,
+        customer_first_name="Test",
+        customer_mobile="9999999999",
+        customer_email="test@test.com"
+    )
+    link_id = create_resp["payment_link_id"]
+    
+    # 1. Simulate customer opening the link
+    requests.get(f"{BASE_URL}/sim/pay-link/{link_id}")
+    status_resp = connector.get_payment_link_by_id(link_id)
+    assert status_resp["status"] == "CLICKED"
+    print("  Status: CLICKED")
+    
+    # 2. Simulate customer approving
+    requests.post(f"{BASE_URL}/api/pay/v1/payment-links/{link_id}/sim-resolve", 
+                  json={"outcome": "SUCCESS", "payment_method": "UPI"})
+    status_resp = connector.get_payment_link_by_id(link_id)
+    assert status_resp["status"] == "PROCESSED"
+    assert status_resp["order_status"] == "PROCESSED"
+    print("  Status: PROCESSED")
+    return True
+
+def test_decline_keeps_link_alive():
+    print("Testing decline keeps link alive (status: ATTEMPTED)...")
+    connector = get_connector(use_simulator=True)
+    create_resp = connector.create_payment_link(
+        merchant_ref="SINV-FAIL-001",
+        amount_paise=100000,
+        customer_first_name="Test",
+        customer_mobile="9999999999",
+        customer_email="test@test.com"
+    )
+    link_id = create_resp["payment_link_id"]
+    
+    requests.post(f"{BASE_URL}/api/pay/v1/payment-links/{link_id}/sim-resolve", 
+                  json={"outcome": "FAILED", "payment_method": "UPI"})
+    status_resp = connector.get_payment_link_by_id(link_id)
+    assert status_resp["status"] == "ATTEMPTED"
+    print("  Status: ATTEMPTED (Link still usable for retry)")
+    return True
+
+# --- Cancel & Expiry Tests ---
+def test_cancel_link():
+    print("Testing cancel link...")
+    connector = get_connector(use_simulator=True)
+    create_resp = connector.create_payment_link(
+        merchant_ref="SINV-CANCEL-001",
+        amount_paise=100000,
+        customer_first_name="Test",
+        customer_mobile="9999999999",
+        customer_email="test@test.com"
+    )
+    link_id = create_resp["payment_link_id"]
+    
+    cancel_resp = connector.cancel_payment_link(link_id)
+    assert cancel_resp["status"] == "CANCELLED"
+    
+    status_resp = connector.get_payment_link_by_id(link_id)
+    assert status_resp["status"] == "CANCELLED"
+    assert status_resp["order_status"] == "CANCELLED"
+    print("  Link cancelled successfully")
+    return True
+
+def main():
+    print_header("Pine Labs Pay by Link Integration Test")
+
+    try:
+        reset_simulator()
+    except Exception as exc:
+        print(f"Simulator is not accessible: {exc}")
+        sys.exit(1)
+
+    results = {
+        "Token fetch success": test_token_fetch_success(),
+        "API call without token": test_api_call_without_token(),
+        "Create payment link": test_create_payment_link(),
+        "Get link by ID": test_get_link_by_id(),
+        "Get link by merchant ref": test_get_link_by_merchant_ref(),
+        "Status progression": test_status_progression(),
+        "Decline keeps link alive": test_decline_keeps_link_alive(),
+        "Cancel link": test_cancel_link(),
+    }
+
+    print_header("Test Summary")
+    for label, passed in results.items():
+        print(f"{label}: {'PASS' if passed else 'FAIL'}")
+
+    all_passed = all(results.values())
+    print(f"\nOverall: {'ALL TESTS PASSED' if all_passed else 'SOME TESTS FAILED'}")
+    sys.exit(0 if all_passed else 1)
+
+if __name__ == "__main__":
+    main()

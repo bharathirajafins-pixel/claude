@@ -1,0 +1,10 @@
+{
+  "claude-plugins-official": {
+    "source": {
+      "source": "github",
+      "repo": "anthropics/claude-plugins-official"
+    },
+    "installLocation": "/home/finstein-emp/.claude/plugins/marketplaces/claude-plugins-official",
+    "lastUpdated": "2026-05-26T13:48:15.932Z"
+  }
+}

@@ -1,0 +1,207 @@
+import requests
+from datetime import datetime
+import os
+import uuid
+import time
+
+class PineLabsConnector:
+    def __init__(self, base_url: str, client_id: str, client_secret: str,
+                 merchant_id="MID20241001", terminal_id="TID00700007"):
+        """
+        Initialize the Pine Labs connector.
+        """
+        self.base_url = base_url.rstrip("/")
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.merchant_id = merchant_id
+        self.terminal_id = terminal_id
+        self._token = None
+        self._token_expiry = 0
+
+    def _get_token(self) -> str:
+        """Get cached token or fetch a new one."""
+        if self._token and time.time() < self._token_expiry - 60:
+            return self._token
+        
+        resp = requests.post(
+            f"{self.base_url}/api/auth/v1/token",
+            json={
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "grant_type": "client_credentials"
+            },
+            timeout=10
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        self._token = data["access_token"]
+        self._token_expiry = time.time() + data.get("expires_in", 3600)
+        return self._token
+
+    def _headers(self) -> dict:
+        """Build required headers for Plural API."""
+        return {
+            "Authorization": f"Bearer {self._get_token()}",
+            "Content-Type": "application/json",
+            "Request-ID": str(uuid.uuid4()),
+            "Request-Timestamp": datetime.utcnow().isoformat() + "Z"
+        }
+
+    def process_payment(self, amount_paise, payment_mode, reference_number,
+                        transaction_type="SALE", card_type="VISA", upi_vpa=None):
+        """
+        Process a payment through the Pine Labs simulator/machine (Legacy/Cloud flow).
+        Note: This flow uses a different authentication method in the real API,
+        but for the simulator, we keep it as is if it's still needed.
+        """
+        payload = {
+            "RequestType": "UploadBilledTransaction",
+            "MerchantID": self.merchant_id,
+            "SecurityToken": "SIM_TOKEN_DEMO",
+            "TerminalID": self.terminal_id,
+            "TransactionType": transaction_type,
+            "Amount": amount_paise,
+            "CurrencyCode": "356",  # INR
+            "PaymentMode": payment_mode,
+            "MerchantReferenceNumber": reference_number,
+            "MerchantName": "Demo Store - ERPNext POS",
+            "Timestamp": datetime.utcnow().isoformat() + 'Z'
+        }
+
+        if payment_mode == "CARD":
+            payload["CardType"] = card_type
+        if payment_mode == "UPI":
+            if not upi_vpa:
+                raise ValueError("UPI VPA is required for UPI payment mode")
+            payload["UPIVpa"] = upi_vpa
+
+        try:
+            response = requests.post(
+                f"{self.base_url}/api/payment",
+                json=payload,
+                timeout=35
+            )
+            if response.status_code == 200:
+                return response.json()
+            else:
+                return {
+                    "ResponseCode": "01",
+                    "Status": "ERROR",
+                    "Message": f"HTTP {response.status_code}: {response.text}",
+                    "ErrorCode": "ERR_HTTP_ERROR"
+                }
+        except requests.exceptions.Timeout:
+            return {
+                "ResponseCode": "91",
+                "Status": "TIMEOUT",
+                "Message": "Host Unreachable — No Response Received",
+                "ErrorCode": "ERR_GATEWAY_TIMEOUT",
+                "RetryAllowed": True,
+                "Timestamp": datetime.utcnow().isoformat() + 'Z'
+            }
+        except Exception as e:
+            return {
+                "ResponseCode": "01",
+                "Status": "ERROR",
+                "Message": f"Unexpected error: {str(e)}",
+                "ErrorCode": "ERR_UNEXPECTED"
+            }
+
+    def is_approved(self, response):
+        return response.get("ResponseCode") == "00"
+
+    def create_payment_link(
+        self,
+        merchant_ref: str,
+        amount_paise: int,
+        customer_first_name: str,
+        customer_mobile: str,
+        customer_email: str,
+        description: str = None,
+        expiry_date: str = None,
+        send_sms: bool = True,
+        send_email: bool = True
+    ) -> dict:
+        """Create a payment link using the new Plural API."""
+        payload = {
+            "merchant_payment_link_reference": merchant_ref,
+            "amount": {"value": amount_paise, "currency": "INR"},
+            "description": description or f"Payment for {merchant_ref}",
+            "expiry_date": expiry_date,
+            "send_sms": send_sms,
+            "send_email": send_email,
+            "customer": {
+                "first_name": customer_first_name,
+                "mobile_number": customer_mobile,
+                "country_code": "91",
+                "email_id": customer_email
+            }
+        }
+        resp = requests.post(
+            f"{self.base_url}/api/pay/v1/payment-links",
+            json=payload,
+            headers=self._headers(),
+            timeout=15
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def get_payment_link_by_id(self, payment_link_id: str) -> dict:
+        """Get status of a payment link by ID."""
+        resp = requests.get(
+            f"{self.base_url}/api/pay/v1/payment-links/{payment_link_id}",
+            headers=self._headers(),
+            timeout=10
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def get_payment_link_by_merchant_ref(self, merchant_ref: str) -> dict:
+        """Fallback polling — use when webhook was not received."""
+        resp = requests.get(
+            f"{self.base_url}/api/pay/v1/payment-links/merchant/{merchant_ref}",
+            headers=self._headers(),
+            timeout=10
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def cancel_payment_link(self, payment_link_id: str) -> dict:
+        """Cancel a payment link."""
+        resp = requests.delete(
+            f"{self.base_url}/api/pay/v1/payment-links/{payment_link_id}",
+            headers=self._headers(),
+            timeout=10
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def resend_notification(self, payment_link_id: str) -> dict:
+        """Resend notification for a payment link."""
+        resp = requests.post(
+            f"{self.base_url}/api/pay/v1/payment-links/{payment_link_id}/resend",
+            headers=self._headers(),
+            timeout=10
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+def get_connector(use_simulator=True):
+    """Factory function to get a PineLabsConnector instance."""
+    # Default credentials for simulator
+    client_id = "SIM_CLIENT_ID_DEMO"
+    client_secret = "SIM_CLIENT_SECRET_DEMO"
+    
+    if use_simulator:
+        return PineLabsConnector(
+            base_url="http://localhost:5000",
+            client_id=client_id,
+            client_secret=client_secret
+        )
+    else:
+        machine_ip = os.environ.get("PINELAB_MACHINE_IP", "192.168.1.100")
+        return PineLabsConnector(
+            base_url=f"http://{machine_ip}:5000",
+            client_id=client_id,
+            client_secret=client_secret
+        )

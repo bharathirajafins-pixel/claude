@@ -1,0 +1,171 @@
+# pinelabs_fin — guide
+
+Installation and the two main features. Same content as the README sections of the same names.
+
+---
+
+## 1. How to install
+
+### What you need
+
+| Thing | Minimum version | Notes |
+|---|---|---|
+| Frappe | 15.x | |
+| ERPNext | 15.x | Must be installed |
+| Python | 3.10 or newer | |
+| MariaDB | 10.6+ with InnoDB | Needed so the app can lock rows safely |
+
+> **Note:** To check your ERPNext version, run `bench --site <your-site> list-apps`.
+
+### Install steps
+
+Open a terminal in your bench folder and run:
+
+```bash
+cd ~/frappe-bench
+bench get-app https://github.com/<owner>/pinelabs_fin
+bench --site <your-site> install-app pinelabs_fin
+bench --site <your-site> migrate
+```
+
+The `migrate` step does three things:
+
+- Makes the new tables (doctypes) the app needs: `Pinelabs Settings`, `Pinelabs Transaction`, and a few others.
+- Adds 4 Modes of Payment: `PineLabs - Card`, `PineLabs - UPI`, `PineLabs - NetBanking`, `PineLabs - Wallet`.
+- Adds 4 small fields on Mode of Payment under a "Pine Labs Integration" section.
+
+> **Tip:** The app does **not** change any ERPNext built-in doctype. It does not add fields to Sales Invoice, POS Invoice, Payment Entry, Customer, or Contact. The only new fields are on Mode of Payment, which is just a setup doctype.
+
+### Turn on the scheduler
+
+The scheduler runs a job every minute. This job is a safety net. If a webhook is lost or a cashier closes a window too soon, the scheduler still finishes the payment correctly.
+
+```bash
+bench --site <your-site> scheduler enable
+bench --site <your-site> scheduler resume
+```
+
+Check it is on:
+
+```bash
+bench --site <your-site> scheduler status      # should say "Scheduler is enabled"
+bench --site <your-site> show-pending-jobs     # should list 2 pinelabs_fin jobs
+```
+
+### After install — check that everything works
+
+- [ ] In ERPNext, **Pinelabs Settings** opens as a single page.
+- [ ] **Mode of Payment** list shows the 4 new `PineLabs - *` rows.
+- [ ] **Pinelabs Transaction** list opens (it will be empty for now).
+- [ ] `bench scheduler status` says `enabled`.
+
+If something is missing, run `bench migrate` again. It is safe to run it many times.
+
+---
+
+## 2. Feature 1 — Pay on Machine (terminal)
+
+### When to use it
+
+The customer is **standing in front of you** and ready to tap a card or scan UPI on the Pine Labs machine.
+
+### How to use it
+
+1. Open the submitted Sales Invoice (or POS Invoice / Payment Request) in ERPNext.
+2. Click **Pay on Machine** at the top of the page.
+3. A small window opens with a Mode of Payment list. Pick **PineLabs - Card** or **PineLabs - UPI**.
+4. Click **Start Payment**.
+5. A "Waiting for customer..." window appears. The Pine Labs machine beeps with the bill.
+6. The customer taps their card or scans UPI.
+7. In a few seconds, the window changes to "Status: SUCCESS" and closes on its own.
+8. The invoice refreshes. Outstanding is now 0. A new Payment Entry shows under Payments.
+
+Time taken: about 5 to 10 seconds. Most of that is the customer using the machine.
+
+### If the button is missing
+
+The button is hidden when any of these is true:
+
+- The invoice is not submitted (it is still a draft, or it was cancelled).
+- Outstanding is already 0 (the invoice is paid).
+- In Payable Documents, **Pay on Machine** is unticked or **Enabled** is unticked.
+
+If you think the button should be there but it is not, open the browser developer tools (press F12) and look at the Console tab. Lines that start with `[Pinelabs] skip:` tell you why the button was hidden.
+
+### What to do if it fails
+
+> **Safety: no double-charge.** Five layers of protection apply, including a row-level lock and **DB-level UNIQUE constraints** on `payment_id` and `order_id`. Even if a webhook retry, the per-minute scheduler, and a manual Refresh Status all race for the same transaction, only one Payment Entry is created. The app also blocks a second click while a payment is still INITIATED or PENDING — you will see: "A Terminal payment (PLT-...) is already in progress for this document." A fresh attempt is only allowed after the first reaches SUCCESS / FAILED / CANCELLED. Details: see "How no-duplicate is guaranteed" at the bottom of [README.md](README.md).
+
+| Problem | What you see | What to do |
+|---|---|---|
+| Card was rejected | Red message: "Payment FAILED" | The payment is now FAILED (a final state). Click the button again to start a fresh attempt — the app allows this because the first attempt is no longer "in progress". |
+| Customer waited too long | Window stays open | Click **Cancel** in the window. The payment is CANCELLED. The Pine Labs machine cancels too. |
+| Cannot reach Pine Labs | Error: "Failed to reach Pine Labs" | Check your internet and try again. |
+| You closed the window by mistake | Payment is still PENDING | **Do not click the button again** — the app will reject the second click with "A Terminal payment is already in progress for this document." The scheduler will finish the first attempt in a minute. To check sooner, open the Pinelabs Transaction record and click **Refresh Status**. |
+
+### Picking the right machine (more than one machine)
+
+If you set **Routing Mode** to **Mapping** and added rules, the app picks the right machine on its own. It looks at who you are, which warehouse the invoice uses, and so on. You do not have to choose.
+
+---
+
+## 3. Feature 2 — Send Payment Link (online)
+
+### When to use it
+
+The customer is **not in front of you**. Maybe it is a phone order, a remote customer, or you need the money in advance. The customer will pay later, on their own phone, in their own time.
+
+### How to use it
+
+1. Open the submitted invoice in ERPNext.
+2. Make sure the customer has an **email** or a **mobile number** filled in. Without one of these, the link cannot be sent.
+3. Click **Send Payment Link**. There is no extra window — every click makes one link that works for all payment methods.
+4. A message shows the payment link URL.
+5. **Pine Labs sends the link to the customer by SMS and email on its own.** You do not write or send any messages.
+6. The customer opens the link, picks a payment method (card, UPI, net banking, or wallet) and pays.
+7. When the customer pays, Pine Labs tells the app. The app makes the Payment Entry, and Outstanding becomes 0.
+
+Default link life: 1 day. You can change this in Pinelabs Settings → Plural API.
+
+### How the app finds the customer's email and mobile
+
+The app needs the customer's email and mobile to give to Plural. It tries to find them in this order:
+
+1. **Per-doctype Customer Contact Field Mapping** (set on the Payable Documents row).
+2. Common fields on the invoice itself (`contact_mobile`, `contact_email`, `mobile_no`, `email_id`).
+3. The customer's main Contact record.
+
+If it still cannot find them, the click fails with a clear message that tells you what it tried. Fix the mapping or fill in the customer's record.
+
+The simplest mapping for Sales Invoice:
+
+```
+Mobile — Fetch From: Linked DocType
+  Link Field:        contact_person
+  Linked DocType:    Contact
+  Field in Linked:   mobile_no
+
+Email  — Fetch From: Linked DocType
+  Link Field:        contact_person
+  Linked DocType:    Contact
+  Field in Linked:   email_id
+```
+
+### Tracking the customer's payment
+
+After you click Send, a Pinelabs Transaction record is made with status PENDING. You can:
+
+- Open the **Pinelabs Transaction** list to see all open links.
+- Open one record and click **Refresh Status** to ask Plural for the latest state right now.
+- Or wait — every minute the scheduler checks all open links. When the customer pays, status becomes SUCCESS within a minute.
+
+### What to do if it fails
+
+> **Safety: no double-link, no duplicate Payment Entry.** While a payment link is PENDING (customer has not paid yet), clicking Send Payment Link again is **rejected** with "A Plural payment (PLT-...) is already in progress for this document." Wait for the first link to either be paid (SUCCESS), expire (FAILED), or cancel it manually before sending a new one. Webhook redeliveries are deduplicated at the database via `Pinelabs Webhook Event.event_id` UNIQUE — a replayed webhook returns 200 OK and never re-runs the handler. Details: see "How no-duplicate is guaranteed" at the bottom of [README.md](README.md).
+
+| Problem | What you see | What to do |
+|---|---|---|
+| Customer has no email or mobile | Error message with details | Add the email/mobile to the customer, or fix the Contact Field Mapping. |
+| Customer never pays | Link stays PENDING until it expires | The scheduler marks it FAILED after it expires. Then click Send Payment Link again to make a new link. (Trying to click before the first link expires is rejected.) |
+| Wrong Plural login details | Error: "You are not authenticated" | Re-check `plural_client_id` and `plural_client_secret`. Use **Test Plural Connection** to check. |
+| Update from Pine Labs did not arrive | Payment stays PENDING for over a minute | The scheduler will finish it. Or open the record and click **Refresh Status**. |

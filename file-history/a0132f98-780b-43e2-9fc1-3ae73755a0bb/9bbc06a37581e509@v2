@@ -1,0 +1,68 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2024, Your Company and contributors
+# For license information, please see license.txt
+
+from __future__ import unicode_literals
+import frappe
+
+
+def execute():
+	"""
+	Add Pine Labs Payment Link settings fields to Pinelabs Settings
+	"""
+	# Add the section break and fields after the webhooks_url field
+	# We'll insert them after the webhook configuration section
+
+	# First, let's add the section break for Payment Links after webhook configuration
+	payment_links_section = {
+		"fieldname": "payment_links_section",
+		"fieldtype": "Section Break",
+		"label": "Payment Links",
+		"insert_after": "column_break_gfzq"  # Insert after the column break following webhooks_url
+	}
+
+	# Add the enable_payment_links field
+	enable_payment_links = {
+		"fieldname": "enable_payment_links",
+		"fieldtype": "Check",
+		"label": "Enable Payment Links",
+		"default": "0",
+		"description": "Enable Pine Labs Payment Links integration",
+		"insert_after": "payment_links_section"
+	}
+
+	# Add the payment_link_expiry_minutes field
+	payment_link_expiry_minutes = {
+		"fieldname": "payment_link_expiry_minutes",
+		"fieldtype": "Int",
+		"label": "Payment Link Expiry (Minutes)",
+		"default": "1440",
+		"description": "Default expiry time for payment links in minutes",
+		"depends_on": "eval:doc.enable_payment_links == 1",
+		"insert_after": "enable_payment_links"
+	}
+
+	# Add the payment_link_webhook_secret field
+	payment_link_webhook_secret = {
+		"fieldname": "payment_link_webhook_secret",
+		"fieldtype": "Password",
+		"label": "Payment Link Webhook Secret",
+		"description": "Secret for validating payment link webhooks",
+		"depends_on": "eval:doc.enable_payment_links == 1",
+		"insert_after": "payment_link_expiry_minutes"
+	}
+
+	# Create the custom fields
+	custom_fields = {
+		"Pinelabs Settings": [
+			payment_links_section,
+			enable_payment_links,
+			payment_link_expiry_minutes,
+			payment_link_webhook_secret
+		]
+	}
+
+	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+	create_custom_fields(custom_fields, update=True)
+	frappe.db.commit()
+	frappe.msgprint("Pine Labs Payment Link settings fields added successfully")

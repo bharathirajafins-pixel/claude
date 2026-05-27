@@ -1,0 +1,34 @@
+assets.js:77 localStorage cleared
+assets.js:38 Cleared App Cache.
+assets.js:77 localStorage cleared
+offlineDbService.js?v=1777454972313:1 FIN POS: offlineDbService.js starting...
+fin_pos_page.js:348 FIN POS: Attempting to boot App...
+fin_pos_page.js:352 FIN POS: App init called successfully
+paymentModal.js?v=1777454972313:468 --- Terminal Payment Initiation ---
+paymentModal.js?v=1777454972313:469 Invoice: ACC-PSINV-2026-00209 Amount: 10 Method: upi
+paymentModal.js?v=1777454972313:473 Calling UPI payment API...
+apiService.js?v=1777454972313:521 ApiService.initiateUpiPayment called with: {invoiceName: 'ACC-PSINV-2026-00209', amount: 10, sourceDoctype: 'POS Invoice', machineName: null}
+apiService.js?v=1777454972313:529 ApiService.initiateUpiPayment result: {success: false, error: 'Failed to initiate payment', transaction_reference: 'TXN20260429145955DFF5DDDF', transaction_log: '6u12ib3ne7', response_code: null}
+paymentModal.js?v=1777454972313:482 Payment initiation result: {success: false, error: 'Failed to initiate payment', transaction_reference: 'TXN20260429145955DFF5DDDF', transaction_log: '6u12ib3ne7', response_code: null}
+paymentModal.js?v=1777454972313:509 Payment initiation failed: {success: false, error: 'Failed to initiate payment', transaction_reference: 'TXN20260429145955DFF5DDDF', transaction_log: '6u12ib3ne7', response_code: null}
+_initiateTerminalPayment @ paymentModal.js?v=1777454972313:509
+await in _initiateTerminalPayment
+onRender @ paymentModal.js?v=1777454972313:448
+open @ modal.js?v=1777454972313:58
+open @ paymentModal.js?v=1777454972313:418
+await in open
+(anonymous) @ posScreen.js?v=1777454972313:2483
+_handlePointerActivation @ posScreen.js?v=1777454972313:2156
+handlePaymentActivate @ posScreen.js?v=1777454972313:2475
+paymentModal.js?v=1777454972313:513 Terminal error Error: Terminal communication error (Ref: TXN20260429145955DFF5DDDF). The terminal may not be responding. Please check: 1) Terminal is powered on and connected 2) Network connection is stable 3) Try again or use cash payment.
+    at Object._initiateTerminalPayment (paymentModal.js?v=1777454972313:510:15)
+_initiateTerminalPayment @ paymentModal.js?v=1777454972313:513
+await in _initiateTerminalPayment
+onRender @ paymentModal.js?v=1777454972313:448
+open @ modal.js?v=1777454972313:58
+open @ paymentModal.js?v=1777454972313:418
+await in open
+(anonymous) @ posScreen.js?v=1777454972313:2483
+_handlePointerActivation @ posScreen.js?v=1777454972313:2156
+handlePaymentActivate @ posScreen.js?v=1777454972313:2475
+paymentModal.js?v=1777454972313:542 User can now retry payment or switch to alternative payment method

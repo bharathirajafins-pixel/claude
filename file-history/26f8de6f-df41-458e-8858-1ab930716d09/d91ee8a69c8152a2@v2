@@ -1,0 +1,115 @@
+[Home](../README.md) > [Scheduler](./scheduler.md)
+
+# Scheduler — the reconcile cron
+
+The Pinelabs webhook handler covers the happy path. The scheduler covers the unhappy paths: dropped webhooks, no public URL, secret mismatch, dialog closed mid-flow, Plural retry budget exhausted. Two cron jobs run **every minute** to clean up.
+
+## Why a scheduler fallback is needed
+
+| Scenario | What goes wrong without the cron |
+|---|---|
+| Dev environment behind a firewall (no public URL) | Plural can't deliver the webhook at all. Transaction stays PENDING forever. |
+| Webhook secret mismatch (typo) | Handler returns 401. Plural exhausts retries; transaction stays PENDING. |
+| Plural's webhook delivery times out | Plural retries up to 3 times, then gives up. If all 3 fail, no further attempts. |
+| Cashier closes the polling modal before terminal returned | Foreground poll stops. Terminal eventually finishes; no one is listening. |
+| Network blip during webhook | Same as timeout — Plural gives up after retries. |
+
+In all these cases, the per-minute cron finds the stuck transaction and finalizes it.
+
+## What runs every minute
+
+Defined in [pinelabs_fin/hooks.py](../pinelabs_fin/hooks.py):
+
+```python
+scheduler_events = {
+    "cron": {
+        "* * * * *": [
+            "pinelabs_fin.api.terminal.reconcile_pending_terminal_payments",
+            "pinelabs_fin.api.plural.reconcile_pending_plural_payments",
+        ],
+    },
+}
+```
+
+### `reconcile_pending_terminal_payments`
+
+For every Pinelabs Transaction with `flow_type = 'Terminal'` and `status = 'PENDING'`:
+
+1. Call Pine Labs Cloud `GetCloudBasedTxnStatus` for the transaction.
+2. If status is terminal (APPROVED / DECLINED / CANCELLED) → route through `mark_success` / `mark_failed`.
+3. If still PENDING → leave it; try again next tick.
+
+Implementation: [pinelabs_fin/api/terminal.py](../pinelabs_fin/api/terminal.py).
+
+### `reconcile_pending_plural_payments`
+
+For every Pinelabs Transaction with `flow_type = 'Plural'` and `status = 'PENDING'`:
+
+1. Call `refresh_payment_link_status(transaction)` — `GET /api/pay/v1/payment-links/merchant/{merchant_ref}`.
+2. Classify response: `PROCESSED` → `mark_success`; `FAILED` / `EXPIRED` → `mark_failed`.
+3. Same idempotency guards as the webhook path — no double Payment Entries.
+
+Implementation: [pinelabs_fin/api/plural.py](../pinelabs_fin/api/plural.py).
+
+## Idempotency
+
+Both cron paths share the same `transaction.mark_success` / `mark_failed` helpers as the webhook handler and the foreground UI poll. The status lock ensures that if a webhook and the cron arrive in the same tick, only one wins; the other no-ops on the already-terminal status. **No path can ever create a duplicate Payment Entry.**
+
+## How to verify the scheduler is running
+
+Two ways:
+
+```bash
+bench --site <your-site> scheduler status
+# Expected: "Scheduler is enabled"
+
+bench --site <your-site> show-pending-jobs
+# Expected: rows for the two reconcile jobs
+```
+
+Or in the desk → **Scheduled Job Log** list view. Filter by `Scheduled Job Type` containing `pinelabs_fin`. Each minute should show two SUCCESS rows (one per job). FAILED rows mean the job crashed — open the row to see the traceback.
+
+## Manual trigger (for debugging)
+
+To run either job immediately without waiting for the cron tick:
+
+```bash
+bench --site <your-site> console
+```
+
+Then in the REPL:
+
+```python
+import frappe
+frappe.set_user("Administrator")
+from pinelabs_fin.api.plural import reconcile_pending_plural_payments
+reconcile_pending_plural_payments()
+# Or the terminal version:
+from pinelabs_fin.api.terminal import reconcile_pending_terminal_payments
+reconcile_pending_terminal_payments()
+```
+
+Watch the bench-start terminal for `[PineLabs PayByLink]` log blocks showing the status API calls.
+
+## Disabling the cron (rare)
+
+If you operate at very high volume with rock-solid webhook delivery and don't want the polling traffic, you can comment out the relevant scheduler entry in `hooks.py` and re-run `bench migrate`. Frappe drops the Scheduled Job Type row.
+
+> **⚠️ Warning:** Don't do this without confidence in webhook delivery. The cron is the only safety net — without it, a single missed webhook strands a transaction in PENDING permanently.
+
+## Performance
+
+Each cron tick:
+
+- One DB query per pending transaction (status check).
+- One outbound API call per pending transaction.
+
+At typical volumes (tens of pending transactions at any moment), runtime is a fraction of a second. Plural status responses are cached at the network layer; the OAuth bearer token is cached in-memory for 3500 s.
+
+If you ever see the cron taking > 10 s, it's almost certainly because a pending transaction is blocked on a slow upstream API call. The implementation iterates synchronously — investigate whether Plural is timing out.
+
+## Next steps
+
+- → [docs/webhooks.md](webhooks.md) — the primary happy path
+- → [docs/transaction-lifecycle.md](transaction-lifecycle.md) — what the cron is reconciling against
+- → [docs/troubleshooting.md](troubleshooting.md) — "Transaction stuck in PENDING"

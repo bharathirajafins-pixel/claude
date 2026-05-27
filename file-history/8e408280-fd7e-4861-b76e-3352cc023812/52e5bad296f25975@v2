@@ -1,0 +1,85 @@
+// -*- coding: utf-8 -*-
+// Copyright (c) 2024, Your Company and contributors
+// For license information, please see license.txt
+
+frappe.ui.form.on('Sales Invoice', {
+    refresh: function(frm) {
+        // Only show button for submitted invoices with outstanding amount
+        if (frm.doc.docstatus === 1 && frm.doc.outstanding_amount > 0) {
+            // Check if payment link already exists
+            if (!frm.doc.pinelabs_payment_link_url) {
+                frm.add_custom_button(__('Generate Pay Link'), function() {
+                    frappe.call({
+                        method: 'pinelabs_fin.api.payment_link.generate_payment_link',
+                        args: {
+                            doctype: frm.doctype,
+                            docname: frm.docname,
+                            expiry_minutes: 1440  // 24 hours
+                        },
+                        callback: function(r) {
+                            if (r.message && r.message.success) {
+                                frappe.msgprint(__('Payment link generated and sent to customer.'));
+                                frm.reload_doc();
+                            } else {
+                                frappe.msgprint({
+                                    title: __('Error'),
+                                    message: r.message.error || __('Failed to generate payment link'),
+                                    indicator: 'red'
+                                });
+                            }
+                        }
+                    });
+                }, __('Pine Labs'));
+            } else {
+                // Show existing payment link
+                frm.add_custom_button(__('View Pay Link'), function() {
+                    window.open(frm.doc.pinelabs_payment_link_url, '_blank');
+                }, __('Pine Labs'));
+
+                // Show payment status
+                if (frm.doc.pinelabs_payment_status) {
+                    let status_color = {
+                        'Pending': 'blue',
+                        'Paid': 'green',
+                        'Failed': 'red'
+                    }[frm.doc.pinelabs_payment_status] || 'gray';
+
+                    frm.dashboard.add_indicator(
+                        __('Pine Labs: {0}', [frm.doc.pinelabs_payment_status]),
+                        status_color
+                    );
+                }
+            }
+        }
+    }
+});
+
+// Add similar handler for Payment Request
+frappe.ui.form.on('Payment Request', {
+    refresh: function(frm) {
+        if (frm.doc.docstatus === 1 && !frm.doc.pinelabs_payment_link_url) {
+            frm.add_custom_button(__('Generate Pay Link'), function() {
+                frappe.call({
+                    method: 'pinelabs_fin.api.payment_link.generate_payment_link',
+                    args: {
+                        doctype: frm.doctype,
+                        docname: frm.docname,
+                        expiry_minutes: 1440
+                    },
+                    callback: function(r) {
+                        if (r.message && r.message.success) {
+                            frappe.msgprint(__('Payment link generated and sent to customer.'));
+                            frm.reload_doc();
+                        } else {
+                            frappe.msgprint({
+                                title: __('Error'),
+                                message: r.message.error || __('Failed to generate payment link'),
+                                indicator: 'red'
+                            });
+                        }
+                    }
+                });
+            }, __('Pine Labs'));
+        }
+    }
+});

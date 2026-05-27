@@ -1,0 +1,9 @@
+{
+  "id": "4",
+  "subject": "Update ui/index.html with Plural Payments tab",
+  "description": "Add a new tab for Plural Payments alongside the existing Cloud Transactions tab, showing a table of plural transactions with action buttons and payment link generator.",
+  "activeForm": "Updating UI with plural payments tab",
+  "status": "pending",
+  "blocks": [],
+  "blockedBy": []
+}

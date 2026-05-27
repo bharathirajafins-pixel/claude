@@ -1,0 +1,172 @@
+# Plan — Direct Net Banking + Pay-by-Link API Hygiene
+
+## Context
+
+Today the `pinelabs_fin` Frappe app generates Plural Pay-by-Link URLs. Net Banking exists only nominally: the `PineLabs - Net Banking` Mode of Payment has `allowed_payment_mode = 3`, but the value is never sent on any API call, and the customer's Net Banking choice is decided entirely by what's enabled on the Plural merchant dashboard. The app has no bank picker, no `bank_code` lookup, and no per-doctype method gating.
+
+The user wants **Direct Net Banking** — bypass Plural's hosted page entirely. Build a server-to-server flow against Pine Labs' seamless API where the customer picks the bank inside ERPNext (using the published `NB1004`–`NB1560` codes), gets redirected straight to that bank's auth page, and returns to a registered callback. Method availability is controlled per **Pinelabs Payable Doctype** row in Settings.
+
+While we're in the file, fold in two real bugs found while researching Pine Labs' published API:
+1. `get_payment_link_status` hits `/api/pay/v1/payment-links/merchant/{ref}` — Pine Labs' published path is `/api/pay/v1/paymentlink/ref/{ref}`. Will 404 against production.
+2. `Request-Timestamp` is sent at second precision; Plural's API Basics specifies microsecond + Z (`%Y-%m-%dT%H:%M:%S.%fZ`).
+
+## Scope (in)
+
+- New direct Net Banking flow (initiate → bank redirect → webhook completion).
+- Per-payable-doctype method gating in Settings.
+- New `Pinelabs Bank` doctype seeded with NB-codes.
+- New transaction log path that reuses finalization machinery.
+- Hygiene fixes on the existing Pay-by-Link client.
+
+## Scope (out)
+
+- Pay-by-Link payload changes (no per-link method filter — already covered by per-doctype gating + the Plural dashboard).
+- Wallet / Card / UPI seamless flows (only Net Banking this round).
+- Refactoring of terminal-side code.
+
+## Design
+
+### 1. Per-doctype method gating
+
+Add to `pinelabs_fin/pinelabs_fin/doctype/pinelabs_payable_doctype/pinelabs_payable_doctype.json` (no migration to existing data — defaults preserve current behavior):
+
+| fieldname | fieldtype | default | notes |
+|---|---|---|---|
+| `allow_terminal` | Check | 1 | Show "Pay via Pinelabs" |
+| `allow_payment_link` | Check | 1 | Show "Generate Pay Link" |
+| `allow_direct_netbanking` | Check | 0 | Show "Pay via Net Banking" |
+
+Accessor lives in `services.get_payable_doctype_config` (already exists at `pinelabs_fin/api/services.py`). Extend the dict it returns to include the three flags so the JS layer reads them via the existing context endpoint without a new round-trip.
+
+### 2. Bank list — new doctype `Pinelabs Bank`
+
+Path: `pinelabs_fin/pinelabs_fin/doctype/pinelabs_bank/`. Singleton-style master list (not a singleton — a regular doctype keyed by `bank_code`):
+
+| fieldname | fieldtype | reqd | notes |
+|---|---|---|---|
+| `bank_code` | Data | 1, unique | e.g. `NB1007` (autoname=field:bank_code) |
+| `bank_name` | Data | 1 | e.g. `HDFC Bank Ltd.` |
+| `is_active` | Check | — | default 1 |
+| `category` | Select | — | `Retail` / `Corporate` |
+
+Seed via new patch `pinelabs_fin/patches/seed_pinelabs_banks.py`. Source list: the supported-banks page on `developer.pinelabsonline.com` (HDFC=NB1007, ICICI=NB1016, SBI=NB1531, Axis=NB1004, Kotak=NB1565, …; ~60 retail + ~30 corporate). Patch is idempotent (skip rows already present). Register in `pinelabs_fin/patches.txt` under `[post_model_sync]`.
+
+### 3. New API client method — seamless Net Banking
+
+Add `create_netbanking_payment(payload)` to `PineLabsClient` in `pinelabs_fin/api/pinelabs_client.py`, modeled on the existing `create_payment_link` (lines 1138-1214):
+
+- Endpoint: Plural seamless `POST /api/pay/v1/payments` (verify exact path in the [Plural Postman workspace](https://www.postman.com/plural-by-pinelabs) before merging — the published reference page is JS-rendered and the public URL was not extractable via WebFetch).
+- Reuses `_get_plural_access_token()`, `_get_plural_credentials()`, `_get_plural_base_url()`.
+- Headers: copy from `create_payment_link` (Bearer + Plural creds + Request-ID + Request-Timestamp).
+- Body shape (per Pine Labs docs):
+  ```json
+  {
+    "merchant_order_reference": "<docname>",
+    "amount": {"value": <paise>, "currency": "INR"},
+    "customer": {...},
+    "payment_option": {
+      "payment_method": "NETBANKING",
+      "netbanking_details": {"bank_code": "NB1007"}
+    },
+    "callback_url": "<absolute URL to our return endpoint>"
+  }
+  ```
+- Returns `{success, redirect_url, transaction_id, status}`.
+
+### 4. New service module — `pinelabs_fin/api/netbanking.py`
+
+Three functions, mirroring `payment_link.py`:
+
+- `initiate_netbanking_payment(doctype, docname, bank_code)` (whitelisted via `endpoints.py` — see §6):
+  1. Reuse `services.evaluate_pinelabs_context(doctype, docname)` for eligibility (already does enabled / amount > 0 / not cancelled checks).
+  2. Validate the doctype's config has `allow_direct_netbanking = 1`.
+  3. Validate `bank_code` exists and is_active in `Pinelabs Bank`.
+  4. Reuse `payment_link._get_customer_details(doc)` (already generalized in the prior fix pass).
+  5. Build payload, call `client.create_netbanking_payment(payload)`.
+  6. On success: insert `Pinelabs Netbanking Log` row (see §5), save `pinelabs_payment_link_url`/`pinelabs_payment_status="Pending"` on the doc using `payment_link._save_payment_link_to_doc`-style batched `db_set`.
+  7. Return `{success, redirect_url, transaction_id}`.
+- `handle_callback()` (whitelisted, `allow_guest=True`): the bank/Plural redirects the customer here after auth. Read `transaction_id` / `merchant_order_reference` from query string, call `client.get_payment_status(...)` (new helper if not present), update the log, redirect to the source document URL with a status query param so the form JS can show a toast.
+- `handle_webhook()`: extend the existing `payment_link.handle_webhook` rather than duplicating — the Plural webhook envelope is the same; reuse `_validate_webhook_signature` and `_update_status_from_api_response`. Add log-table dispatch: if `merchant_order_reference` matches a `Pinelabs Netbanking Log`, route there; else fall back to `Pinelabs Payment Link Log`.
+
+### 5. New log doctype — `Pinelabs Netbanking Log`
+
+Path: `pinelabs_fin/pinelabs_fin/doctype/pinelabs_netbanking_log/`. Mirror `Pinelabs Payment Link Log` field set so `host_adapter.finalize_transaction` works without changes. Unique on `merchant_ref` (apply lesson learned — see prior bug fix pass).
+
+Fields: `merchant_ref` (unique), `pine_transaction_id`, `bank_code` (Link → Pinelabs Bank), `redirect_url`, `status` (Pending/Paid/Failed), `amount`, `source_doctype`, `source_docname`, `customer_mobile`, `customer_email`, `created_at`, `completed_at`, `webhook_payload`.
+
+Update `host_adapter.get_order_reference` (currently dispatches on `Pinelabs Transaction Log` vs `Pinelabs Payment Link Log` at `pinelabs_fin/api/host_adapter.py:175-186`) to also recognize `Pinelabs Netbanking Log`.
+
+### 6. Whitelisted endpoint wrappers
+
+Add to `pinelabs_fin/api/endpoints.py`:
+- `initiate_netbanking_payment(doctype, docname, bank_code)`
+- `get_active_banks()` — returns `[{bank_code, bank_name}]` for the picker, filtered by `is_active`.
+- `netbanking_callback()` — public, `allow_guest=True`.
+
+Add to `pinelabs_fin/api/services.py` thin wrappers (`generate_pinelabs_netbanking_payment`, `list_pinelabs_banks`) following the pattern at lines 519+ for symmetry with payment-link wrappers.
+
+### 7. Frontend — bank picker + flow
+
+Edit `pinelabs_fin/public/js/payment_link_button.js` (or split into `netbanking_button.js` if it gets unwieldy — the existing file already does the "Generate Pay Link" button injection on payable doctypes):
+
+- After reading the doctype config, conditionally inject "Pay via Net Banking" alongside the existing "Generate Pay Link" button when `allow_direct_netbanking == 1`.
+- On click: open a Frappe Dialog with a Link field bound to `Pinelabs Bank` (filtered to `is_active = 1`). Submit → call `pinelabs_fin.api.endpoints.initiate_netbanking_payment` → on success, `window.location.href = redirect_url`.
+- Register the JS in `hooks.py` only if a new file is created; otherwise no `hooks.py` change needed.
+
+### 8. Hygiene fixes (Pay-by-Link)
+
+In `pinelabs_fin/api/pinelabs_client.py`:
+- Line 1252: change `f"{base_url}/api/pay/v1/payment-links/merchant/{merchant_ref}"` → `f"{base_url}/api/pay/v1/paymentlink/ref/{merchant_ref}"`.
+- In both Plural header blocks (lines ~1149 and ~1232): change `Request-Timestamp` value from `datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")` → `datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%fZ")`. Extract to a small helper `_plural_request_timestamp()` to avoid drift.
+
+## Critical files
+
+| File | Change |
+|---|---|
+| `pinelabs_fin/pinelabs_fin/doctype/pinelabs_payable_doctype/pinelabs_payable_doctype.json` | Add 3 Check fields |
+| `pinelabs_fin/pinelabs_fin/doctype/pinelabs_bank/` (new) | New doctype |
+| `pinelabs_fin/pinelabs_fin/doctype/pinelabs_netbanking_log/` (new) | New doctype |
+| `pinelabs_fin/api/pinelabs_client.py` | New `create_netbanking_payment`, new `_plural_request_timestamp` helper, fix status URL path |
+| `pinelabs_fin/api/netbanking.py` (new) | initiate / callback handler |
+| `pinelabs_fin/api/payment_link.py` | Extend `handle_webhook` to dispatch by log type |
+| `pinelabs_fin/api/endpoints.py` | 3 new whitelisted methods |
+| `pinelabs_fin/api/services.py` | Thin wrappers + extend `get_payable_doctype_config` to expose new flags |
+| `pinelabs_fin/api/host_adapter.py` | Recognize `Pinelabs Netbanking Log` in `get_order_reference` |
+| `pinelabs_fin/public/js/payment_link_button.js` | Bank-picker dialog + button injection |
+| `pinelabs_fin/patches/seed_pinelabs_banks.py` (new) | Seed bank list |
+| `pinelabs_fin/patches.txt` | Register new patch |
+
+## Reuses (do not duplicate)
+
+- Eligibility: `services.evaluate_pinelabs_context` (`api/services.py`).
+- Customer extraction: `payment_link._get_customer_details` (already generalized for any doctype in the prior pass — `api/payment_link.py:143`).
+- Plural auth + creds: `PineLabsClient._get_plural_access_token`, `_get_plural_credentials`, `_get_plural_base_url`.
+- Webhook signature validation: `payment_link._validate_webhook_signature`.
+- Status update + finalization dispatch: `payment_link._update_status_from_api_response` and `host_adapter.finalize_transaction`.
+- DB-set batching pattern: see `payment_link._save_payment_link_to_doc` and `_upsert_payment_link_log`.
+
+## Pre-implementation verification (must do first)
+
+The Plural seamless Net Banking endpoint path and exact request-body shape are not extractable from the public docs site (JS-rendered). Before coding §3, open the [Plural by Pine Labs Postman workspace](https://www.postman.com/plural-by-pinelabs) and confirm:
+- Exact `POST` path (likely `/api/pay/v1/payments`, may differ).
+- Whether `payment_option.payment_method` value is `"NETBANKING"` (uppercase) or `"NetBanking"`.
+- Whether `callback_url` field is named exactly that.
+- Webhook event_type values for seamless flow (does it reuse `ORDER_PROCESSED` / `PAYMENT_FAILED`, or use different values?).
+
+If any field name differs, update §3 before merging.
+
+## Verification (post-implementation)
+
+1. **Migration**: `bench --site <site> migrate` runs the seed patch; `bench --site <site> mariadb` → `SELECT count(*) FROM \`tabPinelabs Bank\` WHERE is_active=1;` returns ~60+.
+2. **Settings UI**: open Pinelabs Settings → a Payable Doctype row → toggle `allow_direct_netbanking = 1` on Sales Invoice → save.
+3. **Button**: open any Sales Invoice with `outstanding > 0` → "Pay via Net Banking" button appears alongside "Generate Pay Link".
+4. **Picker**: click → dialog with bank Link field → pick `NB1007 (HDFC)` → submit.
+5. **Simulator**: with the Pine Labs simulator running (`/home/finstein-emp/pinelab/pinelab_simulator/server/app.py`, see `GUIDE.md`), browser should redirect to the simulator's bank-auth stub. Approve.
+6. **Callback**: simulator redirects back to `/api/method/pinelabs_fin.api.endpoints.netbanking_callback?…`; user lands back on the Sales Invoice with a status toast.
+7. **Webhook**: simulator fires the completion webhook → `Pinelabs Netbanking Log` flips to `Paid` → `host_adapter.finalize_transaction` creates the Payment Entry (or runs mapped-field updates) per the existing `finalize_via_payment_entry` setting.
+8. **Hygiene**: tail `bench logs` during `check_payment_link_status` and confirm the URL now hits `/paymentlink/ref/<docname>` (not `/payment-links/merchant/...`); confirm the `Request-Timestamp` header now has a fractional-second component.
+9. **Tests**: extend `pinelabs_fin/api/test_payment_link.py` with one happy-path test for `initiate_netbanking_payment` (mocking `requests.post`); run with `bench --site <site> run-tests --app pinelabs_fin --module pinelabs_fin.api.test_payment_link`.
+
+## Rollback
+
+Each piece is additive. Disable per-doctype with `allow_direct_netbanking = 0` to hide the button. Worst case, drop the new doctypes (`bench --site <site> remove-from-installed-apps` is overkill — just `bench --site <site> mariadb` → `DROP TABLE` plus delete from `tabDocType`).

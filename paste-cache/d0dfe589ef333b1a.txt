@@ -1,0 +1,67 @@
+ Project Overview                                                                                                                                                                      
+                                                            
+  Workflow Pro Engine is a Frappe app that adds governance, audit features, and SLA tracking on top of Frappe's native bulk workflow actions. It takes a "native-first" approach - it   
+  doesn't replace Frappe's existing workflow UI but layers additional functionality on top of it.
+                                                                                                                                                                                        
+  Key Features Implemented                                                                                                                                                              
+
+  Core Governance Features:                                                                                                                                                             
+  
+  - Role-based access control - Only users with specified roles can use bulk workflow actions                                                                                           
+  - Doctype-level enablement - Configure which doctypes are governed by this app
+  - Action label mapping - Map approve/reject action labels per doctype                                                                                                                 
+  - Mandatory reject comments - Enforce comment requirements when rejecting documents                                                                                                   
+  - Max-record guardrails - Limit the number of records processed in bulk                                                                                                               
+  - Audit logging - Bulk Workflow Action Log entries for every processed document                                                                                                       
+                                                                                                                                                                                        
+  SLA and State Tracking:                                                                                                                                                               
+                                                                                                                                                                                        
+  - SLA configuration - Workflow SLA Config for per-state SLA definition
+  - State history - Workflow State Log for workflow state-entry/exit tracking
+  - Document hooks - Capture real workflow state changes via event handlers                                                                                                             
+  - Hourly overdue refresh - Scheduled job to update overdue status for active workflow-state logs                                                                                      
+                                                                                                                                                                                        
+  Architecture                                                                                                                                                                          
+                                                                                                                                                                                        
+  The project follows a clean service-oriented architecture:                                                                                                                            
+                                                            
+  Core Components:                                                                                                                                                                      
+  - hooks.py - Overrides native workflow methods and includes list-view patch
+  - api.py - Exposes context API for frontend                                                                                                                                           
+  - api/native_workflow.py - Wraps native workflow endpoints for governed doctypes
+  - services/settings.py - Manages configuration, roles, and supported doctypes                                                                                                         
+  - services/bulk_actions.py - Handles governed actions, logging, and result summaries                                                                                                  
+  - services/sla.py - SLA calculations and status tracking                            
+  - services/state_logs.py - Workflow state change tracking                                                                                                                             
+  - events/workflow_state_tracking.py - Document event handlers
+  - scheduler/workflow_sla.py - Hourly SLA checks                                                                                                                                       
+  - public/js/workflow_pro_engine/list_view.js - Frontend reject-comment prompt                                                                                                         
+                                                                                                                                                                                        
+  Data Doctypes:                                                                                                                                                                        
+  - Workflow Productivity Settings - Master enablement and policy configuration                                                                                                         
+  - Supported Workflow Doctype - Per-doctype governance configuration                                                                                                                   
+  - Workflow Productivity Role - Child table for allowed roles       
+  - Bulk Workflow Action Log - Audit trail for bulk actions                                                                                                                             
+  - Workflow SLA Config - Per-doctype, per-state SLA setup                                                                                                                              
+  - Workflow State Log - Entry/exit history for workflow states                                                                                                                         
+                                                                                                                                                                                        
+  How It Works                                                                                                                                                                          
+                                                                                                                                                                                        
+  1. User selects records in native Frappe list view                                                                                                                                    
+  2. App filters native workflow actions based on settings, roles, and limits                                                                                                           
+  3. If reject action requires comment, frontend prompts for one                                                                                                                        
+  4. For governed doctypes, app validates policy and applies actions document-by-document                                                                                               
+  5. Creates audit log entries and shows result summary                                                                                                                                 
+  6. Unsupported doctypes fall back to native Frappe behavior                                                                                                                           
+                                                                                                                                                                                        
+  Current Status                                                                                                                                                                        
+                                                                                                                                                                                        
+  Active Development: Recent commits show bulk workflow actions and productivity tools implementation. Multiple files are modified with new SLA and state tracking features added.      
+                                                            
+  Testing: Unit tests exist for bulk actions, with Python compilation, JS syntax checks, and JSON validation completed.                                                                 
+                                                            
+  Planned Features: Escalation ladder, journey viewer, reporting dashboard, no-code workflow condition builder, overdue indicators, and reminder notifications.                         
+                                                            
+  The project demonstrates a well-structured approach to extending Frappe's workflow capabilities with comprehensive governance, audit trails, and SLA tracking while maintaining       
+  compatibility with native Frappe workflows.               
+                                                                                                             

@@ -1,0 +1,242 @@
+[Home](../README.md) > [Troubleshooting](./troubleshooting.md)
+
+# Troubleshooting
+
+Each entry below uses **Symptom → Possible Cause → Resolution** format. Start with the bench-start terminal log; most issues print a labelled line there before they surface in the UI.
+
+```bash
+# Capture the bench output for grepping
+bench start 2>&1 | tee /tmp/bench-start.log
+grep "PineLabs\|pinelabs_fin" /tmp/bench-start.log
+```
+
+---
+
+## Button not showing on Sales Invoice
+
+**Symptom:** Open a submitted Sales Invoice; the "Pay on Machine" / "Send Payment Link" button doesn't appear.
+
+**Possible causes:**
+
+1. Doctype not in `Pinelabs Settings → Payable Documents`.
+2. Row's `is_enabled = 0`.
+3. Doc `docstatus` not in row's `show_on_docstatus` set (default `{1}` — only Submitted).
+4. Outstanding amount is 0 (already paid or fully credited).
+5. The specific per-button toggle is off (`enable_pay_on_machine = 0` / `enable_send_payment_link = 0`).
+6. Browser running stale JS (you edited Settings but didn't hard-reload).
+
+**Resolution:**
+
+Open DevTools (F12) → Console. Look for `[Pinelabs] skip:` lines — they say *exactly* which axis blocked rendering:
+
+```
+[Pinelabs] skip: docstatus not allowed by row config Sales Invoice ACC-SINV-... docstatus= 0 allowed= [1]
+```
+
+Hard-reload (Ctrl+Shift+R) after Settings changes — Frappe's realtime doesn't broadcast settings updates to other tabs.
+
+---
+
+## 401 Unauthorized from Plural API
+
+**Symptom:** "Send Payment Link" fails with "You are not authenticated" or HTTP 401 in the `[PineLabs PayByLink] Token Response:` log block.
+
+**Possible causes:**
+
+1. Wrong `plural_client_id` or `plural_client_secret` in Pinelabs Settings.
+2. Pointing sandbox credentials at the production base URL (or vice versa).
+3. `site_config.json` `pine_plural_base_url` shadows the Settings field with an obsolete URL.
+
+**Resolution:**
+
+1. Pinelabs Settings → Plural API → click **Test Plural Connection**. If this fails, your credentials are wrong for the configured base URL.
+2. Verify `plural_base_url`: sandbox is `https://pluraluat.v2.pinepg.in`, production is `https://api.pluralpay.in`.
+3. Check `site_config.json` for an overriding `pine_plural_base_url` — `bench --site <site> get-config pine_plural_base_url`.
+4. After updating credentials, **save** — the on_update hook busts the cached OAuth token so the next API call fetches a fresh one.
+
+---
+
+## Webhook returning 404
+
+**Symptom:** Plural's webhook delivery log shows HTTP 404 for your endpoint.
+
+**Possible causes:**
+
+1. Wrong URL in Plural dashboard — should be `/api/method/pinelabs_fin.api.webhook.handle_webhook`, not an older path.
+2. App not installed on the target site.
+3. Site behind a reverse-proxy that strips `/api/method/...`.
+
+**Resolution:**
+
+1. Curl the endpoint directly: `curl -X POST https://<your-host>/api/method/pinelabs_fin.api.webhook.handle_webhook`. Expect 401 (no `X-Verify`) or 400 (bad body), **not 404**. 404 means the endpoint isn't reachable at all.
+2. Confirm `bench --site <site> list-apps` includes `pinelabs_fin`.
+3. Check your nginx / proxy config — `/api/method/...` must pass through to Frappe.
+
+---
+
+## Webhook returning 400 / signature mismatch
+
+**Symptom:** Plural dashboard shows HTTP 400 responses; Frappe logs `[PineLabs PayByLink] Webhook Decision: invalid_signature`.
+
+**Possible causes:**
+
+1. `Pinelabs Settings → Webhook Secret` and the Plural dashboard webhook secret disagree.
+2. Middleware (e.g. a custom Frappe hook) is rewriting the request body before HMAC validation.
+3. The Plural dashboard is signing with a different algorithm or encoding.
+
+**Resolution:**
+
+1. Re-copy the secret from one side to the other — both must be **byte-for-byte identical**. Minimum 16 chars.
+2. Search for custom `before_request` / `after_request` hooks: `grep -rn before_request hooks.py`.
+3. The HMAC is over the **raw** request body. Don't re-serialize; don't reformat JSON.
+
+---
+
+## Payment Entry not created after success
+
+**Symptom:** Pinelabs Transaction shows `status = SUCCESS`, `payment_id` populated, but `payment_entry` is empty and the source doc is still Outstanding.
+
+**Possible causes:**
+
+1. Source doctype isn't Sales Invoice / POS Invoice / Payment Request, and `finalize_via_payment_entry = 1` (PE direct creation only supports those three).
+2. ERPNext's `get_payment_entry` raised an error (bad currency, no default account configured, etc.). Check `transaction.error_message`.
+3. Source doc was cancelled before the webhook arrived.
+
+**Resolution:**
+
+1. For custom doctypes: open the Payable Documents row, untick **Create Payment Entry**, set `status_field` + `paid_status_value`. The mapped-finalization path updates the source instead.
+2. Read `Pinelabs Transaction.error_message` — `get_payment_entry` errors are propagated there. Fix the underlying ERPNext config (Default Bank Account on Company, etc.) and click **Refresh Status** on the transaction.
+
+---
+
+## Duplicate Payment Entry error
+
+**Symptom:** Webhook arrives, but Frappe throws "Duplicate entry for reference_no PINELABS-PAY-..." instead of creating the PE.
+
+**Possible causes:**
+
+1. A previous transaction already created a PE with the same `reference_no` (Pine Labs payment_id) — usually because two transaction records exist for the same upstream payment.
+2. Manual PE created earlier with that reference_no by a human operator.
+
+**Resolution:**
+
+This is the idempotency guard doing its job — there's already a PE for that payment. The transaction should be linked to it: `frappe.db.set_value("Pinelabs Transaction", txn_name, "payment_entry", existing_pe_name)` in the console. Don't create another PE.
+
+---
+
+## Transaction stuck in PENDING
+
+**Symptom:** Pinelabs Transaction has been PENDING for several minutes.
+
+**Possible causes:**
+
+1. Webhook never arrived (firewall, no public URL, secret mismatch).
+2. Customer hasn't paid the link yet.
+3. Cron is disabled.
+
+**Resolution:**
+
+1. `bench --site <site> scheduler status` → must be `enabled`.
+2. Wait up to 60 s — the cron polls Plural every minute.
+3. Click **Refresh Status** on the transaction record (manual poll).
+4. Check for webhook traffic in the bench-start log: `grep "Webhook Received" /tmp/bench-start.log`. If silent for hours, your webhook is misconfigured upstream.
+
+---
+
+## Scheduler not running
+
+**Symptom:** `bench --site <site> show-pending-jobs` is empty or missing the `reconcile_pending_*` entries.
+
+**Possible causes:**
+
+1. Scheduler is paused.
+2. Scheduler crashed (check `worker.log`).
+3. App not installed on this site.
+
+**Resolution:**
+
+```bash
+bench --site <site> scheduler enable
+bench --site <site> scheduler resume
+bench restart
+```
+
+Check `~/<bench>/logs/scheduler.log` for the heartbeat. If silent, the scheduler process isn't running.
+
+---
+
+## Customer email/mobile is null in payment link
+
+**Symptom:** "Send Payment Link" fails with "Customer email or mobile is required to send a payment link" plus a resolver trace.
+
+**Possible causes:**
+
+1. Customer Contact Field Mapping is misconfigured for that doctype.
+2. The chosen field is empty on this specific doc.
+
+**Resolution:**
+
+Read the resolver trace — it shows exactly which mappings were tried and what raw values came back. Typical fix: switch from **Direct Field** to **Linked DocType → contact_person → Contact → mobile_no / email_id**. See [docs/payment-links.md](payment-links.md#customer-contact-resolution).
+
+---
+
+## Wrong amount sent (paise conversion issue)
+
+**Symptom:** Payment link shows `₹2.50` when the invoice is `₹250.00`. Or shows `₹25,000.00` when the invoice is `₹250.00`.
+
+**Possible causes:**
+
+1. Custom amount_field returns a paise value where rupees were expected (off by 100×).
+2. Hand-edited code wrote `amount.value = rupees` instead of `paise`.
+
+**Resolution:**
+
+Plural's API uses **paise** in `amount.value`; the document fields in ERPNext use **rupees**. The app multiplies by 100 in `plural_client.py` before sending. If you've forked the code, check that conversion. The Pinelabs Transaction stores rupees, the Plural payload stores paise.
+
+---
+
+## Base URL still showing 127.0.0.1 in production
+
+**Symptom:** Live site shows `http://127.0.0.1:5000` in the resolved Plural base URL on the Settings form.
+
+**Possible causes:**
+
+1. `site_config.json` has a leftover `pine_plural_base_url = "http://127.0.0.1:5000"` from a developer pointing at the simulator.
+
+**Resolution:**
+
+```bash
+bench --site <production-site> set-config pine_plural_base_url ""
+# or remove the key entirely:
+bench --site <production-site> remove-config pine_plural_base_url
+```
+
+Or set it explicitly to the production Plural URL.
+
+---
+
+## Machine not found error
+
+**Symptom:** "Pinelabs Machine 'X' not found in Settings" when clicking Pay on Machine.
+
+**Possible causes:**
+
+1. The machine was deleted from Settings but a Machine Mapping still references it.
+2. Routing mode is Mapping and the resolved row points at a non-existent or disabled machine.
+
+**Resolution:**
+
+1. Pinelabs Settings → Machine Mappings → delete or fix rows pointing at the missing machine.
+2. Ensure at least one machine has `is_default = 1` and `enabled = 1` so the fallback works.
+
+---
+
+## Next steps
+
+If your issue isn't here:
+
+1. Capture the `Pinelabs Transaction.request_payload` and `response_payload` for the affected transaction.
+2. Capture the `[PineLabs PayByLink]` log block from the bench-start terminal.
+3. Open a GitHub issue with both attached.
+
+Related docs: [docs/scheduler.md](scheduler.md), [docs/webhooks.md](webhooks.md), [docs/transaction-lifecycle.md](transaction-lifecycle.md).

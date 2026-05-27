@@ -1,0 +1,73 @@
+assets.js:77 localStorage cleared
+assets.js:38 Cleared App Cache.
+assets.js:77 localStorage cleared
+offlineDbService.js?v=1777526359130:1 FIN POS: offlineDbService.js starting...
+fin_pos_page.js:348 FIN POS: Attempting to boot App...
+fin_pos_page.js:352 FIN POS: App init called successfully
+paymentModal.js?v=1777526359130:510 --- Terminal Payment Initiation ---
+paymentModal.js?v=1777526359130:511 Invoice: ACC-PSINV-2026-00217 Amount: 11 Method: upi AutoSubmit: true
+paymentModal.js?v=1777526359130:515 Calling UPI payment API...
+apiService.js?v=1777526359130:521 ApiService.initiateUpiPayment called with: {invoiceName: 'ACC-PSINV-2026-00217', amount: 11, sourceDoctype: 'POS Invoice', machineName: null}
+apiService.js?v=1777526359130:529 ApiService.initiateUpiPayment result: {success: false, error: 'Document has no payable amount.'}
+paymentModal.js?v=1777526359130:524 Payment initiation result: {success: false, error: 'Document has no payable amount.'}
+paymentModal.js?v=1777526359130:551 Payment initiation failed: {success: false, error: 'Document has no payable amount.'}
+_initiateTerminalPayment @ paymentModal.js?v=1777526359130:551
+await in _initiateTerminalPayment
+onRender @ paymentModal.js?v=1777526359130:486
+open @ modal.js?v=1777526359130:58
+open @ paymentModal.js?v=1777526359130:456
+await in open
+(anonymous) @ posScreen.js?v=1777526359130:2483
+_handlePointerActivation @ posScreen.js?v=1777526359130:2156
+handlePaymentActivate @ posScreen.js?v=1777526359130:2475
+paymentModal.js?v=1777526359130:556 Terminal error Error: Document has no payable amount.
+    at Object._initiateTerminalPayment (paymentModal.js?v=1777526359130:553:15)
+_initiateTerminalPayment @ paymentModal.js?v=1777526359130:556
+await in _initiateTerminalPayment
+onRender @ paymentModal.js?v=1777526359130:486
+open @ modal.js?v=1777526359130:58
+open @ paymentModal.js?v=1777526359130:456
+await in open
+(anonymous) @ posScreen.js?v=1777526359130:2483
+_handlePointerActivation @ posScreen.js?v=1777526359130:2156
+handlePaymentActivate @ posScreen.js?v=1777526359130:2475
+paymentModal.js?v=1777526359130:585 User can now retry payment or switch to alternative payment method
+fin-pos-page:1 Blocked aria-hidden on an element because its descendant retained focus. The focus must not be hidden from assistive technology users. Avoid using aria-hidden on a focused element or its ancestor. Consider using the inert attribute instead, which will also prevent focus. For more details, see the aria-hidden section of the WAI-ARIA specification at https://w3c.github.io/aria/#aria-hidden.
+Element with focus: <button.btn btn-modal-close btn-link>
+Ancestor with aria-hidden: <div.modal fade> <div class=​"modal fade" style=​"overflow:​ auto;​ z-index:​ 2000;​ padding-right:​ 10px;​ display:​ block;​" tabindex=​"-1" aria-hidden=​"true">​…​</div>​
+paymentModal.js?v=1777526359130:510 --- Terminal Payment Initiation ---
+paymentModal.js?v=1777526359130:511 Invoice: ACC-PSINV-2026-00217 Amount: 10 Method: upi AutoSubmit: true
+paymentModal.js?v=1777526359130:515 Calling UPI payment API...
+apiService.js?v=1777526359130:521 ApiService.initiateUpiPayment called with: {invoiceName: 'ACC-PSINV-2026-00217', amount: 10, sourceDoctype: 'POS Invoice', machineName: null}
+apiService.js?v=1777526359130:529 ApiService.initiateUpiPayment result: {success: false, error: 'Connection error - Unable to reach Pine Labs server', transaction_reference: 'TXN202604301049557FA11C13', transaction_log: '06m3ed8sg4', response_code: null}
+paymentModal.js?v=1777526359130:524 Payment initiation result: {success: false, error: 'Connection error - Unable to reach Pine Labs server', transaction_reference: 'TXN202604301049557FA11C13', transaction_log: '06m3ed8sg4', response_code: null}
+paymentModal.js?v=1777526359130:551 Payment initiation failed: {success: false, error: 'Connection error - Unable to reach Pine Labs server', transaction_reference: 'TXN202604301049557FA11C13', transaction_log: '06m3ed8sg4', response_code: null}
+_initiateTerminalPayment @ paymentModal.js?v=1777526359130:551
+await in _initiateTerminalPayment
+onRender @ paymentModal.js?v=1777526359130:486
+open @ modal.js?v=1777526359130:58
+open @ paymentModal.js?v=1777526359130:456
+await in open
+(anonymous) @ posScreen.js?v=1777526359130:2483
+_handlePointerActivation @ posScreen.js?v=1777526359130:2156
+handlePaymentActivate @ posScreen.js?v=1777526359130:2475
+paymentModal.js?v=1777526359130:556 Terminal error Error: Terminal communication error (Ref: TXN202604301049557FA11C13). The terminal may not be responding. Please check: 1) Terminal is powered on and connected 2) Network connection is stable 3) Try again or use cash payment.
+    at Object._initiateTerminalPayment (paymentModal.js?v=1777526359130:553:15)
+_initiateTerminalPayment @ paymentModal.js?v=1777526359130:556
+await in _initiateTerminalPayment
+onRender @ paymentModal.js?v=1777526359130:486
+open @ modal.js?v=1777526359130:58
+open @ paymentModal.js?v=1777526359130:456
+await in open
+(anonymous) @ posScreen.js?v=1777526359130:2483
+_handlePointerActivation @ posScreen.js?v=1777526359130:2156
+handlePaymentActivate @ posScreen.js?v=1777526359130:2475
+paymentModal.js?v=1777526359130:585 User can now retry payment or switch to alternative payment method
+paymentModal.js?v=1777526359130:510 --- Terminal Payment Initiation ---
+paymentModal.js?v=1777526359130:511 Invoice: ACC-PSINV-2026-00217 Amount: 10 Method: upi AutoSubmit: true
+paymentModal.js?v=1777526359130:515 Calling UPI payment API...
+apiService.js?v=1777526359130:521 ApiService.initiateUpiPayment called with: {invoiceName: 'ACC-PSINV-2026-00217', amount: 10, sourceDoctype: 'POS Invoice', machineName: null}
+apiService.js?v=1777526359130:529 ApiService.initiateUpiPayment result: {success: true, transaction_reference: 'TXN20260430105136552E9110', transaction_log: '169hqmqsvi', message: 'Payment initiated. Please complete payment on terminal.', amount: 0.5, …}
+paymentModal.js?v=1777526359130:524 Payment initiation result: {success: true, transaction_reference: 'TXN20260430105136552E9110', transaction_log: '169hqmqsvi', message: 'Payment initiated. Please complete payment on terminal.', amount: 0.5, …}
+paymentModal.js?v=1777526359130:612 --- Terminal Polling --- {ref: 'TXN20260430105136552E9110', status: 'Pending', autoSubmit: true}
+paymentModal.js?v=1777526359130:612 --- Terminal Polling --- {ref: 'TXN20260430105136552E9110', status: 'Approved', autoSubmit: true}

@@ -1,0 +1,264 @@
+// Pinelabs Test Payment — a desk page demoing the Pay on Machine API
+// from a custom button. The two buttons are pre-wired to specific modes
+// of payment (CARD / UPI), so the user does not have to pick from a dialog
+// — each button is its own API call.
+
+frappe.pages["pinelabs-test-payment"].on_page_load = function (wrapper) {
+	const page = frappe.ui.make_app_page({
+		parent: wrapper,
+		title: __("Pinelabs Test Payment"),
+		single_column: true,
+	});
+
+	new PinelabsTestPaymentPage(page);
+};
+
+class PinelabsTestPaymentPage {
+	constructor(page) {
+		this.page = page;
+		this.selected_doc = null;
+		this.poll_timer = null;
+
+		this.render_layout();
+		this.attach_handlers();
+		this.refresh_records();
+
+		// Reload list button in the page toolbar.
+		this.page.set_primary_action(
+			__("Refresh List"),
+			() => this.refresh_records(),
+			"refresh",
+		);
+	}
+
+	// ---- layout ----
+
+	render_layout() {
+		const $body = $(this.page.body);
+		$body.empty();
+		$body.append(`
+			<div class="pinelabs-test-payment" style="display:flex; gap:24px; padding:16px;">
+				<div class="record-picker" style="flex:0 0 280px;">
+					<h5>${__("Test Payment records")}</h5>
+					<div class="text-muted" style="margin-bottom:8px;">
+						${__("Submitted, Unpaid records only.")}
+					</div>
+					<div class="record-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+					<div class="record-empty text-muted" style="display:none; margin-top:8px;">
+						${__("Nothing to show. Create a submitted Test Payment with payment_status = Unpaid.")}
+					</div>
+				</div>
+
+				<div class="record-detail" style="flex:1 1 auto;">
+					<div class="empty-state text-muted" style="padding:32px; text-align:center;">
+						${__("Pick a Test Payment on the left to start.")}
+					</div>
+
+					<div class="detail-card" style="display:none;">
+						<h4 class="record-title"></h4>
+						<div class="record-meta" style="margin-bottom:16px; color:#59636e;"></div>
+
+						<div class="record-fields" style="margin-bottom:24px; padding:12px; background:#f6f8fa; border-radius:6px;"></div>
+
+						<div class="payment-buttons" style="display:flex; gap:12px;">
+							<button class="btn btn-primary btn-lg btn-pay-card" style="flex:1; padding:16px;">
+								<i class="fa fa-credit-card" style="margin-right:8px;"></i>
+								${__("Pay with Card")}
+							</button>
+							<button class="btn btn-primary btn-lg btn-pay-upi" style="flex:1; padding:16px;">
+								<i class="fa fa-qrcode" style="margin-right:8px;"></i>
+								${__("Pay with UPI")}
+							</button>
+						</div>
+
+						<div class="payment-status" style="margin-top:16px; display:none;"></div>
+					</div>
+				</div>
+			</div>
+		`);
+	}
+
+	attach_handlers() {
+		const $body = $(this.page.body);
+		$body.on("click", ".btn-pay-card", () =>
+			this.start_payment("PineLabs - Card", "CARD"),
+		);
+		$body.on("click", ".btn-pay-upi", () =>
+			this.start_payment("PineLabs - UPI", "UPI"),
+		);
+		$body.on("click", ".record-row", (e) => {
+			const name = $(e.currentTarget).data("name");
+			this.select_record(name);
+		});
+	}
+
+	// ---- record list ----
+
+	refresh_records() {
+		const $body = $(this.page.body);
+		const $list = $body.find(".record-list");
+		const $empty = $body.find(".record-empty");
+
+		frappe.db
+			.get_list("Test Payment", {
+				fields: ["name", "title", "customer", "amount", "payment_status"],
+				filters: { docstatus: 1, payment_status: "Unpaid" },
+				order_by: "creation desc",
+				limit: 50,
+			})
+			.then((rows) => {
+				$list.empty();
+				if (!rows || rows.length === 0) {
+					$empty.show();
+					return;
+				}
+				$empty.hide();
+				for (const row of rows) {
+					const $row = $(`
+						<div class="record-row" data-name="${frappe.utils.escape_html(row.name)}"
+							style="padding:10px 12px; border:1px solid #d1d9e0; border-radius:6px; cursor:pointer; background:#fff;">
+							<div style="font-weight:600;">${frappe.utils.escape_html(row.title || row.name)}</div>
+							<div class="text-muted" style="font-size:0.85em;">
+								${frappe.utils.escape_html(row.customer || "")} · ${format_currency(row.amount, "INR")}
+							</div>
+						</div>
+					`);
+					$list.append($row);
+				}
+			})
+			.catch((err) => {
+				$list.html(
+					`<div class="text-danger">${__("Failed to load")}: ${frappe.utils.escape_html(String(err))}</div>`,
+				);
+			});
+	}
+
+	select_record(name) {
+		frappe.db.get_doc("Test Payment", name).then((doc) => {
+			this.selected_doc = doc;
+			this.render_selected();
+			// Highlight the selected row in the list.
+			$(this.page.body).find(".record-row").css("background", "#fff");
+			$(this.page.body)
+				.find(`.record-row[data-name="${name}"]`)
+				.css("background", "#ddf4ff");
+		});
+	}
+
+	render_selected() {
+		const $body = $(this.page.body);
+		const doc = this.selected_doc;
+
+		$body.find(".empty-state").hide();
+		$body.find(".detail-card").show();
+		$body.find(".payment-status").hide().empty();
+
+		$body.find(".record-title").text(doc.title || doc.name);
+		$body
+			.find(".record-meta")
+			.text(`${doc.name} · ${__("Customer")}: ${doc.customer || "—"}`);
+
+		const $fields = $body.find(".record-fields");
+		$fields.empty();
+		$fields.append(this.field_row(__("Amount"), format_currency(doc.amount, "INR")));
+		$fields.append(this.field_row(__("Payment Status"), doc.payment_status));
+		$fields.append(
+			this.field_row(__("Payment Method"), doc.payment_method || "—"),
+		);
+		$fields.append(
+			this.field_row(
+				__("Pinelabs Transaction"),
+				doc.pinelabs_transaction || "—",
+			),
+		);
+
+		// Buttons are enabled only for unpaid + submitted docs.
+		const can_pay = doc.docstatus === 1 && doc.payment_status === "Unpaid";
+		$body
+			.find(".btn-pay-card, .btn-pay-upi")
+			.prop("disabled", !can_pay)
+			.toggleClass("disabled", !can_pay);
+	}
+
+	field_row(label, value) {
+		const safe = frappe.utils.escape_html(value == null ? "" : String(value));
+		const lab = frappe.utils.escape_html(label);
+		return `<div style="display:flex; padding:4px 0;">
+			<div style="flex:0 0 180px; color:#59636e;">${lab}</div>
+			<div style="flex:1 1 auto; font-weight:500;">${safe}</div>
+		</div>`;
+	}
+
+	// ---- payment ----
+
+	start_payment(mode_of_payment, label) {
+		if (!this.selected_doc) {
+			frappe.msgprint(__("Pick a Test Payment first."));
+			return;
+		}
+		const doc = this.selected_doc;
+		const $status = $(this.page.body).find(".payment-status");
+		$status
+			.show()
+			.html(
+				`<div class="text-muted"><i class="fa fa-spinner fa-spin"></i> ${__("Sending to terminal ({0})...", [label])}</div>`,
+			);
+
+		frappe.call({
+			method: "pinelabs_fin.api.terminal.initiate_terminal_payment",
+			args: {
+				reference_doctype: "Test Payment",
+				reference_name: doc.name,
+				mode_of_payment,
+			},
+			callback: (r) => {
+				const msg = r.message || {};
+				if (!msg.success) {
+					$status.html(
+						`<div class="text-danger"><strong>${__("Failed")}:</strong> ${frappe.utils.escape_html(msg.message || msg.error || "")}</div>`,
+					);
+					return;
+				}
+				$status.html(
+					`<div class="text-muted"><i class="fa fa-spinner fa-spin"></i> ${__("Waiting for customer on the {0} machine — transaction {1}", [label, msg.transaction_name])}</div>`,
+				);
+				this.poll_status(msg.transaction_name, label);
+			},
+		});
+	}
+
+	poll_status(transaction_name, label) {
+		if (this.poll_timer) clearInterval(this.poll_timer);
+		const $status = $(this.page.body).find(".payment-status");
+
+		this.poll_timer = setInterval(() => {
+			frappe.call({
+				method: "pinelabs_fin.api.terminal.check_terminal_status",
+				args: { transaction_name },
+				callback: (r) => {
+					const m = r.message || {};
+					const s = m.status;
+					if (!["SUCCESS", "FAILED", "CANCELLED"].includes(s)) {
+						return; // keep polling
+					}
+					clearInterval(this.poll_timer);
+					this.poll_timer = null;
+
+					if (s === "SUCCESS") {
+						$status.html(
+							`<div class="text-success"><strong>${__("Payment SUCCESS")}</strong> · ${label} · ${__("transaction")} ${transaction_name}</div>`,
+						);
+					} else {
+						$status.html(
+							`<div class="text-danger"><strong>${__("Payment {0}", [s])}</strong> · ${frappe.utils.escape_html(m.error_message || "")}</div>`,
+						);
+					}
+
+					// Reload the selected record so payment_status / payment_method update on screen.
+					this.select_record(this.selected_doc.name);
+					this.refresh_records();
+				},
+			});
+		}, 3000);
+	}
+}

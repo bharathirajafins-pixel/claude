@@ -1,0 +1,393 @@
+![ERPNext 15](https://img.shields.io/badge/ERPNext-15-blue) ![Frappe 15](https://img.shields.io/badge/Frappe-15-orange) ![Version 0.0.1](https://img.shields.io/badge/version-0.0.1-green) ![License MIT](https://img.shields.io/badge/license-MIT-lightgrey)
+
+# pinelabs_fin
+
+A single end-to-end guide for ERPNext administrators and cashiers. Read top to bottom on first install, or jump to a section using the table of contents.
+
+---
+
+## Table of contents
+
+1. [What this app does](#1-what-this-app-does)
+2. [Installation](#2-installation)
+3. [First-time configuration](#3-first-time-configuration)
+4. [Feature 1 — Pay on Machine (terminal)](#4-feature-1--pay-on-machine-terminal)
+5. [Feature 2 — Send Payment Link (online)](#5-feature-2--send-payment-link-online)
+6. [Managing transactions](#6-managing-transactions)
+7. [Common admin tasks](#7-common-admin-tasks)
+8. [Quick troubleshooting](#8-quick-troubleshooting)
+9. [License & support](#9-license--support)
+
+---
+
+## 1. What this app does
+
+`pinelabs_fin` connects ERPNext to Pine Labs payments. From an invoice in ERPNext you can:
+
+- **Pay on Machine** — push the bill to a physical Pine Labs Cloud terminal so the customer can tap card or scan UPI on the device.
+- **Send Payment Link** — generate a Plural hosted payment link and let Pine Labs deliver it to the customer by SMS + email automatically. The customer can pay later via any method enabled in your Plural dashboard (card / UPI / net banking / wallet).
+
+When the payment completes, the app **automatically creates and submits a Payment Entry** in ERPNext. The invoice flips to Paid. No manual reconciliation.
+
+### Who this is for
+
+- **ERPNext administrators** doing the install + first-time configuration → sections 2 & 3.
+- **Cashiers** taking payments day-to-day → sections 4 & 5.
+- **Admins** doing ongoing maintenance → sections 6 & 7.
+
+---
+
+## 2. Installation
+
+### Requirements
+
+| Component | Minimum | Notes |
+|---|---|---|
+| Frappe Framework | 15.x | |
+| ERPNext | 15.x | Required dependency |
+| Python | 3.10+ | |
+| MariaDB | 10.6+ with InnoDB | Needed for row-level locking |
+
+> **Note:** If you're not sure what version of ERPNext you have, run `bench --site <your-site> list-apps`.
+
+### Install the app
+
+From your bench root:
+
+```bash
+cd ~/frappe-bench
+bench get-app https://github.com/<owner>/pinelabs_fin
+bench --site <your-site> install-app pinelabs_fin
+bench --site <your-site> migrate
+```
+
+The `migrate` step:
+
+- Creates the doctypes this app needs (`Pinelabs Settings`, `Pinelabs Transaction`, etc.).
+- Seeds 4 Modes of Payment (`PineLabs - Card`, `PineLabs - UPI`, `PineLabs - NetBanking`, `PineLabs - Wallet`).
+- Installs 4 custom fields on Mode of Payment under a "Pine Labs Integration" section.
+
+> **Tip:** The app touches **zero** ERPNext core doctypes (no fields added to Sales Invoice, POS Invoice, Payment Entry, Customer, or Contact). The only custom fields installed are on Mode of Payment, which is a configuration doctype.
+
+### Enable the scheduler
+
+The scheduler runs a per-minute job that recovers any payment whose webhook was lost or whose terminal-poll dialog was closed. Without it, a missed webhook would leave the transaction stuck.
+
+```bash
+bench --site <your-site> scheduler enable
+bench --site <your-site> scheduler resume
+```
+
+Verify:
+
+```bash
+bench --site <your-site> scheduler status      # expect: "Scheduler is enabled"
+bench --site <your-site> show-pending-jobs     # expect: 2 pinelabs_fin reconcile jobs
+```
+
+### Post-install checklist
+
+- [ ] In the desk, **Pinelabs Settings** opens as a Single.
+- [ ] **Mode of Payment** list shows the four `PineLabs - *` rows.
+- [ ] **Pinelabs Transaction** list page loads (empty for now).
+- [ ] `bench scheduler status` reports `enabled`.
+
+If any item fails, re-run `bench migrate` — the install patch is idempotent.
+
+---
+
+## 3. First-time configuration
+
+All configuration lives in one place: **Pinelabs Settings** (a Frappe Single). Open it via the desk Awesome Bar.
+
+### Step 1 — Master switch
+
+Tick **Enabled**. Save. This is the kill-switch — untick at any time to hide all PineLabs buttons app-wide.
+
+### Step 2 — Add at least one machine
+
+Under **Machines**, add a row per physical Pine Labs Cloud terminal. Fields you need:
+
+| Field | Where it comes from |
+|---|---|
+| machine_name | Anything memorable ("Front counter", "Till 2") |
+| client_id, security_token, merchant_id, store_id, terminal_id | From your Pine Labs onboarding email |
+| enabled | Tick |
+| is_default | Tick on **exactly one** machine |
+
+> **Warning:** Settings validation rejects saves with zero or multiple `is_default` machines. If you have one machine, mark it default.
+
+### Step 3 — Pick a routing mode
+
+Under **Terminal Routing Mode**:
+
+- **Single Machine** (recommended if you have one terminal, or one main + one backup) — every payment goes to the `is_default` machine.
+- **Mapping** (recommended for multi-terminal sites) — routes by user / warehouse / company / POS profile. Fall-back to the `is_default` machine when no rule matches.
+
+If you pick Mapping, a **Machine Mappings** child table appears. Add rules:
+
+```
+mapping_type=User,      reference_name=alice@example.com,  machine="Counter 1"
+mapping_type=Warehouse, reference_name="Stores - WH",       machine="Counter 2"
+```
+
+### Step 4 — Configure Plural API (only for Send Payment Link)
+
+If you only want Pay on Machine, you can skip this section. Otherwise:
+
+Under **Plural API Configuration**:
+
+| Field | What to enter |
+|---|---|
+| Enable Payment Links | Tick |
+| Plural Client ID | From your Pine Labs / Plural dashboard |
+| Plural Client Secret | From dashboard |
+| Webhook Secret (HMAC) | Generate any random string ≥ 16 chars. **Save this — you'll need it in Step 6.** |
+| Plural API Base URL | Leave blank for sandbox (auto-fills). For production: `https://api.pluralpay.in`. |
+| Payment Link Expiry (Minutes) | Default 1440 (24 h). Set lower if you want shorter validity. |
+
+Save, then click **Test Plural Connection** (button added by the form's JS). It calls Plural OAuth with your credentials. A green success means you're authenticated; a red failure means the credentials / base URL are wrong.
+
+> **Warning:** The Webhook Secret must be at least 16 characters. Use `openssl rand -hex 32` to generate one.
+
+### Step 5 — Tell the app which doctypes can pay
+
+Under **Payable Documents**, add a row per ERPNext doctype that should show the payment buttons.
+
+For Sales Invoice:
+
+| Field | Value |
+|---|---|
+| DocType | Sales Invoice |
+| Enabled | ✅ |
+| Show on docstatus | `1` (only Submitted invoices show buttons) |
+| Pay on Machine | ✅ |
+| Send Payment Link | ✅ |
+| Amount Field | `outstanding_amount` |
+| Create Payment Entry | ✅ |
+
+Repeat for POS Invoice (`outstanding_amount`), Payment Request (`grand_total`), and any custom doctype you want.
+
+### Step 6 — Register the webhook with Pine Labs
+
+In the **Plural dashboard**:
+
+| Field | Value |
+|---|---|
+| Webhook URL | `https://<your-site>/api/method/pinelabs_fin.api.webhook.handle_webhook` |
+| Method | POST |
+| Secret | The **same** Webhook Secret you saved in Step 4 |
+
+> **Warning:** If the dashboard secret and the Settings secret disagree, every webhook returns HTTP 401 and payments stay stuck in PENDING until the cron picks them up. Match them exactly.
+
+That's the entire first-time setup. From here, day-to-day usage is just clicking buttons.
+
+---
+
+## 4. Feature 1 — Pay on Machine (terminal)
+
+### When to use it
+
+The customer is **physically present** and ready to tap a card or scan UPI on your Pine Labs terminal device.
+
+### How to use it
+
+1. Open the submitted Sales Invoice (or POS Invoice / Payment Request) in ERPNext.
+2. Click **Pay on Machine** in the button row at the top.
+3. A dialog appears with a Mode of Payment dropdown. Pick **PineLabs - Card** or **PineLabs - UPI**.
+4. Click **Start Payment**.
+5. A modal appears: "Waiting for customer to complete payment..." — the Pine Labs terminal device beeps with the bill.
+6. Customer taps card or scans UPI on the device.
+7. Within seconds, the modal flips to "Status: SUCCESS" and closes itself.
+8. The invoice reloads — Outstanding is now 0, the Payments section shows the new Payment Entry.
+
+Total time: 5–10 seconds, dominated by the customer's action on the device.
+
+### When the button doesn't appear
+
+The button is hidden when any of these is true:
+
+- The invoice isn't submitted (docstatus = 0 or 2).
+- Outstanding amount is 0 (already paid).
+- The row in Payable Documents has Pay on Machine unticked, or `is_enabled = 0`.
+
+If you expect it but don't see it, open the browser console (F12) — `[Pinelabs] skip:` lines tell you exactly which check blocked rendering.
+
+### What happens on failure
+
+| Failure | What you see | What to do |
+|---|---|---|
+| Customer's card declined | Toast: "Payment FAILED" | The transaction is FAILED. Retry by clicking the button again — it creates a new attempt. |
+| Customer didn't tap the card in time | Modal stays open until you cancel | Click **Cancel** in the modal. The transaction is CANCELLED. The terminal also cancels server-side. |
+| Pine Labs server unreachable | Error: "Failed to reach Pine Labs" | Check internet + Pine Labs status. Retry after resolving. |
+| You closed the modal accidentally | Transaction is still PENDING | The 1-minute cron will finalize it when the terminal reports state. Or open the Pinelabs Transaction record and click **Refresh Status**. |
+
+### Picking the right terminal (multi-terminal sites)
+
+If routing mode is **Mapping** and you've configured rules, the right machine is picked automatically based on context (your user, the invoice's warehouse, etc.). You don't need to choose — the app does.
+
+---
+
+## 5. Feature 2 — Send Payment Link (online)
+
+### When to use it
+
+The customer is **not present** — phone order, B2B invoice, advance payment request, anywhere the customer needs to pay from their own device on their own schedule.
+
+### How to use it
+
+1. Open the submitted invoice in ERPNext.
+2. Make sure the customer record has either an **email** or a **mobile number** populated. If both are blank, the link can't be delivered.
+3. Click **Send Payment Link**. There's no dialog — every click creates an "all methods" link.
+4. A confirmation message appears with the payment link URL.
+5. **Pine Labs sends the link to the customer automatically via SMS and email.** You don't write any messaging code.
+6. The customer opens the link, picks any method enabled in your Plural dashboard (card / UPI / NB / wallet), and pays.
+7. As soon as the customer completes payment, the app receives a webhook from Plural → the invoice gets a Payment Entry → Outstanding becomes 0.
+
+Default link validity: 24 hours. Configurable in Pinelabs Settings → Plural API.
+
+### Customer contact resolution
+
+The app needs the customer's email and mobile to give to Plural. It looks for them in this priority order:
+
+1. **Per-doctype Customer Contact Field Mapping** (configured on the Payable Documents row).
+2. Well-known direct fields on the source doc (`contact_mobile`, `contact_email`, `mobile_no`, `email_id`).
+3. The customer's default Contact record.
+
+If none yield a value, the click fails with a clear error showing which mappings were tried. Fix the mapping or populate the customer record.
+
+The easiest mapping for Sales Invoice:
+
+```
+Mobile — Fetch From: Linked DocType
+  Link Field:        contact_person
+  Linked DocType:    Contact
+  Field in Linked:   mobile_no
+
+Email  — Fetch From: Linked DocType
+  Link Field:        contact_person
+  Linked DocType:    Contact
+  Field in Linked:   email_id
+```
+
+### Tracking the customer's payment
+
+After you click Send, the Pinelabs Transaction record is created in PENDING. You can:
+
+- Open the **Pinelabs Transaction** list to see all outstanding links.
+- Open the specific record and click **Refresh Status** to manually poll Plural for the latest state.
+- Or simply wait — the 1-minute cron polls automatically. When the customer pays, the status flips to SUCCESS within 60 seconds.
+
+### What happens on failure
+
+| Scenario | What you see | What to do |
+|---|---|---|
+| Customer has no email or mobile | Error with resolver trace | Populate the customer record or fix the Contact Field Mapping. |
+| Customer never pays | Transaction stays PENDING until link expiry | After expiry, the cron marks it FAILED. Click Send Payment Link again to create a fresh link. |
+| Plural credentials wrong | Error: "You are not authenticated" | Re-check `plural_client_id` / `plural_client_secret`. Click **Test Plural Connection** to verify. |
+| Webhook never arrives | Transaction stays PENDING > 60 s | Cron will pick it up. Or open the record and click **Refresh Status**. |
+
+---
+
+## 6. Managing transactions
+
+### Where to find transactions
+
+In the desk → Awesome Bar → **Pinelabs Transaction**. The list shows every payment attempt with its status.
+
+### Status meanings
+
+| Status | Meaning |
+|---|---|
+| INITIATED | Just created, upstream API not yet acknowledged |
+| PENDING | Awaiting customer (or webhook / poll result) |
+| SUCCESS | Settled, Payment Entry created (or status field updated) |
+| FAILED | Settled as failed, no PE |
+| CANCELLED | Cancelled by cashier or auto-cancelled |
+
+A healthy site has **zero** rows in PENDING that are more than 5 minutes old. If you see older PENDING rows, the cron isn't running or the customer hasn't paid yet.
+
+### Refresh Status button
+
+Open any PENDING Pinelabs Transaction → click **Refresh Status**. The app polls Plural / Pine Labs on-demand and finalizes the transaction if the upstream reports a terminal state. Same code path the cron uses, just on demand.
+
+### Inspecting payloads
+
+Every Pinelabs Transaction record stores:
+
+- **request_payload** — what was sent upstream
+- **response_payload** — what came back, including the webhook body
+- **error_message** — populated when status = FAILED
+
+When debugging, these three fields tell you exactly what each side exchanged.
+
+---
+
+## 7. Common admin tasks
+
+### Adding a new machine
+
+1. Pinelabs Settings → Machines → Add Row.
+2. Fill in `machine_name` + the 5 credentials from your Pine Labs onboarding email.
+3. Tick `enabled`.
+4. Tick `is_default` only if this should be the new fallback (and untick on the previous default).
+5. Save.
+
+### Adding a new payable doctype
+
+1. Pinelabs Settings → Payable Documents → Add Row.
+2. Pick the DocType (e.g. "Delivery Note" if you accept cash-on-delivery prepayments).
+3. Fill `amount_field` (e.g. `grand_total`).
+4. If the doctype is **not** Sales Invoice / POS Invoice / Payment Request:
+   - Untick **Create Payment Entry**.
+   - Set `status_field` (the field on the source doc to update on success) and `paid_status_value` (what value to write).
+5. Configure Customer Contact Field Mapping if you'll use Send Payment Link.
+6. Save.
+
+> **Note:** Direct Payment Entry creation only works for Sales Invoice, POS Invoice, and Payment Request. For other doctypes, use the status-field mapping (step 4).
+
+### Hiding one button on a specific doctype
+
+Pinelabs Settings → Payable Documents → open the row → untick **Pay on Machine** or **Send Payment Link**. The button disappears on that doctype only.
+
+### Showing buttons on Drafts as well as Submitted
+
+Pinelabs Settings → Payable Documents → open the row → set **Show on docstatus** to `0,1`. Drafts now show the buttons too. (Cancelled docs are always excluded.)
+
+### Disabling a machine temporarily
+
+Untick `enabled` on the Machine Config row. Mappings still exist but route around it. Re-tick to restore.
+
+### Rotating credentials
+
+When you rotate your Plural Client Secret or Webhook Secret:
+
+1. Update Pinelabs Settings.
+2. Save — the on_update hook busts the cached OAuth token automatically.
+3. If you changed Webhook Secret, also update it in the Plural dashboard.
+
+Both sides must match for webhooks to be accepted.
+
+---
+
+## 8. Quick troubleshooting
+
+| Symptom | First thing to try |
+|---|---|
+| Button doesn't appear on invoice | Open browser DevTools (F12) → Console. Look for `[Pinelabs] skip:` lines — they say which check blocked rendering. |
+| "Pay on Machine" returns an error | Open the Pinelabs Transaction record → read `error_message`. Common cause: machine credentials wrong or machine disabled. |
+| "Customer email or mobile is required" | Fix the Customer Contact Field Mapping in Payable Documents row, or populate the customer record. |
+| Payment Entry not created after success | The transaction has SUCCESS but the doctype isn't Sales Invoice / POS Invoice / Payment Request — set `finalize_via_payment_entry = 0` and configure a status field. |
+| Transaction stuck in PENDING | Wait 60 s for the cron, or click **Refresh Status** on the record. If still stuck, the webhook never arrived — check the Plural dashboard webhook config. |
+| Webhook returning 401 | Webhook Secret in Pinelabs Settings doesn't match the one in your Plural dashboard. Re-copy from one side to the other. |
+
+For deeper diagnostics, every Pinelabs Transaction record stores the full request and response payloads — open the record to inspect what each side actually exchanged.
+
+---
+
+## 9. License & support
+
+MIT. See [license.txt](license.txt).
+
+- **Bug reports:** open a GitHub issue including the `Pinelabs Transaction.request_payload` and `response_payload` of the affected transaction, plus the `[PineLabs]` / `[PineLabs PayByLink]` log lines from your `bench start` terminal.
+- **Questions:** consult the in-repo reference [PINELABS_FIN_GUIDE.txt](PINELABS_FIN_GUIDE.txt) for deeper architecture, debugging labels, and known issues.

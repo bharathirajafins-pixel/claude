@@ -1,0 +1,21 @@
+# Configuration for Pine Labs Simulator
+PORT = 5000
+OUTCOME_MODE = "manual"  # manual | card_rules | random
+MANUAL_OUTCOME = "success"  # success | declined | timeout
+SUCCESS_DELAY_MIN = 2.0  # seconds
+SUCCESS_DELAY_MAX = 3.5
+DECLINE_DELAY_MIN = 1.5
+DECLINE_DELAY_MAX = 3.0
+TIMEOUT_DELAY = 30.0
+RANDOM_WEIGHTS = {"success": 0.85, "declined": 0.12, "timeout": 0.03}
+MERCHANT_ID = "MID20241001"
+STORE_ID = "1221255000"
+CLIENT_ID = "307639"
+TERMINAL_ID = "TID00700007"
+DEVICE_NUMBER = "PLSIM-DEVICE-001"
+MAX_TRANSACTION_LOG = 50
+
+# New webhook configuration (optional)
+WEBHOOK_CALLBACK_URL = "http://localhost:8000/api/method/pinelabs.webhook_handler"
+WEBHOOK_SECRET = "SIM_WEBHOOK_SECRET"
+WEBHOOK_ENABLED = True

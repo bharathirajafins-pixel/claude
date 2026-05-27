@@ -1,0 +1,349 @@
+import hashlib
+import hmac
+import json
+import threading
+import time
+import uuid
+from datetime import datetime, timedelta
+from urllib.parse import urljoin
+
+import config
+from models import Transaction, PayByLinkTransaction
+
+# Global stores
+pay_by_link_transactions = []
+token_store = {} # token -> expiry_timestamp
+
+
+def generate_token():
+    """Generate a fake Bearer token valid for 3600 seconds."""
+    token = f"SIM_BEARER_TOKEN_{uuid.uuid4().hex[:12].upper()}"
+    expiry = time.time() + 3600
+    token_store[token] = expiry
+    return token, 3600
+
+
+def validate_token(token):
+    """Check if a token is valid and not expired."""
+    if not token:
+        return False
+    if token.startswith("Bearer "):
+        token = token[7:]
+    
+    expiry = token_store.get(token)
+    if expiry and time.time() < expiry:
+        return True
+    return False
+
+
+def _get_string(request_data, *keys):
+    """Helper to get a string value from request_data by trying multiple keys."""
+    for key in keys:
+        value = request_data.get(key)
+        if value not in (None, ""):
+            return str(value).strip()
+    return ""
+
+
+def create_pay_link(request_data):
+    """
+    Create a new Pay by Link transaction.
+    Matches Pine Labs logic: creates both a Payment Link and an Order.
+    """
+    merchant_ref = request_data.get("merchant_payment_link_reference")
+    amount_obj = request_data.get("amount", {})
+    amount_paise = amount_obj.get("value")
+    currency = amount_obj.get("currency", "INR")
+    description = request_data.get("description")
+    expiry_date = request_data.get("expiry_date")
+    customer_data = request_data.get("customer", {})
+    
+    # Generate IDs
+    link_id = f"v1-pl-SIM-{uuid.uuid4().hex[:8]}"
+    order_id = f"v1-SIM-O-{uuid.uuid4().hex[:8]}"
+    
+    # Create transaction record
+    txn = PayByLinkTransaction(
+        payment_link_id=link_id,
+        order_id=order_id,
+        merchant_payment_link_reference=merchant_ref,
+        amount_paise=amount_paise,
+        currency=currency,
+        description=description,
+        link_status="CREATED",
+        order_status="CREATED",
+        expiry_date=expiry_date,
+        customer={
+            "first_name": customer_data.get("first_name"),
+            "mobile_number": customer_data.get("mobile_number"),
+            "email_id": customer_data.get("email_id")
+        },
+        send_sms=request_data.get("send_sms", True),
+        send_email=request_data.get("send_email", True),
+        created_at=datetime.utcnow().isoformat() + "Z"
+    )
+    
+    pay_by_link_transactions.append(txn)
+    return txn
+
+
+def resolve_pay_link(link_id, outcome, payment_method=None, vpa=None):
+    """
+    Resolve a Pay by Link transaction (SUCCESS or FAILED).
+    Updates statuses and fires webhook.
+    """
+    txn = next((t for t in pay_by_link_transactions if t.payment_link_id == link_id), None)
+    if not txn:
+        return None
+        
+    txn.payment_method = payment_method
+    txn.resolved_at = datetime.utcnow().isoformat() + "Z"
+    
+    if outcome == "SUCCESS":
+        txn.link_status = "PROCESSED"
+        txn.order_status = "PROCESSED"
+        txn.rrn = f"SIM{uuid.uuid4().hex[:12].upper()}"
+        txn.approval_code = "00"
+    else:
+        # On FAILED, link remains alive for retry
+        txn.link_status = "ATTEMPTED"
+        txn.order_status = "ATTEMPTED"
+        
+    # Fire webhook in background
+    fire_webhook(txn)
+    return txn
+
+
+def generate_webhook_signature(payload_dict, secret):
+    """Generate SHA256 HMAC signature for webhook payload."""
+    # CRITICAL: Use compact JSON with no extra spaces
+    raw_body = json.dumps(payload_dict, separators=(",", ":"))
+    return hmac.new(
+        secret.encode("utf-8"),
+        raw_body.encode("utf-8"),
+        hashlib.sha256
+    ).hexdigest(), raw_body
+
+
+def fire_webhook(txn: PayByLinkTransaction):
+    """
+    Fire webhook to Frappe with HMAC signing and retry logic.
+    """
+    if not config.WEBHOOK_ENABLED:
+        return
+
+    def _worker():
+        # Build payload
+        if txn.link_status == "PROCESSED":
+            event_type = "ORDER_PROCESSED"
+            status = "PROCESSED"
+            payment_status = "PROCESSED"
+        else:
+            event_type = "PAYMENT_FAILED"
+            status = "ATTEMPTED"
+            payment_status = "FAILED"
+            
+        payload = {
+            "event_type": event_type,
+            "data": {
+                "order_id": txn.order_id,
+                "merchant_order_reference": txn.merchant_payment_link_reference,
+                "status": status,
+                "order_amount": {"value": txn.amount_paise, "currency": txn.currency},
+                "payments": [{
+                    "id": f"v1-SIM-PAY-{uuid.uuid4().hex[:8]}",
+                    "status": payment_status,
+                    "payment_method": txn.payment_method or "UPI",
+                }]
+            }
+        }
+        
+        # Add success/failure details
+        payment = payload["data"]["payments"][0]
+        if status == "PROCESSED":
+            payment["acquirer_data"] = {
+                "approval_code": txn.approval_code,
+                "acquirer_reference": txn.rrn,
+                "rrn": txn.rrn
+            }
+            if txn.payment_method == "UPI":
+                payment["payment_option"] = {
+                    "upi_data": {"payer": {"vpa": "customer@okaxis"}}
+                }
+        else:
+            payment["error_detail"] = {
+                "code": "USER_AUTHENTICATION_FAILED",
+                "message": "Consumer Authentication failed (simulated)"
+            }
+
+        signature, raw_body = generate_webhook_signature(payload, config.WEBHOOK_SECRET)
+        headers = {
+            "Content-Type": "application/json",
+            "x-verify": signature
+        }
+        
+        # Retry logic
+        import requests
+        for attempt in range(1, config.WEBHOOK_MAX_RETRIES + 1):
+            txn.webhook_attempts = attempt
+            try:
+                resp = requests.post(config.WEBHOOK_CALLBACK_URL, data=raw_body, headers=headers, timeout=10)
+                txn.webhook_last_response_code = resp.status_code
+                if resp.status_code == 200:
+                    txn.webhook_status = "FIRED"
+                    break
+            except Exception as e:
+                print(f"Webhook attempt {attempt} failed: {e}")
+                txn.webhook_last_response_code = 0
+            
+            if attempt < config.WEBHOOK_MAX_RETRIES:
+                time.sleep(config.WEBHOOK_RETRY_DELAY)
+        else:
+            txn.webhook_status = "RETRY_EXHAUSTED"
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+
+
+def resolve_plural_payment(request_data):
+    """
+    Determine the outcome for a Plural API payment based on payment_method and test identifiers.
+
+    Returns one of: "success", "declined", "timeout"
+    """
+    payment_method = _get_string(request_data, "payment_method", "PaymentMethod")
+    if not payment_method:
+        # fallback to manual outcome if not specified
+        return config.MANUAL_OUTCOME
+
+    payment_method = payment_method.upper()
+
+    # Manual mode: all plural payments stay pending until resolved via UI or /resolve endpoint
+    if config.OUTCOME_MODE == "manual":
+        # In manual mode we don't decide outcome here; we return None to indicate pending?
+        # But the function is expected to return an outcome. Let's return the manual_outcome
+        # so that the transaction is marked with that outcome but still requires manual resolution?
+        # Actually, in the existing cloud flow, manual mode sets outcome=None and manual_action_required=True.
+        # We'll follow that pattern: return None to indicate that the outcome is not decided yet.
+        return None
+
+    if config.OUTCOME_MODE == "random":
+        import random
+        outcomes = list(config.RANDOM_WEIGHTS.keys())
+        probabilities = list(config.RANDOM_WEIGHTS.values())
+        return random.choices(outcomes, weights=probabilities, k=1)[0]
+
+    # card_rules mode: use test identifiers
+    if payment_method == "NETBANKING":
+        bank_code = _get_string(request_data, "bank_code", "BankCode")
+        # Test identifiers: HDFC, ICICI, SBI, AXIS -> SUCCESS; FAIL_BANK -> FAILED
+        if bank_code in ("HDFC", "ICICI", "SBI", "AXIS"):
+            return "success"
+        if bank_code == "FAIL_BANK":
+            return "declined"
+        # default to manual outcome
+        return config.MANUAL_OUTCOME
+
+    if payment_method == "WALLET":
+        wallet_type = _get_string(request_data, "wallet_type", "WalletType")
+        # Test identifiers: PAYTM, PHONEPE, AMAZON_PAY -> SUCCESS; FAIL_WALLET -> FAILED
+        if wallet_type in ("PAYTM", "PHONEPE", "AMAZON_PAY"):
+            return "success"
+        if wallet_type == "FAIL_WALLET":
+            return "declined"
+        return config.MANUAL_OUTCOME
+
+    if payment_method == "CARD":
+        # For CARD with EMI, we look at card_bin (first 6 digits)
+        card_number = _get_string(request_data, "CardNumber", "card_number")
+        card_bin = card_number[:6] if card_number else ""
+        # Test identifiers from emi_data.py: 411111 (HDFC) -> SUCCESS; 411112 -> FAILED
+        if card_bin == "411111":
+            return "success"
+        if card_bin == "411112":
+            return "declined"
+        # fallback to manual outcome
+        return config.MANUAL_OUTCOME
+
+    if payment_method == "CARDLESS_EMI":
+        customer_mobile = _get_string(request_data, "customer_mobile", "mobile")
+        # Test identifiers: ends in 0001-0004 -> SUCCESS; 0099 -> FAILED; 0000 -> TIMEOUT
+        if customer_mobile:
+            last_four = customer_mobile[-4:] if len(customer_mobile) >= 4 else "0000"
+            if last_four in ("0001", "0002", "0003", "0004"):
+                return "success"
+            if last_four == "0099":
+                return "declined"
+            if last_four == "0000":
+                return "timeout"
+        return config.MANUAL_OUTCOME
+
+    if payment_method == "BNPL":
+        customer_mobile = _get_string(request_data, "customer_mobile", "mobile")
+        # Test identifiers: ends in 0001-0004 -> SUCCESS; 0099 -> FAILED
+        if customer_mobile:
+            last_four = customer_mobile[-4:] if len(customer_mobile) >= 4 else "0000"
+            if last_four in ("0001", "0002", "0003", "0004"):
+                return "success"
+            if last_four == "0099":
+                return "declined"
+        return config.MANUAL_OUTCOME
+
+    if payment_method == "PAYMENT_LINK":
+        # Payment links are always ACTIVE on creation; outcome determined when resolved via /resolve
+        # For simulation, we can treat them as success by default, but they stay pending in manual mode.
+        # In card_rules/random mode, we can decide immediately? Let's follow manual mode behavior:
+        # In manual mode we already returned None above. For other modes, let's return success.
+        if config.OUTCOME_MODE == "card_rules":
+            return "success"
+        if config.OUTCOME_MODE == "random":
+            import random
+            outcomes = list(config.RANDOM_WEIGHTS.keys())
+            probabilities = list(config.RANDOM_WEIGHTS.values())
+            return random.choices(outcomes, weights=probabilities, k=1)[0]
+        return config.MANUAL_OUTCOME
+
+    # fallback
+    return config.MANUAL_OUTCOME
+
+
+def dispatch_webhook(transaction: Transaction, outcome: str):
+    """
+    Send a webhook notification for a resolved transaction (success/declined/timeout).
+    Runs in a daemon thread to avoid blocking the response.
+    """
+    if not config.WEBHOOK_ENABLED:
+        return
+
+    def _send():
+        try:
+            # Build webhook payload
+            payload = {
+                "merchant_payment_reference": transaction.transaction_number,
+                "payment_status": outcome.upper(),
+                "transaction_id": str(transaction.ptrn),
+                "payment_method": transaction.plural_payment_method or "UNKNOWN",
+                "amount": {
+                    "value": transaction.request.get("Amount", 0),
+                    "currency": "INR"
+                },
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            # Convert payload to JSON string for signing
+            payload_json = json.dumps(payload, separators=(',', ':'))
+            # Generate HMAC-SHA256 signature
+            secret = config.WEBHOOK_SECRET.encode()
+            signature = hmac.new(secret, payload_json.encode(), hashlib.sha256).hexdigest()
+            headers = {
+                "Content-Type": "application/json",
+                "X-Signature": signature
+            }
+            # Make the request (non-blocking)
+            import requests
+            requests.post(config.WEBHOOK_CALLBACK_URL, data=payload_json, headers=headers, timeout=5)
+        except Exception as e:
+            # Log the error (in a real system, use proper logging)
+            print(f"Webhook dispatch failed: {e}")
+
+    thread = threading.Thread(target=_send, daemon=True)
+    thread.start()

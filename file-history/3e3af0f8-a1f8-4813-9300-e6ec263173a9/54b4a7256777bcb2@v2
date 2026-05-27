@@ -1,0 +1,1673 @@
+/**
+ * POS Payment Modal
+ * Supports split payments across configured POS Profile payment methods.
+ * Flow: Invoice FIRST.
+ *
+ * Extracted modules:
+ * - printTrigger.js: Print after sale (printAfterSale, getPrintViewUrl)
+ */
+const PaymentModal = {
+  _activeDraftSession: null,
+
+  // Module references for backward compatibility
+  _printTrigger: null,
+
+  _initModules() {
+    if (typeof PrintTrigger !== 'undefined') {
+      this._printTrigger = PrintTrigger;
+    }
+  },
+
+  _getCurrencyContext() {
+    if (typeof PosScreen !== 'undefined' && typeof PosScreen.getCurrencyContext === 'function') {
+      return PosScreen.getCurrencyContext();
+    }
+    return {
+      baseCurrency: 'INR',
+      selectedCurrency: 'INR',
+      conversionRate: 1,
+    };
+  },
+
+  _convertBaseAmount(baseAmount) {
+    const value = Number(baseAmount) || 0;
+    const ctx = this._getCurrencyContext();
+    if (!ctx || ctx.selectedCurrency === ctx.baseCurrency) return value;
+    return value / Number(ctx.conversionRate || 1);
+  },
+
+  _formatBaseAmount(baseAmount, currency = null) {
+    const ctx = this._getCurrencyContext();
+    const targetCurrency = currency || ctx.selectedCurrency || ctx.baseCurrency || 'INR';
+    const value = targetCurrency === ctx.baseCurrency
+      ? (Number(baseAmount) || 0)
+      : this._convertBaseAmount(baseAmount);
+    return Fmt.currency(value, { currency: targetCurrency });
+  },
+
+  _formatDualBaseAmount(baseAmount) {
+    const ctx = this._getCurrencyContext();
+    if (!ctx || ctx.selectedCurrency === ctx.baseCurrency) {
+      return this._formatBaseAmount(baseAmount, ctx?.baseCurrency || 'INR');
+    }
+    return `${this._formatBaseAmount(baseAmount, ctx.selectedCurrency)} (${this._formatBaseAmount(baseAmount, ctx.baseCurrency)} @ ${Fmt.number(ctx.conversionRate || 1)})`;
+  },
+
+  _getCustomerCreditContext() {
+    const startup = typeof App !== 'undefined' && App.getStartupContext ? App.getStartupContext() : null;
+    return startup?.customer_credit || {};
+  },
+
+  _isCustomerCreditMode(label) {
+    const credit = this._getCustomerCreditContext();
+    const mode = String(credit.mode_of_payment || 'Customer Credit').trim().toLowerCase();
+    return String(label || '').trim().toLowerCase() === mode;
+  },
+
+  _getCustomerCreditBalance(customer) {
+    return Number(customer?.credit_balance || 0);
+  },
+
+  getActiveDraftSession() {
+    return this._activeDraftSession ? { ...this._activeDraftSession } : null;
+  },
+
+  clearActiveDraftSession() {
+    this._activeDraftSession = null;
+  },
+
+  _setActiveDraftSession(draft) {
+    if (!draft || !draft.invoiceName) {
+      this.clearActiveDraftSession();
+      return;
+    }
+
+    this._activeDraftSession = {
+      invoiceName: draft.invoiceName,
+      invoiceDoctype: draft.invoiceDoctype || 'POS Invoice',
+      payments: Array.isArray(draft.payments)
+        ? draft.payments.map((payment) => ({
+          mode_of_payment: payment.mode_of_payment || payment.mode || '',
+          amount: Number(payment.amount || 0),
+        }))
+        : [],
+      selectedMethod: draft.selectedMethod || null,
+    };
+  },
+
+  _getSelectedSalesmanValidation(showToast = false) {
+    if (typeof PosScreen !== 'undefined' && typeof PosScreen.ensureValidSelectedSalesman === 'function') {
+      return PosScreen.ensureValidSelectedSalesman(showToast);
+    }
+
+    return {
+      valid: false,
+      salesman: '',
+      message: 'Please select a Sales Person before continuing.',
+    };
+  },
+
+  _getValidatedSalesman(showToast = false) {
+    const validation = this._getSelectedSalesmanValidation(showToast);
+    if (!validation.valid) {
+      throw new Error(validation.message);
+    }
+    return validation.salesman || '';
+  },
+
+  async _completeFinalizedSale(
+    invoiceName,
+    invoiceDoctype,
+    method,
+    payments = [],
+    printReservedWindow = null,
+    shouldPrint = false
+  ) {
+    this.clearActiveDraftSession();
+    const heldCartSettlement = typeof PosScreen !== 'undefined'
+      && typeof PosScreen.getActiveHeldCartSettlement === 'function'
+      ? PosScreen.getActiveHeldCartSettlement()
+      : null;
+    Modal.close();
+    PosScreen.clearCart();
+    Toast.show(`Sale completed! Invoice: ${invoiceName}`, 'success', 3000);
+    const invoice = {
+      id: invoiceName,
+      invoice_name: invoiceName,
+      doctype: invoiceDoctype || 'POS Invoice',
+    };
+    EventBus.emit(Events.INVOICE_CREATED, invoice);
+    EventBus.emit(Events.PAYMENT_COMPLETE, { invoice, method, payments, heldCartSettlement });
+    if (invoiceName && (shouldPrint || printReservedWindow)) {
+      await this._printAfterSale(invoiceName, invoiceDoctype || 'POS Invoice', printReservedWindow);
+    }
+  },
+
+  _buildInvoiceItems(cartItems, totals) {
+    const ctx = this._getCurrencyContext();
+    const txnDisc = Number(totals.baseTransactionDiscount || totals.transactionDiscount || 0);
+    const normalizeItemCode = (value) => String(value || '').split('::')[0].trim();
+    const toTransactionAmount = (amount, precision = 6) => {
+      const numericAmount = Number(amount || 0);
+      if (ctx.selectedCurrency === ctx.baseCurrency) {
+        return numericAmount;
+      }
+      return Number((numericAmount / Number(ctx.conversionRate || 1)).toFixed(precision));
+    };
+    const convertAmount = (amount) => (
+      toTransactionAmount(amount, 6)
+    );
+    const lines = cartItems.map((item) => {
+      const baseDiscPct = item.discountRemoved ? 0 : Number(item.discPercent || 0);
+      const hasItemDiscount = !!(item.discountRemoved || item.pricing_rule || baseDiscPct);
+      const baseRate = Number(item.price) * (1 - baseDiscPct / 100);
+      const lineAmount = baseRate * Number(item.qty || 0);
+      return { item, baseDiscPct, hasItemDiscount, lineAmount };
+    });
+
+    const nonDiscountedTotal = lines.reduce(
+      (sum, l) => sum + (l.hasItemDiscount ? 0 : l.lineAmount),
+      0
+    );
+    const alloc = lines.map(() => 0);
+    if (txnDisc > 0 && nonDiscountedTotal > 0) {
+      const eligibleIdx = lines.map((l, i) => (!l.hasItemDiscount ? i : -1)).filter((i) => i >= 0);
+      let allocated = 0;
+      eligibleIdx.forEach((idx, j) => {
+        let share;
+        if (j === eligibleIdx.length - 1) {
+          share = Math.round((txnDisc - allocated) * 100) / 100;
+        } else {
+          share = Math.round(txnDisc * (lines[idx].lineAmount / nonDiscountedTotal) * 100) / 100;
+          allocated += share;
+        }
+        alloc[idx] = share;
+      });
+    }
+
+    return lines.map((l, idx) => {
+      const qty = Number(l.item.qty || 0);
+      const basePrice = Number(l.item.price || 0);
+      const discountedLineAmount = Math.max(0, Math.round((l.lineAmount - alloc[idx]) * 100) / 100);
+      const finalRate = qty > 0 ? Math.round((discountedLineAmount / qty) * 100) / 100 : 0;
+      const finalDiscPct = basePrice > 0
+        ? Math.round((1 - finalRate / basePrice) * 100 * 100) / 100
+        : 0;
+
+      return {
+        id: l.item.id,
+        item_code: l.item.id,
+        item_name: l.item.name || l.item.item_name || l.item.id,
+        qty,
+        discPercent: finalDiscPct,
+        discount_percentage: finalDiscPct,
+        rate: convertAmount(finalRate),
+        price_list_rate: convertAmount(basePrice),
+        price: convertAmount(basePrice),
+        tax_rate: Number(l.item.tax_rate || 0),
+        tax_inclusive: !!l.item.tax_inclusive,
+        manual_discount: !!l.item.manualDiscount,
+        pricing_rule: l.item.pricing_rule || '',
+      };
+    });
+  },
+
+  _buildDraftPayments(paymentMethods, state, totals) {
+    const summary = this._calculatePaymentSummary(paymentMethods, state, totals);
+    const payments = this._buildSubmittedPayments(paymentMethods, state, summary);
+    return { summary, payments };
+  },
+
+  _buildFallbackDraftPayments(context) {
+    const { paymentMethods, state, totals } = context;
+    const selectedMethod = paymentMethods.find((pm) => pm.key === state.selectedMethod) || paymentMethods[0];
+    if (!selectedMethod) return [];
+    const summary = this._calculatePaymentSummary(paymentMethods, state, totals);
+    return [{
+      mode_of_payment: selectedMethod.label,
+      amount: Number(summary.effectiveTotal.toFixed(2)),
+    }];
+  },
+
+  _buildDraftSyncPayload(context, { paymentsOverride = null, allowFallbackPayments = false } = {}) {
+    const { shift, totals, cartItems, customer, paymentMethods, state } = context;
+    const salesman = this._getValidatedSalesman();
+    const { summary: amountSummary, payments: draftPayments } = this._buildDraftPayments(
+      paymentMethods,
+      state,
+      totals
+    );
+    let payments = Array.isArray(paymentsOverride) ? paymentsOverride : draftPayments;
+
+    if (!payments.length && allowFallbackPayments) {
+      payments = this._buildFallbackDraftPayments(context);
+    }
+
+    if (!payments.length) {
+      throw new Error('Enter at least one payment amount before saving the draft invoice.');
+    }
+
+    const paidAmount = payments.reduce((sum, payment) => sum + Number(payment.amount || 0), 0);
+    const changeAmount = Math.max(0, Number((paidAmount - amountSummary.effectiveTotal).toFixed(2)));
+    const customerCreditAmount = this._getSubmittedCustomerCreditAmount(payments);
+
+    return {
+      shift_id: shift ? shift.shift_id : null,
+      auto_submit: 0,
+      currency: this._getCurrencyContext().selectedCurrency,
+      conversion_rate: this._getCurrencyContext().conversionRate,
+      salesman,
+      customer: customer ? customer.name : 'Walk-in Customer',
+      customer_id: customer ? customer.id : null,
+      items: this._buildInvoiceItems(cartItems, totals),
+      payments,
+      subtotal: totals.subtotal,
+      tax: totals.totalTax,
+      roundOff: totals.roundOff,
+      grandTotal: totals.total,
+      amountReceived: paidAmount,
+      change: changeAmount,
+      customer_credit_amount: customerCreditAmount,
+      ...this._getLoyaltyPayload(),
+    };
+  },
+
+  async _ensureDraftInvoice(context, options = {}) {
+    const { state } = context;
+    const activeDraft = this.getActiveDraftSession();
+
+    if (!state.draftInvoiceName && activeDraft && activeDraft.invoiceName) {
+      state.draftInvoiceName = activeDraft.invoiceName;
+      state.draftInvoiceDoctype = activeDraft.invoiceDoctype || state.draftInvoiceDoctype || 'POS Invoice';
+    }
+
+    const payload = this._buildDraftSyncPayload(context, options);
+
+    if (state.draftInvoiceName) {
+      await ApiService.updateDraftInvoice(state.draftInvoiceName, payload);
+    } else {
+      const invoice = await ApiService.createInvoice(payload);
+      state.draftInvoiceName = invoice.invoice_name || invoice.id;
+      state.draftInvoiceDoctype = invoice.doctype || 'POS Invoice';
+    }
+
+    this._setActiveDraftSession({
+      invoiceName: state.draftInvoiceName,
+      invoiceDoctype: state.draftInvoiceDoctype || 'POS Invoice',
+      payments: payload.payments,
+      selectedMethod: state.selectedMethod,
+    });
+
+    return state.draftInvoiceName;
+  },
+
+  // ========================================================================
+  //  MAIN ENTRY POINT
+  // ========================================================================
+
+  async open(method, totals, cartItems, customer) {
+    if (!cartItems || cartItems.length === 0) {
+      Toast.warning('Cart is empty');
+      return;
+    }
+
+    if (!customer || !customer.id) {
+      Toast.warning('Please select or create a customer before payment.');
+      return;
+    }
+
+    const visibleShiftOpen = document.getElementById('shift-status-badge')?.classList.contains('open')
+      && String(document.getElementById('shift-status-text')?.textContent || '').includes('Shift Open');
+
+    const isOffline = typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+    let shift = typeof App !== 'undefined' && App.getActiveShift ? App.getActiveShift() : null;
+
+    if (!shift && !isOffline) {
+      shift = await ApiService.getActiveShift();
+    }
+
+    if (!shift || !shift.isOpen) {
+      Toast.error('Please open a shift first to complete sales.');
+      return;
+    }
+
+    const creditContext = this._getCustomerCreditContext();
+    if (
+      Number(creditContext.enabled || 0)
+      && Number(creditContext.configured || 0)
+      && customer
+      && !customer.is_offline_customer
+      && !isOffline
+    ) {
+      try {
+        const creditBalance = await ApiService.getCustomerCreditBalance(customer.id);
+        customer.credit_balance = Number(creditBalance.balance || 0);
+      } catch (error) {
+        console.warn('Failed to refresh customer credit balance', error);
+      }
+    }
+
+    const isCreditFlow = method === 'credits' || method === 'credit';
+    const isSplitFlow = method === 'split' || isCreditFlow;
+
+    const paymentMethods = this._buildPaymentMethods(method, { split: isSplitFlow });
+
+    if (!paymentMethods.length) {
+      Toast.error('No payment methods available for this POS Profile.');
+      return;
+    }
+
+    const existingDraft = this.getActiveDraftSession();
+    const state = {
+      selectedMethod: paymentMethods[0].key,
+      amounts: {},
+      rawAmounts: {},
+      totals,
+      draftInvoiceName: existingDraft?.invoiceName || null,
+      draftInvoiceDoctype: existingDraft?.invoiceDoctype || 'POS Invoice',
+      customerCreditBalance: this._getCustomerCreditBalance(customer),
+    };
+
+    paymentMethods.forEach((pm) => {
+      state.amounts[pm.key] = 0;
+      state.rawAmounts[pm.key] = '0.00';
+    });
+
+    if (existingDraft && Array.isArray(existingDraft.payments) && existingDraft.payments.length) {
+      existingDraft.payments.forEach((payment) => {
+        const method = paymentMethods.find((pm) => pm.label === payment.mode_of_payment);
+        if (!method) return;
+        const amount = Number((payment.amount || 0).toFixed(2));
+        state.amounts[method.key] = amount;
+        state.rawAmounts[method.key] = amount.toFixed(2);
+      });
+
+      const remembered = paymentMethods.find((pm) => pm.key === existingDraft.selectedMethod);
+      const nonZero = paymentMethods.find((pm) => Number(state.amounts[pm.key] || 0) > 0);
+      state.selectedMethod = (remembered || nonZero || paymentMethods[0]).key;
+    } else {
+      const preselected = paymentMethods.find((pm) => pm.key === state.selectedMethod);
+      if (preselected) {
+        const prefillAmount = preselected.isCustomerCredit
+          ? Math.min(Number(totals.total || 0), Number(state.customerCreditBalance || 0))
+          : Number(totals.total || 0);
+        state.amounts[preselected.key] = Number(prefillAmount.toFixed(2));
+        state.rawAmounts[preselected.key] = prefillAmount.toFixed(2);
+      }
+    }
+
+    const customerName = customer ? customer.name : 'Walk-in Customer';
+    const context = {
+      method,
+      state,
+      shift,
+      totals,
+      cartItems,
+      customer,
+      customerName,
+      paymentMethods,
+    };
+
+    const paymentMethodsWithValues = paymentMethods.map((pm) => ({
+      ...pm,
+      initialValue: state.rawAmounts[pm.key] || '0.00',
+      creditBalance: pm.isCustomerCredit ? Number(state.customerCreditBalance || 0) : undefined,
+      creditOffline: pm.isCustomerCredit && isOffline,
+    }));
+
+    Modal.open({
+      title: 'Payment',
+      subtitle: 'Review totals, split payments, then submit the invoice.',
+      size: 'xl',
+      body: this._renderBody(paymentMethodsWithValues, totals, customerName, cartItems),
+      footer: `
+        <div class="payment-footer-actions">
+          <button class="btn btn-success btn-lg payment-footer-btn" id="payment-submit-btn">Submit</button>
+          <button class="btn btn-primary btn-lg payment-footer-btn" id="payment-submit-print-btn">Submit & Print</button>
+          <button class="btn btn-danger btn-lg payment-footer-btn payment-footer-btn-full" id="payment-cancel-btn">Cancel Payment</button>
+        </div>
+      `,
+      onClose: () => {
+        this._stopTerminalPolling();
+        if (state.draftInvoiceName) {
+          this._setActiveDraftSession({
+            invoiceName: state.draftInvoiceName,
+            invoiceDoctype: state.draftInvoiceDoctype,
+            payments: this._buildDraftSyncPayload(context, { allowFallbackPayments: true }).payments,
+            selectedMethod: state.selectedMethod,
+          });
+        }
+      },
+      onRender: (modalEl) => {
+        this._bindEvents(modalEl, context);
+        this._activeModalContext = { modalEl, context };
+        this._initLoyaltyPanel(totals);
+
+        const isOffline = typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+        if ((method === 'upi' || method === 'card') && !isOffline) {
+          this._initiateTerminalPayment(modalEl, context, method);
+        } else if ((method === 'upi' || method === 'card') && isOffline) {
+          Toast.warning('Terminal payments are not available in offline mode. Please use cash payments.');
+        }
+      },
+    });
+  },
+
+  async _initiateTerminalPayment(modalEl, context, method) {
+    const { state, totals, paymentMethods } = context;
+
+    try {
+      this._terminalPending = true;
+      this._setSubmitButtonsState(modalEl, false, 'Awaiting Terminal...');
+
+      const invoiceName = await this._ensureDraftInvoice(context);
+      const selectedPm = paymentMethods.find(pm => pm.key === state.selectedMethod);
+      const paymentLabel = selectedPm?.label || (method === 'upi' ? 'UPI' : 'Card');
+      const amountToPay = state.amounts[state.selectedMethod] || totals.total;
+
+      console.log('--- Terminal Payment Initiation ---');
+      console.log('Invoice:', invoiceName, 'Amount:', amountToPay, 'Method:', method);
+
+      let initResult;
+      if (method === 'upi') {
+        console.log('Calling UPI payment API...');
+        initResult = await ApiService.initiateUpiPayment(invoiceName, amountToPay, 'POS Invoice');
+      } else if (method === 'card') {
+        console.log('Calling Card payment API...');
+        initResult = await ApiService.initiateCardPayment(invoiceName, amountToPay, 'POS Invoice');
+      } else {
+        throw new Error(`Unsupported payment method: ${method}`);
+      }
+
+      console.log('Payment initiation result:', initResult);
+
+      if (initResult && initResult.success) {
+        frappe.show_alert({
+          message: __("Terminal triggered. Reference: {0}", [initResult.transaction_reference]),
+          indicator: "green"
+        });
+        this._terminalTransactionRef = initResult.transaction_reference;
+        this._startTerminalPolling(modalEl, context);
+      } else {
+        const errorMsg = initResult?.error || initResult?.message || 'Failed to trigger terminal';
+        const userMessage = initResult?.message || errorMsg;
+        console.error('Payment initiation failed:', errorMsg);
+        throw new Error(userMessage);
+      }
+    } catch (e) {
+      console.error('Terminal error', e);
+      const errorMessage = e.message || 'Payment initiation failed';
+
+      // Provide more user-friendly error messages
+      if (errorMessage.includes('Pine Labs') || errorMessage.includes('not installed')) {
+        Toast.error('Payment terminal integration is not configured. Please contact your administrator.');
+      } else if (errorMessage.includes('network') || errorMessage.includes('timeout')) {
+        Toast.error('Network error. Please check your connection and try again.');
+      } else {
+        Toast.error(errorMessage);
+      }
+
+      this._stopTerminalPolling();
+      this._setSubmitButtonsState(modalEl, true);
+    }
+  },
+
+  _setSubmitButtonsState(modalEl, enabled, textOverride = null) {
+    const submitBtn = modalEl.querySelector('#payment-submit-btn');
+    const submitPrintBtn = modalEl.querySelector('#payment-submit-print-btn');
+    if (submitBtn) {
+      submitBtn.disabled = !enabled;
+      submitBtn.textContent = textOverride && !enabled ? textOverride : 'Submit';
+    }
+    if (submitPrintBtn) {
+      submitPrintBtn.disabled = !enabled;
+      submitPrintBtn.textContent = textOverride && !enabled ? textOverride : 'Submit & Print';
+    }
+  },
+
+  _startTerminalPolling(modalEl, context) {
+    if (this._terminalPollInterval) {
+      clearInterval(this._terminalPollInterval);
+    }
+
+    let pollCount = 0;
+    this._terminalPollInterval = setInterval(async () => {
+      pollCount++;
+      try {
+        const res = await ApiService.checkPinelabsPaymentStatus(this._terminalTransactionRef);
+        console.log('--- Terminal Polling ---', { ref: this._terminalTransactionRef, status: res.status });
+
+        if (res.status === "Approved") {
+          this._stopTerminalPolling();
+          frappe.show_alert({ message: __("Payment Approved!"), indicator: "green" });
+
+          // Auto-submit the sale
+          if (modalEl && document.body.contains(modalEl)) {
+            this._submit(modalEl, context, true);
+          }
+        } else if (res.status !== "Pending") {
+          this._stopTerminalPolling();
+          this._setSubmitButtonsState(modalEl, true);
+          Toast.error(`Payment ${res.status}: ${res.message || ''}`);
+        }
+      } catch (e) {
+        console.warn('Polling error', e);
+      }
+
+      // Safeguard: Stop polling after 5 minutes (100 * 3s = 300s)
+      if (pollCount > 100) {
+        this._stopTerminalPolling();
+        this._setSubmitButtonsState(modalEl, true);
+        Toast.error('Terminal polling timed out. Please verify payment status manually.');
+      }
+    }, 3000);
+  },
+
+  _stopTerminalPolling() {
+    if (this._terminalPollInterval) {
+      clearInterval(this._terminalPollInterval);
+      this._terminalPollInterval = null;
+    }
+    this._terminalPending = false;
+    this._terminalTransactionRef = null;
+  },
+
+  // ========================================================================
+  //  SPLIT PAYMENT WORKSPACE
+  // ========================================================================
+
+  _buildPaymentMethods(triggeredMethod, { split = false } = {}) {
+    const startupMethods = typeof App !== 'undefined' && App.getPaymentMethods
+      ? App.getPaymentMethods()
+      : [];
+    const isOffline = typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+
+    const normalized = startupMethods
+      .map((pm, idx) => {
+        const name = (pm && pm.name) ? String(pm.name).trim() : '';
+        if (!name) return null;
+
+        return {
+          key: this._makeMethodKey(name, idx),
+          label: name,
+          isDefault: !!pm.is_default,
+          isCash: /cash/i.test(name),
+          isCustomerCredit: this._isCustomerCreditMode(name),
+        };
+      })
+      .filter(Boolean);
+
+    const creditContext = this._getCustomerCreditContext();
+    if (
+      Number(creditContext.enabled || 0)
+      && Number(creditContext.configured || 0)
+      && !normalized.some((pm) => this._isCustomerCreditMode(pm.label))
+    ) {
+      const creditLabel = creditContext.mode_of_payment || 'Customer Credit';
+      normalized.push({
+        key: this._makeMethodKey(creditLabel, normalized.length),
+        label: creditLabel,
+        isDefault: false,
+        isCash: false,
+        isCustomerCredit: true,
+      });
+    }
+
+    const methods = (normalized.length
+      ? normalized
+      : [{ key: 'cash_0', label: 'Cash', isDefault: true, isCash: true }])
+      .map((method) => ({
+        ...method,
+        offlineDisabled: isOffline && !method.isCash,
+        offlineDisabledMessage: isOffline && !method.isCash ? 'Offline billing supports cash only.' : '',
+      }));
+
+    const preferred = this._findPreferredMethod(methods, triggeredMethod);
+
+    if (split) {
+      if (preferred) {
+        const remaining = methods.filter((pm) => pm.key !== preferred.key);
+        return [preferred, ...remaining];
+      }
+      const defaultMethod = methods.find((pm) => pm.isDefault) || methods[0];
+      const remaining = methods.filter((pm) => pm.key !== defaultMethod.key);
+      return [defaultMethod, ...remaining];
+    }
+
+    if (preferred) {
+      return [preferred];
+    }
+
+    return [methods.find((pm) => pm.isDefault) || methods[0]];
+  },
+
+  _makeMethodKey(label, index) {
+    return `${label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'payment'}_${index}`;
+  },
+
+  _findPreferredMethod(methods, triggeredMethod) {
+    if (triggeredMethod === 'credits' || triggeredMethod === 'credit') {
+      const creditMethod = methods.find((pm) => pm.isCustomerCredit);
+      if (creditMethod) return creditMethod;
+    }
+
+    const keywordMap = {
+      cash: /cash/i,
+      card: /card|credit/i,
+      upi: /upi/i,
+      credit: /credit/i,
+      credits: /credit/i,
+    };
+
+    const matcher = keywordMap[triggeredMethod];
+    if (!matcher) {
+      return methods.find((pm) => pm.isDefault) || methods[0];
+    }
+
+    return methods.find((pm) => matcher.test(pm.label)) || methods.find((pm) => pm.isDefault) || methods[0];
+  },
+
+  _renderBody(paymentMethods, totals, customerName, cartItems) {
+    const displayCurrency = totals.currency || this._getCurrencyContext().selectedCurrency;
+    const hasOfflineDisabledMethods = paymentMethods.some((pm) => pm.offlineDisabled);
+    const creditMethod = paymentMethods.find((pm) => pm.isCustomerCredit);
+    return `
+      <div class="payment-workspace">
+        <section class="payment-workspace-left">
+          <div class="payment-panel payment-summary-panel">
+            <div class="payment-panel-title">Payment Summary</div>
+            <div class="payment-summary-grid">
+              <div class="payment-metric">
+                <span class="payment-metric-label">Customer</span>
+                <span class="payment-metric-value">${customerName}</span>
+              </div>
+              <div class="payment-metric">
+                <span class="payment-metric-label">Invoice Total</span>
+                <span class="payment-metric-value">${this._formatDualBaseAmount(totals.baseTotal ?? totals.total)}</span>
+              </div>
+              <div class="payment-metric">
+                <span class="payment-metric-label">Paid Amount</span>
+                <span class="payment-metric-value" id="payment-paid-amount">${Fmt.currency(totals.total, { currency: displayCurrency })}</span>
+              </div>
+              <div class="payment-metric">
+                <span class="payment-metric-label">Change</span>
+                <span class="payment-metric-value" id="payment-change-amount">${Fmt.currency(0, { currency: displayCurrency })}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="payment-panel">
+            <div class="payment-panel-title">Payment Methods</div>
+            ${hasOfflineDisabledMethods ? `
+              <div class="payment-offline-warning" style="margin-bottom:12px; padding:10px 12px; border:1px solid var(--color-warning-border, #f4d08c); background:var(--color-warning-light, #fff7e6); border-radius:10px; font-size:13px;">
+                You are offline. Card and UPI payments are disabled. Cash only.
+              </div>
+            ` : ''}
+            <div class="payment-method-list">
+              ${paymentMethods.map((pm) => this._renderMethodCard(pm, totals.total)).join('')}
+            </div>
+          </div>
+        </section>
+
+        <section class="payment-workspace-right">
+          <div class="payment-panel">
+            <div class="payment-panel-title">Bill Items</div>
+            <div class="payment-bill-list">
+              ${cartItems.map((item) => this._renderBillItem(item)).join('')}
+            </div>
+          </div>
+
+          ${creditMethod ? `
+          <div class="payment-panel customer-credit-panel">
+            <div class="payment-panel-title">Customer Credit</div>
+            <div class="customer-credit-summary" style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
+              <div>
+                <div class="payment-metric-label">Available Credit</div>
+                <div class="payment-metric-value">${Fmt.currency(Number(creditMethod.creditBalance || 0), { currency: displayCurrency })}</div>
+              </div>
+              <button class="btn btn-outline btn-sm" type="button" data-credit-use-max="${creditMethod.key}" ${creditMethod.offlineDisabled ? 'disabled' : ''}>
+                Use Available
+              </button>
+            </div>
+            <div style="font-size:12px; color:var(--text-muted); margin-top:8px;">
+              ${creditMethod.offlineDisabled ? 'Customer credit can be viewed offline, but redemption requires online connection.' : 'Enter a full or partial credit amount in Payment Methods.'}
+            </div>
+          </div>
+          ` : ''}
+
+          <div class="payment-panel" id="loyalty-redemption-panel" style="display:none;">
+            <div class="payment-panel-title">
+              <svg class="loyalty-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
+              </svg>
+              Loyalty Points
+            </div>
+            <div class="loyalty-redemption-content">
+              <div class="loyalty-info-row">
+                <span class="loyalty-info-label">Available Points</span>
+                <span class="loyalty-info-value" id="loyalty-available-points">0</span>
+              </div>
+              <div class="loyalty-info-row">
+                <span class="loyalty-info-label">Conversion</span>
+                <span class="loyalty-info-value" id="loyalty-conversion-info">—</span>
+              </div>
+              <div class="loyalty-redeem-row">
+                <label class="loyalty-toggle-wrap">
+                  <input type="checkbox" id="loyalty-redeem-toggle" class="loyalty-toggle-input">
+                  <span class="loyalty-toggle-label">Redeem Points</span>
+                </label>
+              </div>
+              <div id="loyalty-redeem-input-wrap" style="display:none;">
+                <div class="loyalty-input-row">
+                  <label class="loyalty-input-label">Points to Redeem</label>
+                  <input type="number" id="loyalty-redeem-points" class="loyalty-redeem-field" min="0" step="1" value="0">
+                </div>
+                <div class="loyalty-discount-row">
+                  <span class="loyalty-discount-label">Discount</span>
+                  <span class="loyalty-discount-value" id="loyalty-discount-amount">${Fmt.currency(0, { currency: displayCurrency })}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="payment-panel">
+            <div class="payment-panel-title">Redemption and Totals</div>
+            <div class="payment-totals-grid">
+              ${this._renderTotalBox('Items', `${totals.itemCount} (${totals.qtyCount} qty)`)}
+              ${this._renderTotalBox('Sub Total', Fmt.currency(totals.subtotal, { currency: displayCurrency }))}
+              ${this._renderTotalBox('Items Discount', Fmt.currency(totals.totalItemDiscount || 0, { currency: displayCurrency }))}
+              ${this._renderTotalBox('Bill Discount', Fmt.currency(totals.transactionDiscount || 0, { currency: displayCurrency }))}
+              <div class="payment-total-box loyalty-discount-total-box" style="display:none;">
+                <span class="payment-total-box-label">Loyalty Discount</span>
+                <span class="payment-total-box-value" id="loyalty-discount-total">${Fmt.currency(0, { currency: displayCurrency })}</span>
+              </div>
+              ${this._renderTotalBox('Tax and Charges', Fmt.currency(totals.totalTax, { currency: displayCurrency }))}
+              ${this._renderTotalBox('Round Off', Fmt.currency(totals.roundOff, { currency: displayCurrency }))}
+              ${this._renderTotalBox('Grand Total', this._formatDualBaseAmount(totals.baseTotal ?? totals.total), 'payment-total-box-strong', 'payment-grand-total')}
+              ${this._renderTotalBox('Remaining Due', Fmt.currency(0, { currency: displayCurrency }), 'payment-total-box-info', 'payment-remaining-amount')}
+              ${this._renderTotalBox('Change', Fmt.currency(0, { currency: displayCurrency }), 'payment-total-box-success', 'payment-change-side')}
+            </div>
+          </div>
+        </section>
+      </div>
+    `;
+  },
+
+  _renderBillItem(item) {
+    const discountPct = item.discountRemoved ? 0 : (item.discPercent || 0);
+    const rate = item.price * (1 - discountPct / 100);
+    const amount = rate * item.qty;
+
+    return `
+      <div class="payment-bill-item">
+        <div class="payment-bill-item-main">
+          <div class="payment-bill-item-name">${item.name}</div>
+          <div class="payment-bill-item-meta">
+            <span>${item.qty} qty</span>
+            <span>@ ${this._formatBaseAmount(rate)}</span>
+            ${item.sku ? `<span>${item.sku}</span>` : ''}
+          </div>
+        </div>
+        <div class="payment-bill-item-amount">${this._formatBaseAmount(amount)}</div>
+      </div>
+    `;
+  },
+
+  _getQuickCashSuggestions(totalAmount) {
+    const denominations = [10, 20, 50, 100, 200, 500, 1000, 2000];
+    const normalizedTotal = Math.max(0, Math.ceil(Number(totalAmount) || 0));
+    const suggestions = [];
+
+    for (const denomination of denominations) {
+      if (denomination >= normalizedTotal) {
+        suggestions.push(denomination);
+      }
+      if (suggestions.length === 3) break;
+    }
+
+    if (!suggestions.length) {
+      const roundedBase = Math.ceil(normalizedTotal / 500) * 500 || 500;
+      suggestions.push(roundedBase, roundedBase + 500, roundedBase + 1000);
+    } else {
+      let nextValue = suggestions[suggestions.length - 1];
+      while (suggestions.length < 3) {
+        nextValue += nextValue >= 1000 ? 1000 : 500;
+        suggestions.push(nextValue);
+      }
+    }
+
+    return [...new Set(suggestions)];
+  },
+
+  _renderMethodCard(method, totalAmount = 0) {
+    const quickCashSuggestions = method.isCash ? this._getQuickCashSuggestions(totalAmount) : [];
+    const disabledAttrs = method.offlineDisabled ? 'disabled aria-disabled="true"' : '';
+
+    return `
+      <div class="payment-method-card ${method.offlineDisabled ? 'is-disabled' : ''}" data-method-card="${method.key}">
+        <div class="payment-method-card-top">
+          <div>
+            <div class="payment-method-label">Method</div>
+            <div class="payment-method-name">${method.label}</div>
+          </div>
+          ${method.offlineDisabled
+        ? '<span class="badge badge-warning">Offline Disabled</span>'
+        : (method.isDefault ? '<span class="badge badge-info">Default</span>' : '')
+      }
+        </div>
+        <div class="payment-method-row">
+          <div class="payment-method-input-wrap">
+            <label class="payment-method-input-label" for="payment-amount-${method.key}">Amount</label>
+            <input
+              type="number"
+              id="payment-amount-${method.key}"
+              class="input payment-method-input"
+              data-method-input="${method.key}"
+              data-is-cash="${method.isCash ? '1' : '0'}"
+              placeholder="0.00"
+              step="0.01"
+              min="0"
+              value="${method.initialValue || '0.00'}"
+              ${disabledAttrs}
+            >
+          </div>
+          <button
+            type="button"
+            class="payment-method-quick-btn"
+            data-method-select="${method.key}"
+            ${disabledAttrs}
+          >
+            ${method.label}
+          </button>
+        </div>
+        ${method.offlineDisabled ? `
+          <div class="payment-method-note" style="margin-top:8px; font-size:12px; color:var(--text-muted);">
+            ${method.offlineDisabledMessage}
+          </div>
+        ` : method.isCustomerCredit ? `
+          <div class="payment-method-note" style="margin-top:8px; font-size:12px; color:var(--text-muted);">
+            Available: ${Fmt.currency(Number(method.creditBalance || 0))}
+          </div>
+        ` : ''}
+        ${method.isCash ? `
+          <div class="payment-quick-amounts">
+            ${quickCashSuggestions.map((amount) => `
+              <button
+                type="button"
+                class="payment-quick-chip"
+                data-quick-amount="${method.key}"
+                data-amount="${amount}"
+              >${Fmt.number(amount)}</button>
+            `).join('')}
+          </div>
+        ` : ''}
+      </div>
+    `;
+  },
+
+  _renderTotalBox(label, value, className = '', id = '') {
+    return `
+      <div class="payment-total-box ${className}" ${id ? `id="${id}"` : ''}>
+        <span class="payment-total-box-label">${label}</span>
+        <span class="payment-total-box-value">${value}</span>
+      </div>
+    `;
+  },
+
+  _bindEvents(modalEl, context) {
+    const { paymentMethods, state, totals } = context;
+    const methodsByKey = new Map(paymentMethods.map((pm) => [pm.key, pm]));
+    const methodInputs = Array.from(modalEl.querySelectorAll('[data-method-input]'));
+    const submitBtn = modalEl.querySelector('#payment-submit-btn');
+    const submitPrintBtn = modalEl.querySelector('#payment-submit-print-btn');
+    const cancelBtn = modalEl.querySelector('#payment-cancel-btn');
+
+    const refresh = () => this._refreshSummary(modalEl, paymentMethods, state, totals);
+
+    modalEl.querySelectorAll('[data-method-select]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const methodKey = btn.dataset.methodSelect;
+        if (this._terminalPending && state.selectedMethod !== methodKey) {
+          this._stopTerminalPolling();
+          this._setSubmitButtonsState(modalEl, true);
+          Toast.info('Switched payment method. Terminal payment aborted locally.');
+        }
+        const method = methodsByKey.get(methodKey);
+        if (!method) return;
+        if (method.offlineDisabled) {
+          Toast.warning(method.offlineDisabledMessage || 'Offline billing supports cash only.');
+          return;
+        }
+
+        state.selectedMethod = methodKey;
+        const input = modalEl.querySelector(`#payment-amount-${state.selectedMethod}`);
+        if (input) input.focus();
+        refresh();
+      });
+    });
+
+    methodInputs.forEach((input) => {
+      input.addEventListener('focus', () => {
+        const methodKey = input.dataset.methodInput;
+        if (this._terminalPending && state.selectedMethod !== methodKey) {
+          this._stopTerminalPolling();
+          this._setSubmitButtonsState(modalEl, true);
+          Toast.info('Switched payment method. Terminal payment aborted locally.');
+        }
+        state.selectedMethod = input.dataset.methodInput;
+        const method = methodsByKey.get(state.selectedMethod);
+        if (method?.offlineDisabled) {
+          Toast.warning(method.offlineDisabledMessage || 'Offline billing supports cash only.');
+          input.blur();
+          return;
+        }
+        refresh();
+      });
+
+      input.addEventListener('input', () => {
+        const methodKey = input.dataset.methodInput;
+        const method = methodsByKey.get(methodKey);
+        if (method?.offlineDisabled) {
+          input.value = '0.00';
+          state.rawAmounts[methodKey] = '0.00';
+          state.amounts[methodKey] = 0;
+          refresh();
+          return;
+        }
+        const rawValue = input.value;
+        state.rawAmounts[methodKey] = rawValue;
+
+        if (rawValue === '') {
+          state.amounts[methodKey] = 0;
+          refresh();
+          return;
+        }
+
+        let value = parseFloat(rawValue);
+        if (!Number.isFinite(value) || value < 0) {
+          state.amounts[methodKey] = 0;
+          refresh();
+          return;
+        }
+
+        if (method?.isCustomerCredit && value - Number(state.customerCreditBalance || 0) > 0.009) {
+          value = Number(state.customerCreditBalance || 0);
+          input.value = value.toFixed(2);
+          state.rawAmounts[methodKey] = input.value;
+          Toast.warning('Customer credit amount cannot exceed available balance.');
+        }
+
+        state.amounts[methodKey] = Number(value.toFixed(2));
+        refresh();
+      });
+
+      input.addEventListener('blur', () => {
+        const methodKey = input.dataset.methodInput;
+        const rawValue = input.value;
+        if (rawValue === '') {
+          state.rawAmounts[methodKey] = '';
+          state.amounts[methodKey] = 0;
+          return;
+        }
+
+        const value = parseFloat(rawValue);
+        if (!Number.isFinite(value) || value < 0) {
+          state.rawAmounts[methodKey] = '';
+          state.amounts[methodKey] = 0;
+          input.value = '';
+          return;
+        }
+
+        const normalized = Number(value.toFixed(2));
+        state.amounts[methodKey] = normalized;
+        state.rawAmounts[methodKey] = normalized.toFixed(2);
+        input.value = normalized.toFixed(2);
+      });
+    });
+
+    modalEl.querySelectorAll('[data-credit-use-max]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const methodKey = btn.dataset.creditUseMax;
+        const input = modalEl.querySelector(`#payment-amount-${methodKey}`);
+        const method = methodsByKey.get(methodKey);
+        if (!input || !method || method.offlineDisabled) {
+          Toast.warning('Customer credit redemption requires online connection.');
+          return;
+        }
+        const summary = this._calculatePaymentSummary(paymentMethods, state, totals);
+        const otherPaid = paymentMethods
+          .filter((pm) => pm.key !== methodKey)
+          .reduce((sum, pm) => sum + Number(state.amounts[pm.key] || 0), 0);
+        const maxCredit = Math.min(
+          Number(state.customerCreditBalance || 0),
+          Math.max(0, summary.effectiveTotal - otherPaid)
+        );
+        state.selectedMethod = methodKey;
+        state.amounts[methodKey] = Number(maxCredit.toFixed(2));
+        state.rawAmounts[methodKey] = maxCredit.toFixed(2);
+        input.value = maxCredit.toFixed(2);
+        input.focus();
+        refresh();
+      });
+    });
+
+    modalEl.querySelectorAll('[data-quick-amount]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const methodKey = btn.dataset.quickAmount;
+        const input = modalEl.querySelector(`#payment-amount-${methodKey}`);
+        if (!input) return;
+        const method = methodsByKey.get(methodKey);
+        if (method?.offlineDisabled) {
+          Toast.warning(method.offlineDisabledMessage || 'Offline billing supports cash only.');
+          return;
+        }
+        state.selectedMethod = methodKey;
+        const amount = parseFloat(btn.dataset.amount || '0') || 0;
+        state.amounts[methodKey] = amount;
+        state.rawAmounts[methodKey] = amount.toFixed(2);
+        input.value = amount.toFixed(2);
+        input.focus();
+        refresh();
+      });
+    });
+
+    if (cancelBtn) {
+      cancelBtn.addEventListener('click', async () => {
+        try {
+          await this._ensureDraftInvoice(context, { allowFallbackPayments: true });
+        } catch (error) {
+          console.warn('Failed to preserve draft invoice on cancel', error);
+          Toast.warning(error.message || 'Failed to preserve the draft invoice.');
+        }
+        Modal.close();
+      });
+    }
+
+    if (submitBtn) {
+      submitBtn.addEventListener('click', async () => this._submit(modalEl, context, false));
+    }
+    if (submitPrintBtn) {
+      submitPrintBtn.addEventListener('click', async () => {
+        let printReservedWindow = null;
+        try {
+          printReservedWindow = window.open('about:blank', '_blank');
+          if (printReservedWindow && printReservedWindow.document) {
+            printReservedWindow.document.write(
+              '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Receipt</title></head>'
+              + '<body style="font-family:system-ui,sans-serif;padding:1rem;color:#444;">Preparing receipt...</body></html>'
+            );
+            printReservedWindow.document.close();
+          }
+        } catch (e) {
+          printReservedWindow = null;
+        }
+        await this._submit(modalEl, context, true, printReservedWindow);
+      });
+    }
+
+    const initialMethodKey = state.selectedMethod;
+    const initialInput = modalEl.querySelector(`#payment-amount-${initialMethodKey}`);
+    if (initialInput) {
+      setTimeout(() => {
+        initialInput.focus();
+        initialInput.select();
+      }, 80);
+    }
+
+    refresh();
+  },
+
+  _refreshSummary(modalEl, paymentMethods, state, totals) {
+    const summary = this._calculatePaymentSummary(paymentMethods, state, totals);
+    const displayCurrency = totals.currency || this._getCurrencyContext().selectedCurrency;
+    const paidEl = modalEl.querySelector('#payment-paid-amount');
+    const changeEl = modalEl.querySelector('#payment-change-amount');
+    const remainingEl = modalEl.querySelector('#payment-remaining-amount .payment-total-box-value');
+    const sideChangeEl = modalEl.querySelector('#payment-change-side .payment-total-box-value');
+    const submitBtn = modalEl.querySelector('#payment-submit-btn');
+    const submitPrintBtn = modalEl.querySelector('#payment-submit-print-btn');
+
+    if (paidEl) paidEl.textContent = Fmt.currency(summary.paidAmount, { currency: displayCurrency });
+    if (changeEl) changeEl.textContent = Fmt.currency(summary.changeAmount, { currency: displayCurrency });
+    if (remainingEl) remainingEl.textContent = Fmt.currency(summary.remainingDue, { currency: displayCurrency });
+    if (sideChangeEl) sideChangeEl.textContent = Fmt.currency(summary.changeAmount, { currency: displayCurrency });
+
+    const grandTotalEl = modalEl.querySelector('#payment-grand-total .payment-total-box-value');
+    if (grandTotalEl) grandTotalEl.textContent = this._formatDualBaseAmount(summary.baseEffectiveTotal);
+
+    paymentMethods.forEach((pm) => {
+      const card = modalEl.querySelector(`[data-method-card="${pm.key}"]`);
+      if (!card) return;
+      card.classList.toggle('is-active', state.selectedMethod === pm.key);
+      card.classList.toggle('is-used', (state.amounts[pm.key] || 0) > 0);
+      card.classList.toggle('is-disabled', !!pm.offlineDisabled);
+
+      const methodBtn = modalEl.querySelector(`[data-method-select="${pm.key}"]`);
+      const methodInput = modalEl.querySelector(`#payment-amount-${pm.key}`);
+      if (pm.offlineDisabled) {
+        if (methodBtn) methodBtn.disabled = true;
+        if (methodInput) methodInput.disabled = true;
+      }
+    });
+  },
+
+  _calculatePaymentSummary(paymentMethods, state, totals) {
+    const paidAmount = paymentMethods.reduce((sum, pm) => sum + (state.amounts[pm.key] || 0), 0);
+    const hasCashPayment = paymentMethods.some((pm) => pm.isCash && (state.amounts[pm.key] || 0) > 0);
+    const loyaltyDiscountBase = this._loyaltyState.redeemEnabled ? (this._loyaltyState.discountAmount || 0) : 0;
+    const loyaltyDiscount = Number(this._convertBaseAmount(loyaltyDiscountBase).toFixed(2));
+    const effectiveTotal = Math.max(0, totals.total - loyaltyDiscount);
+    const baseEffectiveTotal = Math.max(0, (totals.baseTotal ?? totals.total) - loyaltyDiscountBase);
+    const overPaid = Math.max(0, paidAmount - effectiveTotal);
+    const changeAmount = hasCashPayment ? overPaid : 0;
+    const remainingDue = Math.max(0, effectiveTotal - paidAmount);
+
+    return {
+      paidAmount: Number(paidAmount.toFixed(2)),
+      remainingDue: Number(remainingDue.toFixed(2)),
+      changeAmount: Number(changeAmount.toFixed(2)),
+      effectiveTotal: Number(effectiveTotal.toFixed(2)),
+      baseEffectiveTotal: Number(baseEffectiveTotal.toFixed(2)),
+      hasCashPayment,
+    };
+  },
+
+  _buildSubmittedPayments(paymentMethods, state, summary) {
+    const submittedPayments = paymentMethods
+      .map((pm) => ({
+        mode_of_payment: pm.label,
+        amount: Number((state.amounts[pm.key] || 0).toFixed(2)),
+        is_cash: pm.isCash,
+        is_customer_credit: !!pm.isCustomerCredit,
+      }))
+      .filter((pm) => pm.amount > 0);
+
+    let remainingChange = Number(summary.changeAmount || 0);
+    if (!remainingChange) {
+      return submittedPayments;
+    }
+
+    for (const payment of submittedPayments) {
+      if (!payment.is_cash || remainingChange <= 0) continue;
+      const deductible = Math.min(payment.amount, remainingChange);
+      payment.amount = Number((payment.amount - deductible).toFixed(2));
+      remainingChange = Number((remainingChange - deductible).toFixed(2));
+    }
+
+    return submittedPayments.filter((pm) => pm.amount > 0);
+  },
+
+  _getSubmittedCustomerCreditAmount(payments = []) {
+    return Number(
+      (payments || [])
+        .filter((payment) => payment.is_customer_credit || this._isCustomerCreditMode(payment.mode_of_payment))
+        .reduce((sum, payment) => sum + Number(payment.amount || 0), 0)
+        .toFixed(2)
+    );
+  },
+
+  _buildOfflineSalePayload(context, payments, summary, offlineRef, syncKey, deviceId) {
+    const { shift, totals, cartItems, customer } = context;
+    const startupContext = typeof App !== 'undefined' && App.getStartupContext ? App.getStartupContext() : null;
+    const posProfile = startupContext?.pos_profile || {};
+    const user = startupContext?.user?.email || frappe.session.user || 'anonymous';
+    const now = new Date().toISOString();
+    const salesman = typeof PosScreen !== 'undefined' && typeof PosScreen.getSelectedSalesman === 'function'
+      ? PosScreen.getSelectedSalesman()
+      : '';
+    const invoiceItems = this._buildInvoiceItems(cartItems, totals);
+
+    return {
+      local_id: offlineRef,
+      id: offlineRef,
+      local_ref: offlineRef,
+      offline_pos_ref: offlineRef,
+      idempotency_key: syncKey,
+      sync_key: syncKey,
+      user,
+      shift_id: shift?.shift_id || null,
+      shift_local_id: shift?.local_shift_id || shift?.local_id || '',
+      local_shift_id: shift?.local_shift_id || shift?.local_id || '',
+      shift_sequence_no: Number(shift?.sequence_no || 0),
+      device_id: deviceId,
+      offline_created_at: now,
+      created_at: now,
+      updated_at: now,
+      sync_status: OfflineDbService.SYNC_STATUS.PENDING,
+      sync_error: '',
+      erp_invoice: '',
+      erp_doctype: '',
+      customer_id: customer?.is_offline_customer ? null : (customer?.id || null),
+      offline_customer_id: customer?.is_offline_customer ? customer.id : '',
+      customer_snapshot: customer ? { ...customer } : null,
+      currency: this._getCurrencyContext().selectedCurrency,
+      conversion_rate: this._getCurrencyContext().conversionRate,
+      salesman,
+      totals: {
+        subtotal: totals.subtotal,
+        tax: totals.totalTax,
+        roundOff: totals.roundOff,
+        grandTotal: totals.total,
+        amountReceived: summary.paidAmount,
+        change: summary.changeAmount,
+      },
+      payments: payments.map((pm) => ({
+        mode_of_payment: pm.mode_of_payment,
+        amount: pm.amount,
+      })),
+      items: invoiceItems,
+      commercial_snapshot: {
+        subtotal: totals.subtotal,
+        tax: totals.totalTax,
+        roundOff: totals.roundOff,
+        grandTotal: totals.total,
+        amountReceived: summary.paidAmount,
+        change: summary.changeAmount,
+        currency: this._getCurrencyContext().selectedCurrency,
+        conversion_rate: this._getCurrencyContext().conversionRate,
+      },
+      pricing_snapshot: invoiceItems.map((item) => ({
+        item_code: item.item_code,
+        rate: item.rate,
+        price_list_rate: item.price_list_rate,
+        discount_percentage: item.discount_percentage,
+        pricing_rule: item.pricing_rule || '',
+      })),
+      tax_snapshot: invoiceItems.map((item) => ({
+        item_code: item.item_code,
+        tax_rate: item.tax_rate ?? 0,
+      })),
+      payment_snapshot: payments,
+      loyalty_snapshot: this._getLoyaltyPayload ? this._getLoyaltyPayload() : {},
+      stock_snapshot: invoiceItems.map((item) => ({
+        item_code: item.item_code,
+        qty: item.qty,
+        warehouse: item.warehouse || '',
+      })),
+      receipt_snapshot: {
+        customer_name: customer?.name || customer?.customer_name || '',
+        customer_phone: customer?.phone || '',
+        salesman,
+        store_name: posProfile.company_name || startupContext?.company || '',
+        store_logo: posProfile.company_logo || startupContext?.company_logo || '',
+        store_email: posProfile.receipt_email || startupContext?.company_email || '',
+        company_gstin: posProfile.company_gstin || '',
+      },
+    };
+  },
+
+  async _submit(modalEl, context, shouldPrint, printReservedWindow = null) {
+    const { shift, totals, cartItems, customer, customerName, paymentMethods, state } = context;
+    const salesmanValidation = this._getSelectedSalesmanValidation(true);
+    if (!salesmanValidation.valid) {
+      if (printReservedWindow) PaymentModal._closeReservedPrintWindow(printReservedWindow);
+      return;
+    }
+    const abandonReservedPrint = () => {
+      if (printReservedWindow) {
+        PaymentModal._closeReservedPrintWindow(printReservedWindow);
+        printReservedWindow = null;
+      }
+    };
+
+    const isOffline = typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+    let activeShift = shift || (typeof App !== 'undefined' && App.getActiveShift ? App.getActiveShift() : null);
+
+    if (!isOffline) {
+      activeShift = await ApiService.getActiveShift();
+    }
+
+    if (!activeShift || !activeShift.isOpen) {
+      Toast.error('Please open a shift first to complete sales.');
+      abandonReservedPrint();
+      return;
+    }
+
+    const summary = this._calculatePaymentSummary(paymentMethods, state, totals);
+    const payments = this._buildSubmittedPayments(paymentMethods, state, summary);
+
+    if (!payments.length) {
+      Toast.error('Enter at least one payment amount before submitting.');
+      abandonReservedPrint();
+      return;
+    }
+
+    if (summary.effectiveTotal - summary.paidAmount > 0.009) {
+      Toast.error('Total paid must cover the amount due.');
+      abandonReservedPrint();
+      return;
+    }
+
+    if (summary.paidAmount - summary.effectiveTotal > 0.009 && !summary.hasCashPayment) {
+      Toast.error('Overpayment is only allowed when a cash payment is included.');
+      abandonReservedPrint();
+      return;
+    }
+
+    const submitBtn = modalEl.querySelector('#payment-submit-btn');
+    const submitPrintBtn = modalEl.querySelector('#payment-submit-print-btn');
+    const cancelBtn = modalEl.querySelector('#payment-cancel-btn');
+    [submitBtn, submitPrintBtn, cancelBtn].forEach((btn) => { if (btn) btn.disabled = true; });
+    if (shouldPrint) {
+      if (submitPrintBtn) submitPrintBtn.textContent = 'Submitting...';
+    } else {
+      if (submitBtn) submitBtn.textContent = 'Submitting...';
+    }
+
+    if (isOffline) {
+      const restoreButtons = () => {
+        [submitBtn, submitPrintBtn, cancelBtn].forEach((btn) => { if (btn) btn.disabled = false; });
+        if (submitBtn) submitBtn.textContent = 'Submit';
+        if (submitPrintBtn) submitPrintBtn.textContent = 'Submit & Print';
+      };
+
+      const nonCashPayment = payments.find((pm) => !String(pm.mode_of_payment || '').toLowerCase().includes('cash'));
+      if (nonCashPayment) {
+        Toast.error('Offline billing supports cash payments only.');
+        restoreButtons();
+        abandonReservedPrint();
+        return;
+      }
+
+      const offlineRef = await OfflineDbService.getNextOfflineRef();
+      const syncKey = window.crypto?.randomUUID ? window.crypto.randomUUID() : `SYNC-${Date.now()}`;
+      const deviceId = await OfflineDbService.getDeviceId();
+
+      const offlineSale = this._buildOfflineSalePayload(context, payments, summary, offlineRef, syncKey, deviceId);
+      await OfflineDbService.saveOfflineInvoice(offlineSale);
+
+      Modal.close();
+      PosScreen.clearCart();
+      Toast.show(`Offline sale saved: ${offlineRef}`, 'success', 3000);
+      EventBus.emit(Events.OFFLINE_QUEUE_UPDATED);
+
+      if (shouldPrint && typeof PrintService !== 'undefined' && typeof PrintService.printOfflineReceipt === 'function') {
+        await PrintService.printOfflineReceipt(offlineSale, printReservedWindow);
+        printReservedWindow = null;
+      } else {
+        abandonReservedPrint();
+      }
+
+      return;
+    }
+
+    try {
+      let invoice;
+      let invoiceName;
+
+      if (state.draftInvoiceName) {
+        await this._ensureDraftInvoice(context, { paymentsOverride: payments });
+        const submitResult = await ApiService.submitInvoice(state.draftInvoiceName);
+        invoiceName = submitResult.name || state.draftInvoiceName;
+        invoice = {
+          ...submitResult,
+          id: invoiceName,
+          invoice_name: invoiceName,
+          doctype: submitResult.doctype || state.draftInvoiceDoctype || 'POS Invoice',
+        };
+        this.clearActiveDraftSession();
+        state.draftInvoiceName = null;
+      } else {
+        const invoiceItems = this._buildInvoiceItems(cartItems, totals);
+        const loyaltyData = this._getLoyaltyPayload();
+        invoice = await ApiService.createInvoice({
+          shift_id: shift ? shift.shift_id : null,
+          auto_submit: 1,
+          currency: this._getCurrencyContext().selectedCurrency,
+          conversion_rate: this._getCurrencyContext().conversionRate,
+          salesman: salesmanValidation.salesman,
+          customer: customerName,
+          customer_id: customer ? customer.id : null,
+          items: invoiceItems,
+          payments: payments.map((pm) => ({
+            mode_of_payment: pm.mode_of_payment,
+            amount: pm.amount,
+          })),
+          customer_credit_amount: this._getSubmittedCustomerCreditAmount(payments),
+          subtotal: totals.subtotal,
+          tax: totals.totalTax,
+          roundOff: totals.roundOff,
+          grandTotal: totals.total,
+          amountReceived: summary.paidAmount,
+          change: summary.changeAmount,
+          ...loyaltyData,
+        });
+        invoiceName = invoice.invoice_name || invoice.id;
+        this.clearActiveDraftSession();
+      }
+      Modal.close();
+      PosScreen.clearCart();
+      Toast.show(`Sale completed! Invoice: ${invoiceName}`, 'success', 3000);
+      EventBus.emit(Events.INVOICE_CREATED, invoice);
+      EventBus.emit(Events.PAYMENT_COMPLETE, {
+        invoice,
+        method: state.selectedMethod,
+        payments,
+      });
+
+      if (shouldPrint && invoiceName) {
+        await this._printAfterSale(invoiceName, invoice.doctype || 'POS Invoice', printReservedWindow);
+      } else {
+        abandonReservedPrint();
+      }
+    } catch (err) {
+      console.error('Failed to submit invoice', err);
+      abandonReservedPrint();
+      Toast.show(err.message || 'Failed to submit invoice. Please try again.', 'error', 5000);
+      [submitBtn, submitPrintBtn, cancelBtn].forEach((btn) => { if (btn) btn.disabled = false; });
+      if (submitBtn) submitBtn.textContent = 'Submit';
+      if (submitPrintBtn) submitPrintBtn.textContent = 'Submit & Print';
+    }
+  },
+
+  _getPrintViewUrl(invoiceName, invoiceDoctype = 'POS Invoice') {
+    const ctx = typeof App !== 'undefined' && App.getStartupContext ? App.getStartupContext() : null;
+    const printFormat = ctx?.pos_profile?.print_format || '';
+    const params = new URLSearchParams({
+      doctype: invoiceDoctype,
+      name: invoiceName,
+      trigger_print: '1',
+    });
+    if (printFormat && invoiceDoctype === 'POS Invoice') {
+      params.set('format', printFormat);
+    }
+    const path = `/printview?${params.toString()}`;
+    if (window.location && window.location.origin && window.location.origin !== 'null') {
+      return `${window.location.origin}${path}`;
+    }
+    return path;
+  },
+
+  async _printAfterSale(invoiceName, invoiceDoctype, printReservedWindow) {
+    if (!invoiceName) return;
+    const url = this._getPrintViewUrl(invoiceName, invoiceDoctype);
+    try {
+      if (printReservedWindow && !printReservedWindow.closed) {
+        printReservedWindow.location.replace(url);
+      } else {
+        window.open(url, '_blank');
+      }
+    } catch (e) {
+      window.open(url, '_blank');
+    }
+
+    const thermalOk = typeof PrintService !== 'undefined'
+      && typeof PrintService.isConnected === 'function'
+      && PrintService.isConnected();
+    if (thermalOk) {
+      window.setTimeout(() => {
+        PrintService.print(invoiceName).catch((e) => {
+          console.warn('Thermal print failed:', e);
+        });
+      }, 0);
+    }
+  },
+
+  _closeReservedPrintWindow(win) {
+    try {
+      if (win && !win.closed) win.close();
+    } catch (e) { /* ignore */ }
+  },
+
+  // ========================================================================
+  //  LOYALTY REDEMPTION
+  // ========================================================================
+
+  _loyaltyState: {
+    redeemEnabled: false,
+    pointsToRedeem: 0,
+    discountAmount: 0,
+    availablePoints: 0,
+    conversionFactor: 0,
+    loyaltyProgram: '',
+  },
+
+  _initLoyaltyPanel(totals) {
+    const panel = document.getElementById('loyalty-redemption-panel');
+    if (!panel) return;
+
+    const loyalty = typeof PosScreen !== 'undefined' ? PosScreen._customerLoyalty : null;
+    if (!loyalty || !loyalty.enrolled || !loyalty.loyalty_points) {
+      panel.style.display = 'none';
+      this._resetLoyaltyState();
+      return;
+    }
+
+    this._loyaltyState.availablePoints = loyalty.loyalty_points;
+    this._loyaltyState.conversionFactor = loyalty.conversion_factor;
+    this._loyaltyState.loyaltyProgram = loyalty.loyalty_program;
+    this._loyaltyState._originalTotal = totals ? totals.total : 0;
+
+    const availEl = document.getElementById('loyalty-available-points');
+    const convEl = document.getElementById('loyalty-conversion-info');
+    if (availEl) availEl.textContent = Fmt.number(loyalty.loyalty_points, 0);
+    if (convEl) convEl.textContent = `1 pt = ${this._formatBaseAmount(loyalty.conversion_factor)}`;
+
+    panel.style.display = '';
+    this._bindLoyaltyEvents();
+  },
+
+  _bindLoyaltyEvents() {
+    const toggle = document.getElementById('loyalty-redeem-toggle');
+    const inputWrap = document.getElementById('loyalty-redeem-input-wrap');
+    const pointsInput = document.getElementById('loyalty-redeem-points');
+
+    if (!toggle || !inputWrap || !pointsInput) return;
+
+    toggle.addEventListener('change', () => {
+      this._loyaltyState.redeemEnabled = toggle.checked;
+      inputWrap.style.display = toggle.checked ? '' : 'none';
+      if (!toggle.checked) {
+        pointsInput.value = '0';
+        this._loyaltyState.pointsToRedeem = 0;
+        this._loyaltyState.discountAmount = 0;
+        this._updateLoyaltyDiscount();
+      }
+    });
+
+    let debounce = null;
+    pointsInput.addEventListener('input', () => {
+      clearTimeout(debounce);
+      debounce = setTimeout(() => this._onLoyaltyPointsChange(pointsInput), 300);
+    });
+
+    pointsInput.max = this._loyaltyState.availablePoints;
+  },
+
+  async _onLoyaltyPointsChange(input) {
+    let points = parseInt(input.value, 10) || 0;
+    if (points < 0) points = 0;
+    if (points > this._loyaltyState.availablePoints) {
+      points = this._loyaltyState.availablePoints;
+      input.value = points;
+    }
+
+    if (points === 0) {
+      this._loyaltyState.pointsToRedeem = 0;
+      this._loyaltyState.discountAmount = 0;
+      this._updateLoyaltyDiscount();
+      return;
+    }
+
+    try {
+      const result = await ApiService.calculateRedemption(
+        typeof PosScreen !== 'undefined' ? PosScreen._customer?.id : null,
+        this._loyaltyState.loyaltyProgram,
+        points
+      );
+      this._loyaltyState.pointsToRedeem = result.points_to_redeem;
+      this._loyaltyState.discountAmount = result.discount_amount;
+      this._updateLoyaltyDiscount();
+    } catch (err) {
+      Toast.show(err.message || 'Failed to calculate redemption', 'error');
+    }
+  },
+
+  _updateLoyaltyDiscount() {
+    const discountEl = document.getElementById('loyalty-discount-amount');
+    const totalBoxEl = document.getElementById('loyalty-discount-total');
+    const totalBoxWrap = document.querySelector('.loyalty-discount-total-box');
+    const grandTotalEl = document.querySelector('#payment-grand-total .payment-total-box-value');
+
+    const discount = this._loyaltyState.discountAmount || 0;
+    const displayDiscount = Number(this._convertBaseAmount(discount).toFixed(2));
+    if (discountEl) discountEl.textContent = Fmt.currency(displayDiscount, { currency: this._getCurrencyContext().selectedCurrency });
+    if (totalBoxEl) totalBoxEl.textContent = Fmt.currency(displayDiscount, { currency: this._getCurrencyContext().selectedCurrency });
+    if (totalBoxWrap) totalBoxWrap.style.display = discount > 0 ? '' : 'none';
+
+    if (grandTotalEl && this._loyaltyState._originalTotal !== undefined) {
+      const effectiveTotal = Math.max(0, this._loyaltyState._originalTotal - displayDiscount);
+      const baseTotal = Number((this._activeModalContext?.context?.totals?.baseTotal ?? 0).toFixed(2));
+      const baseEffectiveTotal = Math.max(0, baseTotal - discount);
+      grandTotalEl.textContent = this._formatDualBaseAmount(baseEffectiveTotal || effectiveTotal);
+    }
+
+    if (this._activeModalContext) {
+      const { modalEl, context } = this._activeModalContext;
+      const { paymentMethods, state, totals: ctxTotals } = context;
+      const effectiveTotal = Math.max(0, (ctxTotals.total || 0) - displayDiscount);
+
+      if (paymentMethods.length === 1) {
+        const pm = paymentMethods[0];
+        state.amounts[pm.key] = Number(effectiveTotal.toFixed(2));
+        state.rawAmounts[pm.key] = effectiveTotal.toFixed(2);
+        const input = modalEl.querySelector(`#payment-amount-${pm.key}`);
+        if (input) input.value = effectiveTotal.toFixed(2);
+      } else {
+        const selectedPm = paymentMethods.find(pm => pm.key === state.selectedMethod);
+        if (selectedPm) {
+          const otherTotal = paymentMethods
+            .filter(pm => pm.key !== selectedPm.key)
+            .reduce((sum, pm) => sum + (state.amounts[pm.key] || 0), 0);
+          const newAmount = Math.max(0, effectiveTotal - otherTotal);
+          state.amounts[selectedPm.key] = Number(newAmount.toFixed(2));
+          state.rawAmounts[selectedPm.key] = newAmount.toFixed(2);
+          const input = modalEl.querySelector(`#payment-amount-${selectedPm.key}`);
+          if (input) input.value = newAmount.toFixed(2);
+        }
+      }
+      this._refreshSummary(modalEl, paymentMethods, state, ctxTotals);
+    }
+  },
+
+  _getLoyaltyPayload() {
+    if (!this._loyaltyState.redeemEnabled || this._loyaltyState.pointsToRedeem <= 0) {
+      return this._loyaltyState.loyaltyProgram ? { loyalty_program: this._loyaltyState.loyaltyProgram } : {};
+    }
+    return {
+      loyalty_program: this._loyaltyState.loyaltyProgram,
+      redeem_loyalty_points: 1,
+      loyalty_points: this._loyaltyState.pointsToRedeem,
+    };
+  },
+
+  _resetLoyaltyState() {
+    this._loyaltyState.redeemEnabled = false;
+    this._loyaltyState.pointsToRedeem = 0;
+    this._loyaltyState.discountAmount = 0;
+    this._loyaltyState.availablePoints = 0;
+    this._loyaltyState.conversionFactor = 0;
+    this._loyaltyState.loyaltyProgram = '';
+    this._loyaltyState._originalTotal = 0;
+  },
+};

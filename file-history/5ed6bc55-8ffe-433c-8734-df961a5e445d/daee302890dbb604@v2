@@ -1,0 +1,127 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Architecture
+
+```
+┌────────────────────┐    http://localhost:5000    ┌────────────────────┐
+│ ERPNext / Frappe   │◄───────────────────────────►│ Flask Backend      │
+│ (connector)        │  cloud + Plural APIs        │ (server/app.py)    │
+└────────────────────┘                             └─────────┬──────────┘
+                                                             │ webhooks (HMAC-SHA256)
+                                                             ▼
+                                                    ┌────────────────────┐
+                                                    │ Web Terminal UI    │
+                                                    │ (ui/index.html)    │
+                                                    └────────────────────┘
+```
+
+There are **three parallel payment APIs**, all served by the same Flask app and sharing state via the `transaction_log` and `cloud_transactions` stores under a single `lock`:
+
+1. **Legacy single-shot** (`POST /api/payment`) — synchronous, returns final outcome in one call.
+2. **Cloud-Based Integration** (`/API/CloudBasedIntegration/V1/...`) — three-step Upload → GetStatus → Cancel, identified by a numeric **PTRN**. ERPNext uses this flow.
+3. **Plural V2** (`/api/pay/v1/...`) — Bearer-token-protected. Covers orders, payments, payment-links, EMI plans, netbanking. Customer-facing simulator page at `/sim/pay-link/<link_id>`.
+
+**Key modules:**
+- `server/app.py` — Flask routes, request handling, terminal-state machine. Long file (~1500 lines); routes are grouped by API surface in the order listed above.
+- `server/outcome_engine.py` — `OutcomeEngine.decide()` for cloud/legacy CARD+UPI flows. Modes: `manual`, `card_rules`, `random`. Always honours **explicit hints** before mode logic — see "Forcing outcomes" below.
+- `server/simulator.py` — Plural payment resolution (`resolve_plural_payment`), Pay-by-Link lifecycle, Bearer token store, two webhook dispatchers (`dispatch_webhook` for Plural payments, `fire_webhook` for Pay-by-Link). Both sign payloads with HMAC-SHA256 over the **compact JSON body** (no spaces) and retry up to `WEBHOOK_MAX_RETRIES`.
+- `server/response_builder.py` — Three response shapes: `build()` (legacy), `build_cloud_*()` (cloud), `build_plural_status_response()` (Plural). Don't cross-wire them.
+- `server/models.py` — `Transaction` (legacy/cloud/Plural payments) and `PayByLinkTransaction` (link lifecycle). Both implement `__getitem__`/`__setitem__`/`get` so they can be used like dicts.
+- `server/config.py` — Tunable parameters; runtime-mutable subset is exposed via `POST /api/config`.
+- `server/emi_data.py` — BIN→EMI plan map, with a `DEFAULT` fallback.
+- `frappe_integration/pinelab_connector.py` — Client wrapper used by ERPNext. `get_connector(use_simulator=True)` is the entry point.
+
+## Common commands
+
+```bash
+# Install (first time)
+cd server && pip install -r requirements.txt
+
+# Start simulator
+cd server && python app.py     # listens on http://localhost:5000
+
+# Optional: serve the terminal UI
+cd ui && python3 -m http.server 8080   # then open http://127.0.0.1:8080
+
+# Run the Pay-by-Link integration test suite (simulator MUST be running)
+cd frappe_integration && python test_integration.py
+
+# Run a single test (the suite is functions in test_integration.py, no pytest)
+python -c "import requests; requests.post('http://127.0.0.1:5000/api/reset'); \
+           from test_integration import test_status_progression; test_status_progression()"
+
+# Inspect / control the running simulator
+curl http://localhost:5000/api/status
+curl http://localhost:5000/api/integration-config       # consolidated config for ERPNext doctypes
+curl -X POST http://localhost:5000/api/reset
+
+# Switch outcome behaviour at runtime
+curl -X POST http://localhost:5000/api/config \
+  -H "Content-Type: application/json" \
+  -d '{"outcome_mode": "card_rules", "manual_outcome": "success"}'
+```
+
+There is **no pytest, no linter, no build step**. `test_integration.py` is a hand-rolled script that hits the running simulator over HTTP and asserts on responses. It currently covers the Pay-by-Link (Plural V2) flow only — token fetch, link create/get/cancel, CLICKED→PROCESSED progression, decline-keeps-link-alive. If you add legacy or cloud-flow tests, follow the same pattern (call `reset_simulator()` first; assert against JSON responses).
+
+## API surface (high level)
+
+- **Legacy:** `POST /api/payment`
+- **Cloud:** `POST /API/CloudBasedIntegration/V1/{UploadBilledTransaction,GetCloudBasedTxnStatus,CancelTransaction}` (also accepts lowercase `/api/...`)
+- **Plural auth:** `POST /api/auth/v1/token` (returns Bearer token, 1h TTL, stored in-memory in `simulator.token_store`)
+- **Plural payments/orders:** `POST /api/pay/v1/orders/<order_id>/payments`, `GET .../payments/<payment_id>`
+- **Plural payment-links:** `POST /api/pay/v1/payment-links`, `GET /api/pay/v1/payment-links/<link_id>`, `GET .../merchant/<merchant_ref>`, `DELETE .../<link_id>`, `POST .../<link_id>/resend`, `POST .../<link_id>/sim-resolve` (test-only)
+- **Plural lookups:** `GET /api/pay/v1/emi-plans`, `GET /api/pay/v1/payment-methods/netbanking`
+- **Customer-facing simulator pages:** `GET /sim/pay-link/<link_id>` (clicking it transitions link from CREATED→CLICKED), `GET /sim/redirect/<order_id>`
+- **Sim management:** `GET /api/status`, `GET /api/ui-state`, `GET /api/transactions`, `POST /api/transactions/<ptrn>/resolve`, `POST /api/config`, `POST /api/reset`, `GET /api/integration-config`
+
+All Plural endpoints (anything `/api/pay/v1/...` and `/api/auth/v1/...`) require a valid `Authorization: Bearer <token>` header — enforced by the `@token_required` decorator. Cloud and legacy endpoints do **not** require auth.
+
+## Outcome modes (legacy + cloud CARD/UPI flows)
+
+| Mode | Behaviour |
+|------|-----------|
+| `manual` | Legacy returns `MANUAL_OUTCOME` immediately. Cloud transactions stay **pending** (`manual_action_required=True`) until resolved via UI or `POST /api/transactions/<ptrn>/resolve`. |
+| `card_rules` | Last-4 of card / VPA / mobile suffix decides. |
+| `random` | Weighted by `RANDOM_WEIGHTS` (default 85% success / 12% declined / 3% timeout). |
+
+**`CASH` is rejected** at the legacy and cloud machine endpoints by `validate_supported_payment_mode()` — only `CARD` and `UPI` are valid. Don't add CASH back; ERPNext is supposed to handle cash without ever calling Pine Labs.
+
+## Test identifiers
+
+**Cards (last 4):** 0001/0007/0008 → success · 0002 → declined (51 INSUFFICIENT FUNDS) · 0003 → timeout (91) · 0004 → declined (05 DO NOT HONOUR) · 0005 → declined (14 INVALID CARD) · 0006 → declined (61 EXCEEDS LIMIT)
+
+**UPI VPAs:** `success@upi`, `success@okaxis` → success · `fail@upi` → declined · `timeout@upi` → timeout · any other VPA → success (default in card_rules mode)
+
+**Plural-only (handled in `simulator.resolve_plural_payment`):**
+- `NETBANKING` `bank_code`: `HDFC`/`ICICI`/`SBI`/`AXIS` → success · `FAIL_BANK` → declined
+- `WALLET` `wallet_type`: `PAYTM`/`PHONEPE`/`AMAZON_PAY` → success · `FAIL_WALLET` → declined
+- `CARD` BIN: `411111` → success · `411112` → declined (also drives EMI plan lookup via `emi_data.EMI_PLANS`)
+- `CARDLESS_EMI`/`BNPL` mobile last-4: `0001-0004` → success · `0099` → declined · `0000` → timeout (CARDLESS_EMI only)
+
+## Forcing outcomes (override knobs)
+
+These bypass mode logic in `OutcomeEngine`. Useful when ERPNext is generating the request and you want a deterministic outcome from a test fixture without flipping the simulator into manual mode:
+
+- Top-level field `SimulatedOutcome` / `simulated_outcome` with value `success`/`approved`/`declined`/`failed`/`timeout` (case-insensitive, with synonyms — see `_normalize_outcome`).
+- `AdditionalInfo` array entry with `Tag` ∈ {`SIMULATOR_OUTCOME`, `SIM_OUTCOME`, `OUTCOME`, `TEST_OUTCOME`} and a normalisable `Value`.
+- Substring match on reference fields (`TransactionNumber`, `MerchantReferenceNumber`, `invoicenumber`/`InvoiceNumber`, `DeviceNumber`, `PaymentMode`): contains `SUCCESS`/`APPROVE` → success · `DECLINE`/`FAIL` → declined · `TIMEOUT`/`TIMEDOUT` → timeout. Easy to trigger accidentally — keep test reference numbers neutral if you don't want this behaviour.
+
+## Webhooks
+
+Two dispatchers, both fire-and-forget on a daemon thread:
+
+- `simulator.dispatch_webhook(transaction, outcome)` — for resolved Plural payments. Header `X-Signature`. Single attempt, 5 s timeout.
+- `simulator.fire_webhook(pay_by_link_txn)` — for Pay-by-Link lifecycle. Header `x-verify`. Retries up to `WEBHOOK_MAX_RETRIES` (default 3) with `WEBHOOK_RETRY_DELAY` between attempts; tracks `webhook_attempts`, `webhook_last_response_code`, `webhook_status` on the transaction.
+
+Both sign with HMAC-SHA256 over `json.dumps(payload, separators=(",", ":"))` — **the receiver must verify against the exact compact body**, not a re-serialisation. Toggle globally via `WEBHOOK_ENABLED`; target URL is `WEBHOOK_CALLBACK_URL`.
+
+## Development patterns
+
+- **Terminal state**: `terminal_state` (in `app.py`) is the single source of truth for the web UI. Always mutate it via `set_terminal_state()` so `updated_at` is refreshed and clients polling `/api/ui-state` see consistent snapshots.
+- **Concurrency**: Every read/write of `transaction_log`, `cloud_transactions`, `terminal_state` happens under the module-level `lock`. Pay-by-Link transactions live in `simulator.pay_by_link_transactions` (a list, no lock — fine for single-process dev use).
+- **PTRN allocation**: `ptrn_counter = itertools.count(230000)` — sequential, not random. Keep this in mind when comparing snapshots across `reset`s; `reset` does **not** reset the counter, only the stores.
+- **Three response builders, three shapes**: don't try to share. `build()` (legacy), `build_cloud_*()` (cloud, returns PTRN strings), `build_plural_status_response()` (Plural, returns nested objects with `acquirer_data`). Adding a new outcome path? Pick the right builder for the calling endpoint.
+- **Models as dicts**: `Transaction` and `PayByLinkTransaction` implement `__getitem__`/`__setitem__`/`get`, so existing dict-style access in older code keeps working alongside `.field` access.
+- **Auth in tests**: `pinelab_connector` calls `_get_token()` and caches the Bearer token; tests don't need to manage tokens manually unless they hit endpoints directly via `requests`.

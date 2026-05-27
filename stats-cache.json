@@ -1,0 +1,346 @@
+{
+  "version": 3,
+  "lastComputedDate": "2026-05-05",
+  "dailyActivity": [
+    {
+      "date": "2026-03-25",
+      "messageCount": 224,
+      "sessionCount": 5,
+      "toolCallCount": 41
+    },
+    {
+      "date": "2026-03-27",
+      "messageCount": 12,
+      "sessionCount": 1,
+      "toolCallCount": 0
+    },
+    {
+      "date": "2026-03-28",
+      "messageCount": 313,
+      "sessionCount": 4,
+      "toolCallCount": 88
+    },
+    {
+      "date": "2026-04-05",
+      "messageCount": 264,
+      "sessionCount": 1,
+      "toolCallCount": 207
+    },
+    {
+      "date": "2026-04-06",
+      "messageCount": 166,
+      "sessionCount": 4,
+      "toolCallCount": 168
+    },
+    {
+      "date": "2026-04-07",
+      "messageCount": 1304,
+      "sessionCount": 5,
+      "toolCallCount": 1099
+    },
+    {
+      "date": "2026-04-08",
+      "messageCount": 57,
+      "sessionCount": 2,
+      "toolCallCount": 94
+    },
+    {
+      "date": "2026-04-09",
+      "messageCount": 17,
+      "sessionCount": 3,
+      "toolCallCount": 0
+    },
+    {
+      "date": "2026-04-11",
+      "messageCount": 4,
+      "sessionCount": 1,
+      "toolCallCount": 0
+    },
+    {
+      "date": "2026-04-28",
+      "messageCount": 25,
+      "sessionCount": 5,
+      "toolCallCount": 0
+    },
+    {
+      "date": "2026-04-29",
+      "messageCount": 853,
+      "sessionCount": 7,
+      "toolCallCount": 278
+    },
+    {
+      "date": "2026-04-30",
+      "messageCount": 372,
+      "sessionCount": 2,
+      "toolCallCount": 73
+    },
+    {
+      "date": "2026-05-02",
+      "messageCount": 833,
+      "sessionCount": 7,
+      "toolCallCount": 197
+    },
+    {
+      "date": "2026-05-04",
+      "messageCount": 383,
+      "sessionCount": 8,
+      "toolCallCount": 53
+    },
+    {
+      "date": "2026-05-05",
+      "messageCount": 225,
+      "sessionCount": 2,
+      "toolCallCount": 51
+    }
+  ],
+  "dailyModelTokens": [
+    {
+      "date": "2026-03-25",
+      "tokensByModel": {
+        "nvidia/nemotron-3-super-120b-a12b-20230311:free": 1554089,
+        "qwen/qwen3-next-80b-a3b-instruct-2509:free": 40044
+      }
+    },
+    {
+      "date": "2026-03-27",
+      "tokensByModel": {
+        "claude-opus-4-6": 16
+      }
+    },
+    {
+      "date": "2026-03-28",
+      "tokensByModel": {
+        "nvidia/nemotron-3-super-120b-a12b-20230311:free": 1638068,
+        "claude-opus-4-6": 47318,
+        "claude-haiku-4-5-20251001": 5984
+      }
+    },
+    {
+      "date": "2026-04-05",
+      "tokensByModel": {
+        "claude-opus-4-6": 32184,
+        "claude-haiku-4-5-20251001": 48162
+      }
+    },
+    {
+      "date": "2026-04-06",
+      "tokensByModel": {
+        "claude-opus-4-6": 15021,
+        "claude-haiku-4-5-20251001": 98347
+      }
+    },
+    {
+      "date": "2026-04-07",
+      "tokensByModel": {
+        "claude-opus-4-6": 376790,
+        "claude-haiku-4-5-20251001": 165731
+      }
+    },
+    {
+      "date": "2026-04-08",
+      "tokensByModel": {
+        "claude-opus-4-6": 7097,
+        "claude-haiku-4-5-20251001": 35766
+      }
+    },
+    {
+      "date": "2026-04-29",
+      "tokensByModel": {
+        "z-ai/glm4.7": 39819119
+      }
+    },
+    {
+      "date": "2026-04-30",
+      "tokensByModel": {
+        "openai/gpt-oss-120b:free": 7543081,
+        "tencent/hy3-preview-20260421:free": 377493,
+        "nvidia/nemotron-3-super-120b-a12b-20230311:free": 175833,
+        "nvidia/nemotron-nano-12b-v2-vl:free": 269298,
+        "nvidia/nemotron-nano-9b-v2:free": 220515,
+        "inclusionai/ling-2.6-1t-20260423:free": 28913,
+        "nvidia/nemotron-3-nano-30b-a3b:free": 148308
+      }
+    },
+    {
+      "date": "2026-05-02",
+      "tokensByModel": {
+        "openai/gpt-oss-120b:free": 8696250,
+        "nvidia/nemotron-3-super-120b-a12b-20230311:free": 14617400,
+        "z-ai/glm4.7": 10652711
+      }
+    },
+    {
+      "date": "2026-05-04",
+      "tokensByModel": {
+        "poolside/laguna-m.1-20260312:free": 12463167,
+        "z-ai/glm4.7": 651215,
+        "z-ai/glm-4.5-air:free": 118352
+      }
+    },
+    {
+      "date": "2026-05-05",
+      "tokensByModel": {
+        "openai/gpt-oss-120b:free": 2105223,
+        "z-ai/glm4.7": 4580864
+      }
+    }
+  ],
+  "modelUsage": {
+    "nvidia/nemotron-3-super-120b-a12b-20230311:free": {
+      "inputTokens": 17854381,
+      "outputTokens": 131009,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0,
+      "webSearchRequests": 0,
+      "costUSD": 0,
+      "contextWindow": 0,
+      "maxOutputTokens": 0
+    },
+    "qwen/qwen3-next-80b-a3b-instruct-2509:free": {
+      "inputTokens": 39946,
+      "outputTokens": 98,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0,
+      "webSearchRequests": 0,
+      "costUSD": 0,
+      "contextWindow": 0,
+      "maxOutputTokens": 0
+    },
+    "claude-opus-4-6": {
+      "inputTokens": 95357,
+      "outputTokens": 383069,
+      "cacheReadInputTokens": 148934486,
+      "cacheCreationInputTokens": 4149888,
+      "webSearchRequests": 0,
+      "costUSD": 0,
+      "contextWindow": 0,
+      "maxOutputTokens": 0
+    },
+    "claude-haiku-4-5-20251001": {
+      "inputTokens": 210607,
+      "outputTokens": 143383,
+      "cacheReadInputTokens": 33909690,
+      "cacheCreationInputTokens": 3836475,
+      "webSearchRequests": 0,
+      "costUSD": 0,
+      "contextWindow": 0,
+      "maxOutputTokens": 0
+    },
+    "z-ai/glm4.7": {
+      "inputTokens": 55424218,
+      "outputTokens": 279691,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0,
+      "webSearchRequests": 0,
+      "costUSD": 0,
+      "contextWindow": 0,
+      "maxOutputTokens": 0
+    },
+    "openai/gpt-oss-120b:free": {
+      "inputTokens": 18138474,
+      "outputTokens": 206080,
+      "cacheReadInputTokens": 2705776,
+      "cacheCreationInputTokens": 0,
+      "webSearchRequests": 0,
+      "costUSD": 0,
+      "contextWindow": 0,
+      "maxOutputTokens": 0
+    },
+    "tencent/hy3-preview-20260421:free": {
+      "inputTokens": 366686,
+      "outputTokens": 10807,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0,
+      "webSearchRequests": 0,
+      "costUSD": 0,
+      "contextWindow": 0,
+      "maxOutputTokens": 0
+    },
+    "nvidia/nemotron-nano-12b-v2-vl:free": {
+      "inputTokens": 256074,
+      "outputTokens": 13224,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0,
+      "webSearchRequests": 0,
+      "costUSD": 0,
+      "contextWindow": 0,
+      "maxOutputTokens": 0
+    },
+    "nvidia/nemotron-nano-9b-v2:free": {
+      "inputTokens": 213482,
+      "outputTokens": 7033,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0,
+      "webSearchRequests": 0,
+      "costUSD": 0,
+      "contextWindow": 0,
+      "maxOutputTokens": 0
+    },
+    "inclusionai/ling-2.6-1t-20260423:free": {
+      "inputTokens": 28886,
+      "outputTokens": 27,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0,
+      "webSearchRequests": 0,
+      "costUSD": 0,
+      "contextWindow": 0,
+      "maxOutputTokens": 0
+    },
+    "nvidia/nemotron-3-nano-30b-a3b:free": {
+      "inputTokens": 145418,
+      "outputTokens": 2890,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0,
+      "webSearchRequests": 0,
+      "costUSD": 0,
+      "contextWindow": 0,
+      "maxOutputTokens": 0
+    },
+    "poolside/laguna-m.1-20260312:free": {
+      "inputTokens": 12431808,
+      "outputTokens": 31359,
+      "cacheReadInputTokens": 3632,
+      "cacheCreationInputTokens": 0,
+      "webSearchRequests": 0,
+      "costUSD": 0,
+      "contextWindow": 0,
+      "maxOutputTokens": 0
+    },
+    "z-ai/glm-4.5-air:free": {
+      "inputTokens": 117688,
+      "outputTokens": 664,
+      "cacheReadInputTokens": 172,
+      "cacheCreationInputTokens": 0,
+      "webSearchRequests": 0,
+      "costUSD": 0,
+      "contextWindow": 0,
+      "maxOutputTokens": 0
+    }
+  },
+  "totalSessions": 57,
+  "totalMessages": 5052,
+  "longestSession": {
+    "sessionId": "19b300b5-8b3a-4ffa-9466-42df733cfe47",
+    "duration": 84978882,
+    "messageCount": 755,
+    "timestamp": "2026-04-07T09:40:21.505Z"
+  },
+  "firstSessionDate": "2026-03-25T02:32:19.296Z",
+  "hourCounts": {
+    "6": 1,
+    "7": 1,
+    "8": 4,
+    "9": 4,
+    "10": 12,
+    "11": 14,
+    "12": 6,
+    "13": 2,
+    "14": 1,
+    "15": 4,
+    "16": 4,
+    "18": 2,
+    "19": 1,
+    "20": 1
+  },
+  "totalSpeculationTimeSavedMs": 0
+}

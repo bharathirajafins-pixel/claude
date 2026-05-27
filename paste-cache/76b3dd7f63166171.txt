@@ -1,0 +1,191 @@
+# Pine Labs Settings — Configuration Redesign Specification
+
+## Current State
+The Pine Labs Settings DocType has a "Payment Links (Plural)" section with these fields:
+- Payment Link Expiry (Minutes)
+- Use Plural Sandbox (checkbox)
+- Plural Client ID
+- Plural Client Secret
+- Plural Base URL Override
+- Payment Link Webhook Secret
+- Webhook URL (read-only, auto-generated)
+
+## What Needs to Be Done
+
+Redesign the Pine Labs Settings DocType configuration section to be more
+professional, clearly organised, and production-ready.
+
+---
+
+## 1. Rename the Section
+
+Current:  "Payment Links (Plural)"
+Proposed: "Plural API Configuration"
+
+---
+
+## 2. Fields to Add / Modify
+
+### 2.1 Environment Toggle
+- Field: `plural_environment`
+- Type: Select
+- Options: Sandbox | Production
+- Default: Sandbox
+- Description: "Select Sandbox for testing. Switch to Production before going live."
+- Remove the current "Use Plural Sandbox" checkbox — replace with this Select field.
+
+### 2.2 Plural Client ID
+- Field: `plural_client_id`
+- Type: Data
+- Required: Yes
+- Label: "Plural Client ID"
+- Description: "Provided by Pine Labs during merchant onboarding."
+
+### 2.3 Plural Client Secret
+- Field: `plural_client_secret`
+- Type: Password
+- Required: Yes
+- Label: "Plural Client Secret"
+- Description: "Keep this secret. Never share or expose it on the frontend."
+
+### 2.4 Payment Link Webhook Secret
+- Field: `plural_webhook_secret`
+- Type: Password
+- Required: Yes
+- Label: "Webhook Secret (HMAC)"
+- Description: "Used to validate incoming webhook signatures from Pine Labs (x-verify header)."
+
+### 2.5 Plural Base URL (auto-resolved, read-only)
+- Field: `plural_base_url`
+- Type: Data
+- Read Only: Yes
+- Label: "Plural API Base URL"
+- Description: "Auto-set based on environment. Sandbox: pluraluat.v2.pinepg.in | Production: api.pluralpay.in"
+- Logic: When plural_environment = Sandbox → set to https://pluraluat.v2.pinepg.in
+          When plural_environment = Production → set to https://api.pluralpay.in
+
+### 2.6 Base URL Override (optional)
+- Field: `plural_base_url_override`
+- Type: Data
+- Required: No
+- Label: "Base URL Override (Optional)"
+- Description: "Leave blank in most cases. Use only for local dev/ngrok testing. Overrides the auto-resolved URL above."
+
+### 2.7 Payment Link Expiry
+- Field: `payment_link_expiry_minutes`
+- Type: Int
+- Default: 1440
+- Label: "Payment Link Expiry (Minutes)"
+- Description: "How long the generated payment link stays valid. Default is 1440 minutes (24 hours)."
+- Validation: Must be greater than 0.
+
+### 2.8 Webhook URL (read-only, auto-generated)
+- Field: `plural_webhook_url`
+- Type: Data
+- Read Only: Yes
+- Label: "Webhook URL"
+- Description: "Register this URL in the Pine Labs / Plural dashboard. Format: {site_url}/api/method/pinelabs_fin.api.webhook.handle_webhook"
+- Logic: Auto-build from frappe.utils.get_url() + the fixed endpoint path.
+
+### 2.9 Connection Status (new)
+- Field: `plural_connection_status`
+- Type: Data
+- Read Only: Yes
+- Label: "Connection Status"
+- Default: "Not Tested"
+- Description: "Click 'Test Connection' to verify credentials with Pine Labs."
+
+### 2.10 Test Connection Button (new)
+- Field: custom button in the form
+- Label: "Test Connection"
+- Action: Call backend method that attempts to generate a Bearer token using
+          the saved Client ID and Client Secret. If successful, show:
+          "✅ Connected — Token generated successfully (expires in 60 min)"
+          If failed, show:
+          "❌ Failed — Check Client ID and Client Secret"
+- Update plural_connection_status field with result and timestamp.
+
+---
+
+## 3. Backend Logic Changes
+
+### 3.1 Base URL Resolution
+```
+def get_plural_base_url():
+    settings = frappe.get_single("Pine Labs Settings")
+    if settings.plural_base_url_override:
+        return settings.plural_base_url_override
+    if settings.plural_environment == "Production":
+        return "https://api.pluralpay.in"
+    return "https://pluraluat.v2.pinepg.in"
+```
+
+### 3.2 Token Caching
+- Cache key: "pine_plural_access_token"
+- Cache duration: 3500 seconds (just under 60 min to avoid expiry edge cases)
+- On every API call, check cache first. Only call token API if cache is empty or expired.
+```
+def get_or_refresh_token():
+    token = frappe.cache().get_value("pine_plural_access_token")
+    if not token:
+        token = fetch_new_token()
+        frappe.cache().set_value("pine_plural_access_token", token, expires_in_sec=3500)
+    return token
+```
+
+### 3.3 Test Connection Method
+- Whitelisted method: `pinelabs_fin.api.config.test_plural_connection`
+- Calls token API with saved credentials.
+- Returns success/failure message.
+- Updates `plural_connection_status` in settings with result + timestamp.
+
+---
+
+## 4. Validation on Save
+
+When saving Pine Labs Settings, validate:
+1. If plural_environment = Production:
+   - plural_client_id must not contain "DEMO", "TEST", "SANDBOX" (warn the user)
+   - Show a confirmation dialog: "You are switching to Production. Confirm?"
+2. plural_client_id cannot be empty.
+3. plural_client_secret cannot be empty.
+4. plural_webhook_secret cannot be empty.
+5. payment_link_expiry_minutes must be > 0.
+6. Clear token cache on save so the next API call fetches a fresh token.
+
+---
+
+## 5. Final Section Layout (Visual Order in DocType)
+
+```
+[ Plural API Configuration ]
+
+Environment:              [ Sandbox ▼ ]          (Select)
+Plural Client ID:         [ ____________ ]        (Data, required)
+Plural Client Secret:     [ ************ ]        (Password, required)
+Webhook Secret (HMAC):    [ ************ ]        (Password, required)
+
+Plural API Base URL:      [ auto-filled, read-only ]
+Base URL Override:        [ optional, for local dev only ]
+Webhook URL:              [ auto-filled, read-only ]
+
+Payment Link Expiry (min):[ 1440 ]                (Int)
+
+Connection Status:        [ Not Tested ]          (read-only)
+                          [ Test Connection ]     (Button)
+```
+
+---
+
+## 6. Notes for Implementation
+
+- All secret fields (client_secret, webhook_secret) must use Type: Password
+  so they are masked in the UI and encrypted at rest in Frappe.
+- The Webhook URL field should auto-update whenever the site URL changes.
+- The "Test Connection" button should be visible only after Client ID and
+  Client Secret are filled in.
+- Remove the old `Plural Base URL Override` field that currently defaults to
+  `http://127.0.0.1:5000` — replace with the new Override field that defaults
+  to blank.
+- The token cache must be cleared when any of these fields change:
+  plural_client_id, plural_client_secret, plural_environment, plural_base_url_override.

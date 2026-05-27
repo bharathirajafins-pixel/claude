@@ -1,0 +1,53 @@
+# Copyright (c) 2026, Pinelabs Fin contributors
+# For license information, please see license.txt
+
+"""Pre-migration audit: refuse to apply UNIQUE constraints if duplicates exist.
+
+`pinelabs_transaction.json` now declares `unique: 1` on `payment_id` and
+`order_id`. Frappe's auto-migration would silently fail to add the unique
+index if MariaDB rejects it for existing duplicate rows, leaving the table
+without the constraint and the app with a false sense of safety.
+
+This patch runs in [pre_model_sync] so it executes BEFORE the doctype
+migrate touches the schema. It SELECTs for duplicate non-empty values and
+raises with the offending rows listed if found. The admin must resolve
+manually (delete or rename) before re-running `bench migrate`.
+
+Counting only non-empty values: MariaDB's UNIQUE allows multiple NULLs
+out of the box and the app stores NULL for un-assigned ids. Empty strings
+('') would conflict if multiple exist, so we treat them as duplicates too.
+"""
+
+import frappe
+
+
+def execute():
+	for field in ("payment_id", "order_id"):
+		_audit_field(field)
+
+
+def _audit_field(field):
+	rows = frappe.db.sql(
+		f"""
+		SELECT `{field}`, GROUP_CONCAT(`name`) AS txns, COUNT(*) AS n
+		FROM `tabPinelabs Transaction`
+		WHERE `{field}` IS NOT NULL AND `{field}` != ''
+		GROUP BY `{field}`
+		HAVING n > 1
+		""",  # noqa: S608 — field is from a fixed allowlist above
+		as_dict=True,
+	)
+	if not rows:
+		print(f"[pinelabs_fin] enforce_transaction_unique_ids: no duplicates in {field}, OK")
+		return
+
+	lines = [f"  {field}={r[field]!r}  rows={r.txns}" for r in rows]
+	listing = "\n".join(lines)
+	frappe.throw(
+		(
+			f"Cannot apply UNIQUE constraint on Pinelabs Transaction.{field} — "
+			f"{len(rows)} duplicate value(s) exist:\n\n{listing}\n\n"
+			f"Resolve by deleting or renaming the duplicate transactions, then "
+			f"re-run `bench migrate`. This patch is idempotent."
+		),
+	)

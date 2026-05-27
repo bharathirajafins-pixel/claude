@@ -1,0 +1,63 @@
+offlineDbService.js?v=1777456526939:1 FIN POS: offlineDbService.js starting...
+fin_pos_page.js:348 FIN POS: Attempting to boot App...
+fin_pos_page.js:352 FIN POS: App init called successfully
+paymentModal.js?v=1777456526939:468 --- Terminal Payment Initiation ---
+paymentModal.js?v=1777456526939:469 Invoice: ACC-PSINV-2026-00207 Amount: 300 Method: upi
+paymentModal.js?v=1777456526939:473 Calling UPI payment API...
+apiService.js?v=1777456526939:521 ApiService.initiateUpiPayment called with: {invoiceName: 'ACC-PSINV-2026-00207', amount: 300, sourceDoctype: 'POS Invoice', machineName: null}
+apiService.js?v=1777456526939:529 ApiService.initiateUpiPayment result: {success: false, error: 'No active API endpoint configured in Pinelabs Settings. Please add at least one active endpoint.'}
+paymentModal.js?v=1777456526939:482 Payment initiation result: {success: false, error: 'No active API endpoint configured in Pinelabs Settings. Please add at least one active endpoint.'}
+paymentModal.js?v=1777456526939:509 Payment initiation failed: {success: false, error: 'No active API endpoint configured in Pinelabs Settings. Please add at least one active endpoint.'}
+_initiateTerminalPayment @ paymentModal.js?v=1777456526939:509
+await in _initiateTerminalPayment
+onRender @ paymentModal.js?v=1777456526939:448
+open @ modal.js?v=1777456526939:58
+open @ paymentModal.js?v=1777456526939:418
+await in open
+(anonymous) @ posScreen.js?v=1777456526939:2483
+_handlePointerActivation @ posScreen.js?v=1777456526939:2156
+handlePaymentActivate @ posScreen.js?v=1777456526939:2475
+paymentModal.js?v=1777456526939:513 Terminal error Error: No active API endpoint configured in Pinelabs Settings. Please add at least one active endpoint.
+    at Object._initiateTerminalPayment (paymentModal.js?v=1777456526939:510:15)
+_initiateTerminalPayment @ paymentModal.js?v=1777456526939:513
+await in _initiateTerminalPayment
+onRender @ paymentModal.js?v=1777456526939:448
+open @ modal.js?v=1777456526939:58
+open @ paymentModal.js?v=1777456526939:418
+await in open
+(anonymous) @ posScreen.js?v=1777456526939:2483
+_handlePointerActivation @ posScreen.js?v=1777456526939:2156
+handlePaymentActivate @ posScreen.js?v=1777456526939:2475
+paymentModal.js?v=1777456526939:542 User can now retry payment or switch to alternative payment method
+fin-pos-page:1 Blocked aria-hidden on an element because its descendant retained focus. The focus must not be hidden from assistive technology users. Avoid using aria-hidden on a focused element or its ancestor. Consider using the inert attribute instead, which will also prevent focus. For more details, see the aria-hidden section of the WAI-ARIA specification at https://w3c.github.io/aria/#aria-hidden.
+Element with focus: <button.btn btn-modal-close btn-link>
+Ancestor with aria-hidden: <div.modal fade> <div class=​"modal fade" style=​"overflow:​ auto;​ z-index:​ 2000;​ padding-right:​ 10px;​ display:​ block;​" tabindex=​"-1" aria-hidden=​"true">​…​</div>​
+paymentModal.js?v=1777456526939:468 --- Terminal Payment Initiation ---
+paymentModal.js?v=1777456526939:469 Invoice: ACC-PSINV-2026-00207 Amount: 300 Method: upi
+paymentModal.js?v=1777456526939:473 Calling UPI payment API...
+apiService.js?v=1777456526939:521 ApiService.initiateUpiPayment called with: {invoiceName: 'ACC-PSINV-2026-00207', amount: 300, sourceDoctype: 'POS Invoice', machineName: null}
+apiService.js?v=1777456526939:529 ApiService.initiateUpiPayment result: {success: true, transaction_reference: 'TXN20260429152626FF2D1597', transaction_log: 'mf7ls2bl8q', message: 'Payment initiated. Please complete payment on terminal.', amount: 15, …}
+paymentModal.js?v=1777456526939:482 Payment initiation result: {success: true, transaction_reference: 'TXN20260429152626FF2D1597', transaction_log: 'mf7ls2bl8q', message: 'Payment initiated. Please complete payment on terminal.', amount: 15, …}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+paymentModal.js?v=1777456526939:569 --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}
+ --- Terminal Polling --- {ref: 'TXN20260429152626FF2D1597', status: 'Pending'}

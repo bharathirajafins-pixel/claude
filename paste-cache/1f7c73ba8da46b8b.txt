@@ -1,0 +1,141 @@
+Phase 1 Implementation Plan (Development Only)
+Core Principle
+Build clean architecture from scratch. No backward compatibility needed. Focus on getting the structure right first time.
+
+1. New DocTypes to Create
+Pine Labs Transaction
+This is your single source of truth for all payment attempts. Every time someone tries to collect money through Pine Labs, one record gets created here immediately.
+Fields needed: reference document type and name to link back to the invoice, transaction ID from Pine Labs, flow type to distinguish Terminal versus Plural versus Direct NB, the payment method used, amount, current status, which machine handled it for Terminal payments, order ID and payment ID from Pine Labs responses, link to the Payment Entry once created, full request and response payloads stored as JSON for debugging, timestamps for when initiated and when completed.
+Status values: INITIATED when button clicked, PENDING when waiting for external confirmation like webhooks, SUCCESS when payment confirmed and Payment Entry created, FAILED when payment rejected or cancelled, CANCELLED when user or system cancels.
+
+Pinelabs Machine Config
+Already exists but needs one addition: the Is Default checkbox. This marks which machine to use when no other selection logic applies. System enforces exactly one default at any time. If only one machine exists, it becomes default automatically.
+For Phase One, only this machine selection logic matters: use the default machine. Warehouse mapping and user mapping come in Phase Two.
+
+2. Mode of Payment Configuration
+Add four custom fields to the standard ERPNext Mode of Payment DocType. These fields identify which modes work with Pine Labs and how they route.
+Field one: pinelabs enabled checkbox. When checked, this mode can be used for Pine Labs payments. When unchecked, system ignores it completely.
+Field two: pinelabs flow type. Select field with three options - Terminal for physical POS device payments, Plural for payment links sent via Plural API, Both for methods like Card and UPI that work in either flow.
+Field three: pinelabs terminal code. Integer field. Only populated for Terminal and Both flow types. Stores the code Pine Labs Terminal API expects - one for Card, eleven for UPI, null for everything else.
+Field four: pinelabs plural method. Data field. Only populated for Plural and Both flow types. Stores the string Pine Labs Plural API expects - CARD, UPI, NB, WALLET. Null for terminal-only modes.
+
+3. Installation Data
+When app installs, create four Mode of Payment records automatically. This patch runs once on first migration after installation.
+Record one: PineLabs hyphen Card. Flow type Both. Terminal code one. Plural method CARD. Type Bank. Enabled.
+Record two: PineLabs hyphen UPI. Flow type Both. Terminal code eleven. Plural method UPI. Type Bank. Enabled.
+Record three: PineLabs hyphen NetBanking. Flow type Plural. Terminal code null. Plural method NB. Type Bank. Enabled.
+Record four: PineLabs hyphen Wallet. Flow type Plural. Terminal code null. Plural method WALLET. Type Bank. Enabled.
+Each record also needs linking to a Bank Account in the Mode of Payment Accounts child table. This gets configured post-install by the user or you can add a default company bank account reference.
+
+4. Settings Structure Simplification
+Remove the Payment Modes child table entirely. Mode of Payment DocType is now the source of truth. Settings should not duplicate this.
+Keep these sections in Settings:
+Section one: Basic configuration. Master enabled toggle, terminal selection method dropdown defaulting to Single Machine for Phase One, the machine configurations table with the new Is Default column.
+Section two: Plural credentials. Company-wide only in Phase One. Fields for Plural client ID and secret, sandbox toggle, webhook secret for signature verification.
+Section three: Payable DocTypes. The existing table that maps which documents can trigger Pine Labs payments. Add validation rule: Payment Entry cannot be added to this table. It is output not input.
+Section four: Technical settings. API endpoint overrides if needed, SSL verification toggle for testing environments, debug mode toggle, auto-cancel duration for stuck transactions.
+Later phases will add tabs and conditional sections. Phase One keeps it flat and simple.
+
+5. Button Implementation
+Two buttons appear on configured documents when conditions are met. Both check: document is submitted meaning docstatus equals one, outstanding amount is greater than zero, document type is in the Payable DocTypes configuration.
+Pay on Machine Button
+Label: Pay on Machine. Icon: credit card or POS terminal icon.
+When clicked: Shows dialog with payment mode selection. Dialog only shows modes where pinelabs enabled is checked AND pinelabs flow type is Terminal or Both. So user sees PineLabs Card and PineLabs UPI options only. Net Banking and Wallet do not appear here because their flow type is Plural only.
+User selects mode. System extracts the terminal code from that mode. For Card it is one, for UPI it is eleven.
+Backend creates Pine Labs Transaction record with status INITIATED, flow type Terminal, the selected payment method, amount from outstanding, reference linking to the source document.
+System looks up the default machine from Machine Config because Phase One only supports single machine mode.
+Backend calls Pine Labs Terminal API UploadBilledTransaction endpoint passing the terminal code and amount. API returns transaction ID.
+Frontend opens modal showing "Waiting for payment" with spinner. Modal polls check payment status API every three seconds.
+Terminal device receives request. Customer swipes card or scans UPI QR. Terminal sends response to Pine Labs which updates their system. Your polling picks up the status change.
+On success response: Backend updates transaction status to SUCCESS, stores payment ID from response, creates Payment Entry using ERPNext standard get payment entry helper, links Payment Entry back to transaction record, updates source document. Frontend closes modal and refreshes the page showing payment recorded.
+On failure response: Backend updates transaction status to FAILED, stores error message. Frontend shows error message to user with option to retry.
+On cancel: If user clicks cancel in the modal, system calls cancel payment API to tell the terminal to abort, updates transaction status to CANCELLED.
+
+Generate Payment Link Button
+Label: Send Payment Link. Icon: link or envelope icon.
+When clicked: System validates customer has email or mobile number. If missing, shows error asking user to add contact details first.
+Backend creates Pine Labs Transaction record with status INITIATED, flow type Plural, amount from outstanding, reference to source document. Method is not set yet because customer will choose on the payment page.
+System calls Plural API create payment link endpoint. In Phase One, always pass all four methods in allowed methods array: CARD, UPI, NB, WALLET. Customer sees full hosted checkout page.
+API returns order ID and payment URL. Backend stores order ID in transaction record, updates status to PENDING.
+Pine Labs automatically sends SMS and email to customer with payment link. You do not handle notification, they do.
+Frontend shows success message with the payment URL for reference. User can copy it manually if needed.
+Transaction now waits for webhook. No Payment Entry created yet.
+
+6. Webhook Implementation
+Create public whitelisted endpoint at /api/method/pinelabs_fin.api.webhook.handle_webhook allowing guest access.
+Webhook receives POST request from Pine Labs Plural when customer completes or fails payment.
+First step: Extract webhook signature from request headers. Extract webhook payload from request body.
+Second step: Load webhook secret from Settings. Calculate HMAC SHA256 hash of payload using the secret. Compare with signature from header. If mismatch, return unauthorized and log security warning. Never process invalid signatures.
+Third step: Parse payload JSON. Extract order ID to find the matching Pine Labs Transaction record. If not found, log error and return not found.
+Fourth step: Check transaction status. If already SUCCESS, this is duplicate webhook - return success immediately without processing. Prevent duplicate Payment Entry creation.
+Fifth step: Check payment status from webhook payload. Pine Labs sends status field in their webhook.
+If status is PROCESSED or SUCCESS or PAID: Extract payment ID and payment method used by customer from payload. Update transaction status to SUCCESS, store payment ID and method. Determine which Mode of Payment to use based on the method - if method was UPI, use PineLabs UPI mode, if method was NB, use PineLabs NetBanking mode, etc. Create Payment Entry using standard ERPNext function, set mode of payment accordingly, set reference number to the payment ID from Pine Labs, submit the Payment Entry. Link Payment Entry name back to transaction record. Update source document. Return success response to Pine Labs.
+If status is FAILED or CANCELLED or EXPIRED: Update transaction status to FAILED. Store failure reason if provided. Do not create Payment Entry. Return success response to Pine Labs acknowledging receipt.
+Webhook must return 200 OK to Pine Labs even for failures, otherwise Pine Labs keeps retrying. Only return error codes for signature validation failures or system errors.
+
+7. Direct Net Banking Integration
+If keeping Direct NB as merged capability, modify the Generate Payment Link button behavior.
+Check if Pinelabs Bank DocType has any active records. If yes, show a method selection dialog before API call.
+Dialog options: All Methods for full Plural hosted page with all four options, Quick Net Banking for direct bank selection and redirect, UPI Only for UPI-specific link, Card Only for card-specific link.
+If user chooses All Methods: Call Plural API with all four methods as described above.
+If user chooses Quick Net Banking: Show bank picker from Pinelabs Bank DocType. User selects their bank. Create transaction with flow type Direct NB instead of Plural. Call separate Direct NB API endpoint for server-to-server bank redirect. Handle the redirect response and callback. Create Payment Entry on successful callback.
+If user chooses UPI Only or Card Only: Call Plural API but pass only that one method in allowed methods array. Customer sees constrained payment page.
+This preserves Direct NB investment while keeping UI clean with one button. The button behavior adapts based on what merchant has configured.
+
+8. Payment Entry Creation Rules
+Strictly enforce these rules in code. Use validation hooks on Payment Entry DocType if possible.
+Rule one: Payment Entry can only be created programmatically by the webhook handler or terminal response handler. Never create on button click. Never create on link generation. Only create after confirmed success from Pine Labs.
+Rule two: Before creating Payment Entry, check if reference number already exists in Payment Entry DocType. If exists, skip creation and just link the existing one to transaction record. This handles race conditions where webhook arrives twice.
+Rule three: Before creating Payment Entry, check if transaction record already has payment entry field populated. If populated, skip creation. This handles internal race conditions.
+Rule four: Use ERPNext standard get payment entry function to create entries. This ensures all accounting rules are followed - GL entries created correctly, outstanding amount reduced properly, party balance updated.
+Rule five: Set reference number on Payment Entry to the transaction ID from Pine Labs. This enables reconciliation and audit. Set reference date to transaction completion date. Set mode of payment to the appropriate Pine Labs mode.
+Rule six: After Payment Entry submission, write the Payment Entry name back to the transaction record. This creates bidirectional link for easy navigation.
+Rule seven: Wrap entire Payment Entry creation in database transaction. If any step fails, rollback everything including transaction status update. Log full error for debugging.
+
+9. Status Synchronization
+For Terminal payments, frontend polls status every three seconds while modal is open. Backend checks Pine Labs Terminal API for latest status using the transaction ID. Update transaction record status in real time.
+For Plural payments, depend primarily on webhooks. Add a manual Refresh Status button in the transaction record itself for admin troubleshooting. Button calls Plural API to fetch current status of that order ID and updates local record.
+Do not auto-poll Plural status. Webhooks are the primary mechanism. Polling is only for manual troubleshooting when webhooks fail.
+
+10. Error Handling
+Every API call to Pine Labs wraps in try-except. Catch all exceptions. Log full request and response for debugging. Update transaction status to FAILED with error message. Show user-friendly error message in frontend.
+Common error scenarios to handle: Network timeout when calling Pine Labs, invalid credentials giving auth error, terminal not responding in Terminal flow, webhook signature validation failing, duplicate transaction ID from Pine Labs, Payment Entry creation failing due to accounting validation.
+Each error type gets specific handling and user-facing message guiding them how to fix. For example: Terminal not responding message says check if device is powered on and connected, then provides retry option. Invalid credentials message says go to Settings and verify API keys.
+Store all errors in transaction record error log field. This becomes debugging history when troubleshooting.
+
+11. Settings UI Structure for Phase One
+Keep Settings as single page with collapsible sections for now. Tabs come in Phase Two when complexity increases.
+Section one visible by default: Basic Setup. Master toggle, machine configurations table, selection method showing only Single Machine option locked for Phase One.
+Section two collapsed by default: Plural Configuration. Enable payment links checkbox, company-wide credentials, webhook URL read-only with copy button, webhook secret for validation.
+Section three collapsed by default: Payable Documents. The configuration table. Validation preventing Payment Entry from being added.
+Section four collapsed by default: Technical. API endpoints override, debug toggles, rarely used settings.
+Each section has help text explaining what it does. Settings page includes link to documentation.
+
+12. Transaction Record UI
+Pine Labs Transaction DocType needs good UX since users will check it for troubleshooting.
+List view shows: reference document name with click-through link, flow type icon for quick visual scanning, payment method, amount, status with color coding, created timestamp.
+Form view shows: reference document section at top with links, transaction details section with IDs and status, payment method section, amount section, timeline showing status changes, request-response section collapsed by default showing full JSON payloads for debugging, linked Payment Entry section with click-through.
+Add custom button: Refresh Status for Plural transactions. Add custom button: View Payment Entry if linked. Add custom button: Retry Payment if status is FAILED and transaction is less than 24 hours old.
+Status field uses color indicators: gray for INITIATED, orange for PENDING, green for SUCCESS, red for FAILED, gray for CANCELLED.
+
+13. Validation Rules
+Add these validations throughout:
+Pinelabs Settings: At least one machine must have Is Default checked. Only one machine can have Is Default checked. If only one machine exists, it must be default. Plural credentials required if Enable Payment Links is checked. Webhook secret must be at least 16 characters for security.
+Mode of Payment: If pinelabs enabled is checked, must have either terminal code or plural method populated. Cannot have terminal code without flow type Terminal or Both. Cannot have plural method without flow type Plural or Both.
+Payable DocTypes table: Cannot add Payment Entry to this list. Must specify amount field and status field for each doctype. Amount field must be numeric field type. Status field must be select or data field type.
+Machine Config: Merchant ID, Client ID, Security Token required. If not default, warehouse field recommended but optional for Phase One since selection is default-only anyway.
+Transaction record: Cannot manually change status to SUCCESS. Must go through payment confirmation flow. Cannot delete transaction if Payment Entry is linked. Cannot create Payment Entry if status is not SUCCESS.
+
+14. Testing Approach
+Use Pine Labs sandbox environment for all development. Sandbox toggle in Settings switches between UAT and production URLs.
+For Terminal testing: Get test terminal credentials from Pine Labs. Test card swipe, UPI QR scan, approval flow, decline flow, timeout scenario, cancellation scenario.
+For Plural testing: Generate test links. Test all four payment methods - card with test card numbers Pine Labs provides, UPI with test VPA, net banking with test bank credentials, wallet if test credentials available. Test webhook delivery by triggering payments in sandbox. Test webhook signature validation by manually crafting requests with wrong signatures.
+For error handling: Simulate network failures by blocking API endpoints temporarily. Test invalid credentials by using wrong keys. Test race conditions by triggering same payment twice rapidly.
+Write unit tests for: transaction status transitions, Payment Entry creation logic including duplicate prevention, webhook signature validation, mode of payment filtering based on flow type.
+Write integration tests for: full Terminal payment flow end-to-end, full Plural payment flow including webhook, Direct NB flow if implemented, error recovery scenarios.
+
+15. Documentation
+Create setup guide explaining: install app, configure machine credentials, configure Plural credentials if using links, verify Mode of Payment records were created, link bank accounts to modes, add company bank account, test with sandbox, switch to production.
+Create user guide explaining: how to pay via terminal from invoice, how to generate payment link, how to check transaction status, what to do if payment fails, how to handle duplicate payments.
+Create troubleshooting guide for: button not showing, wrong machine selected, terminal not responding, webhook not received, duplicate Payment Entry created, payment shows success but PE missing.
+Create developer guide for: adding custom Payable DocTypes, extending transaction record with custom fields, adding custom payment method flows, webhook testing and debugging.

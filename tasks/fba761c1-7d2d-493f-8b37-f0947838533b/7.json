@@ -1,0 +1,9 @@
+{
+  "id": "7",
+  "subject": "Update README.md with new Plural API Endpoints section",
+  "description": "Append a section to README.md describing the new Plural API endpoints, their usage, and payload examples.",
+  "activeForm": "Updating README with new endpoints",
+  "status": "pending",
+  "blocks": [],
+  "blockedBy": []
+}

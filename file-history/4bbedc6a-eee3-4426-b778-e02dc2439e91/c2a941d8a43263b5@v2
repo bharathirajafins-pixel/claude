@@ -1,0 +1,23 @@
+import dataclasses
+from typing import Optional, Dict, Any, List
+
+
+@dataclasses.dataclass
+class Transaction:
+    """Data structure for both existing cloud transactions and new Plural payments."""
+    ptrn: int
+    request: Dict[str, Any]
+    transaction_number: str
+    outcome: Optional[str] = None  # "success", "declined", "timeout"
+    manual_action_required: bool = False
+    manual_resolution: Optional[str] = None
+    created_at: float = 0.0
+    ready_at: float = 0.0
+    state: str = "open"  # open, cancelled, completed
+    status_response: Optional[Dict[str, Any]] = None
+    # Plural‑specific fields
+    plural_payment_method: Optional[str] = None
+    redirect_url: Optional[str] = None
+    webhook_fired: bool = False
+    # additional metadata for extensibility
+    metadata: Dict[str, Any] = dataclasses.field(default_factory=dict)

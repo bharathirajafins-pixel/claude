@@ -1,0 +1,73 @@
+[Home](../README.md) > [Introduction](./introduction.md)
+
+# Introduction
+
+## The business problem
+
+Merchants who run ERPNext alongside Pine Labs hardware — or who collect online via Pine Labs Plural — typically end up with three manual chores:
+
+1. Copying invoice references from ERPNext into the terminal or the Plural dashboard.
+2. Marking invoices paid in ERPNext after the customer pays.
+3. Reconciling Pine Labs settlement reports back to invoices by hand at month-end.
+
+`pinelabs_fin` removes all three. One click on the invoice triggers the API call, the customer flow, the webhook back, and the Payment Entry creation. The cashier sees the invoice flip to Paid; finance sees a Payment Entry with the Pine Labs `reference_no` already populated.
+
+## Why a unified Pinelabs Transaction
+
+Previous integrations scattered state across several log tables — one for terminal attempts, one for Plural links, one for net-banking redirects. Reconciling a refund or investigating a stuck payment meant joining all three and hoping schemas agreed.
+
+This app collapses everything into a single doctype: **Pinelabs Transaction**. Every attempt — terminal, Plural Pay-by-Link, Quick Net Banking — produces exactly one record. The same status machine, the same row-level lock on transitions, the same Payment Entry guards.
+
+> **📝 Note:** The Pinelabs Transaction record carries a Dynamic Link (`reference_doctype` + `reference_name`) pointing back at the source document, so it works equally well for Sales Invoice, POS Invoice, Payment Request or any custom doctype you whitelist in Settings.
+
+## Why zero custom fields on core doctypes
+
+Frappe Marketplace's hardest review criterion is what an app does to core doctypes. Adding a field to Sales Invoice means:
+
+- Every future ERPNext upgrade has to re-apply your custom field.
+- Uninstalling your app strands data — the field lingers with NULLs.
+- Other marketplace apps fighting for the same field name will conflict.
+
+`pinelabs_fin` adds **nothing** to Sales Invoice, POS Invoice, Payment Entry, Customer, Contact or any other ERPNext core doctype. All payment metadata lives in `Pinelabs Transaction`; the link to the source doc is a Dynamic Link, not a custom field on the doc. The only custom fields installed are on **Mode of Payment** — itself a configuration doctype that already lives in `tabCustom Field` territory — and those fields are used purely to drive which Modes appear in the Pay-on-Machine dialog.
+
+## Supported payment methods
+
+| Method | Terminal (Pay on Machine) | Pay-by-Link (Plural) |
+|---|---|---|
+| Card (credit / debit) | ✅ `terminal_code = 1` | ✅ `plural_method = CARD` |
+| UPI | ✅ `terminal_code = 11` | ✅ `plural_method = UPI` |
+| Net Banking | ❌ | ✅ `plural_method = NB` |
+| Wallet | ❌ | ✅ `plural_method = WALLET` |
+| EMI | ❌ (not seeded; add a Mode of Payment manually if your terminal is provisioned for it) | ❌ (not in current release) |
+
+The four seeded Modes of Payment (`PineLabs - Card`, `PineLabs - UPI`, `PineLabs - NetBanking`, `PineLabs - Wallet`) are installed by [pinelabs_fin/patches/install_pinelabs_modes.py](../pinelabs_fin/patches/install_pinelabs_modes.py) on first migrate.
+
+## Supported ERPNext DocTypes
+
+Out of the box `pinelabs_fin` works on any doctype you add to **Pinelabs Settings → Payable Documents**. Tested and recommended:
+
+| DocType | Default amount_field | Notes |
+|---|---|---|
+| Sales Invoice | `outstanding_amount` | Most common use-case. PE creation supported. |
+| POS Invoice | `outstanding_amount` | PE creation supported. |
+| Payment Request | `grand_total` | PE creation supported. |
+| Custom doctype | (you specify) | Set `finalize_via_payment_entry = 0` and provide `status_field` + `paid_status_value` to update the source doc instead of creating a PE. |
+
+> **⚠️ Warning:** Payment Entry direct creation via `get_payment_entry` only supports Sales Invoice, POS Invoice and Payment Request. For any other doctype, untick "Create Payment Entry" on the Payable Documents row and use the status-field mapping path.
+
+## Before vs. after
+
+| Workflow step | Before this app | After this app |
+|---|---|---|
+| Customer pays on terminal | Cashier copies invoice no., punches amount on terminal, then manually creates Payment Entry | One click — "Pay on Machine" — invoice flips to Paid in ~5s |
+| Customer needs online link | Cashier opens Plural dashboard, creates link manually, copies into SMS / WhatsApp | One click — "Send Payment Link" — Plural delivers via SMS + email |
+| Webhook arrives | (no integration; PE created manually) | Pinelabs Transaction → SUCCESS → Payment Entry submitted automatically |
+| Webhook fails to arrive | Manual reconciliation against settlement report | 1-minute cron polls Plural status; PE created automatically when status flips |
+| Multiple terminals | (not supported) | Routing rules by user / warehouse / company / POS profile |
+| Refund needed | Manual | Not supported in current release — planned |
+
+## Next steps
+
+- New user? → [docs/installation.md](installation.md)
+- Implementer? → [docs/configuration.md](configuration.md)
+- Curious about internals? → [docs/developer-guide.md](developer-guide.md)

@@ -1,0 +1,112 @@
+# Frontend POS Awesome → TypeScript Migration
+
+**Status:** Phase 1 complete (build unblocked). Phases 2+ pending.
+**Date:** 2026-05-18
+
+---
+
+## Why this exists
+
+`skc_erpnext` does not ship its own POS frontend. `frontend/custom-build.cjs`
+copies the entire `frontend/src` from the sibling **posawesome** app, then
+overlays SKC customizations from `frontend/src_override/`.
+
+The override was forked from a **~January 2026 monolithic JavaScript
+posawesome**. The posawesome installed in this bench is now **v15.22.2**, which
+has since undergone four compounding rewrites:
+
+| Change | Approx. date | Effect on the old override |
+|---|---|---|
+| JS → TypeScript migration | 2026-02-02 | `posapp.js`, `Home.vue`, `bus.js` removed upstream |
+| Event bus → Pinia stores | 2026-01-26 | Override components used `eventBus` patterns |
+| Router + global error handler + socket/toast store bootstrap | Feb 2026 | Old `posapp.js` booted an app that no longer matches |
+| `Invoice.vue` / `invoiceItemMethods.js` monolith split into `invoice/`, `invoice_utils/`, `items/`, `offers/`, `payments/` modules | 2026-02-08 → 03-04 | The 2,034-line `Invoice.vue` and 4,892-line `invoiceItemMethods.js` overrides have **no 1:1 counterpart** |
+
+Result: `yarn build` failed (`Could not resolve "./Home.vue"`), because the
+stale JS override shadowed the new posawesome source.
+
+---
+
+## Phase 1 — Build-first (DONE)
+
+Goal: a green build against current posawesome, accepting temporary loss of the
+component-level customizations, with this gap report so they can be ported
+feature-by-feature later.
+
+### Changes made
+
+1. **`frontend/src_override/posapp/posapp.ts`** (new) — replaces the deleted
+   `posapp.js`. Mirrors current posawesome `posapp.ts` (router + Pinia stores +
+   global error handler + `App.vue`); the **only** SKC-specific difference is
+   the class is exposed as `frappe.PosApp.SKCPosApp` (instantiated by
+   `skc_erpnext/public/js/posapp_override.js`). The npm `@mdi/font` /
+   `@fontsource/roboto` CSS imports and the `posawesome/public/css/rtl.css`
+   import were dropped (SKC injects MDI/Roboto via CDN in `posapp_override.js`;
+   RTL handled by posawesome assets at runtime).
+2. **`frontend/src_override/posapp/posapp.js`** — deleted (stale, imported a
+   non-existent `Home.vue`).
+3. **`frontend/src_override/posapp/components/`** — deleted (stale JS monoliths
+   that shadowed/broke the new modular TS posawesome). Still recoverable from
+   git history for porting in later phases.
+4. **`frontend/package.json`** — added deps now required by posawesome
+   v15.22.2: `@mdi/font@^7.4.47`, `@fontsource/roboto@^5.2.9`,
+   `qz-tray@2.2.5`, `vue-router@^4.6.4`.
+5. **`frontend/vite.config.js`** — removed the `src/sw.js` static-copy target
+   (posawesome now ships its service worker as a committed `posawesome/www/sw.js`
+   served at `/sw.js`; skc_erpnext no longer builds its own).
+
+`yarn build` now succeeds and produces
+`skc_erpnext/public/dist/js/posawesome.umd.js` (contains `SKCPosApp`),
+`posawesome.css`, and `version.json`.
+
+---
+
+## GAP REPORT — SKC customizations NOT yet re-applied (Phases 2+)
+
+> Backend customizations (Python API overrides in `skc_erpnext/api/...`,
+> hooks, doctypes) are **unaffected** by this frontend migration and still
+> apply. The gaps below are **frontend-only**. For each, the first Phase 2
+> step is to check whether current posawesome already provides an equivalent
+> feature upstream (several likely do — e.g. the build now emits
+> `CashMovementView`, `ClosingDialog`, `Customer` modules), so the override may
+> be reducible to a small targeted delta or dropped entirely.
+
+| # | Old override file | SKC customization (per SKC_CUSTOMIZATIONS_NOTES.md) | Status now |
+|---|---|---|---|
+| G1 | `posapp.js` | Custom Vuetify theme palette (SKC brand colors: primary `#0097A7`, etc., light + dark) | **Not applied** — using posawesome default theme. Re-apply via posawesome `plugins/vuetify.ts` / `styles/theme.css` override. |
+| G2 | `components/pos/OpeningDialog.vue` | Auto-populated opening balance, modern UI | **Not applied** |
+| G3 | `components/pos/ClosingDialog.vue` | Cash movements, customer footfall, shift overview | **Not applied** |
+| G4 | `components/pos/Payments.vue` | Custom payment handling | **Not applied** |
+| G5 | `components/pos/Pinelabs-Payments.vue` | Pinelabs payment gateway integration | **Not applied** |
+| G6 | `components/pos/Pos.vue` | Main POS component customizations | **Not applied** |
+| G7 | `components/pos/PosOffers.vue` | Offer display customizations | **Not applied** |
+| G8 | `components/pos/UpdateCustomer.vue` | Customer update enhancements | **Not applied** |
+| G9 | `components/pos/Invoice.vue` + `invoiceItemMethods.js` + `invoiceOfferMethods.js` + `invoiceWatchers.js` | Selective slab discounts (exclude product-discounted items), tax-inclusive pricing UI (`net_rate` calc) | **Not applied** (frontend portion). Note backend slab/tax logic still applies. |
+
+### Runtime items to verify (Phase 2 entry checklist)
+
+- Service worker: SKC `posapp.ts` registers `/sw.js`; confirm posawesome's
+  `posawesome/www/sw.js` is served at `/sw.js` for the SKC site.
+- `posapp_override.js` reads `this.page.$PosApp.pos_profile` after
+  `pos_profile_registered` and manipulates fields by DOM id
+  (`input-v-25`/`input-v-29`) for tax-inclusive totals — these ids are
+  posawesome-version-sensitive and likely stale; revisit with G9.
+
+### Recommended Phase 2 method (per gap)
+
+1. Identify the old override's base posawesome commit (~late Jan 2026,
+   `Invoice.vue` ≈ 2,015 lines, e.g. `fe84c17e`).
+2. `diff` old override vs that base → the true SKC patch (small).
+3. Find the equivalent location in current posawesome's modular TS structure.
+4. Re-implement the patch as a minimal `src_override` (TS), prefer narrow
+   overrides over whole-file copies.
+5. Test the specific flow (open shift / close shift / pay / Pinelabs / offers /
+   slab discount / tax-inclusive) before marking the gap closed.
+
+---
+
+## Alternative on the table (not chosen)
+
+Pin posawesome to the pre-TS Jan-2026 version the override was built for —
+fastest stable build, but freezes posawesome upstream fixes. Documented here in
+case the per-feature port proves too costly.

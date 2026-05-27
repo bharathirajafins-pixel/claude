@@ -1,0 +1,1191 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2020, Finstein Technology India Pvt Ltd and contributors
+# For license information, please see license.txt
+
+from __future__ import unicode_literals
+from cgi import test
+from frappe.model.mapper import get_mapped_doc
+from erpnext.controllers.accounts_controller import get_payment_terms
+import frappe
+from frappe.contacts.doctype.address.address import get_company_address
+from frappe.exceptions import ValidationError
+from frappe.model.naming import make_autoname
+from frappe.utils import money_in_words, getdate
+from erpnext.stock.get_item_details import get_item_price
+from frappe.model.utils import get_fetch_values
+from erpnext.setup.doctype.item_group.item_group import get_item_group_defaults
+from erpnext.stock.doctype.item.item import get_item_defaults
+from frappe.utils import cstr, flt, getdate, nowdate, strip_html, nowtime
+from frappe import _
+
+import json
+import re
+from frappe.utils import get_datetime
+
+# from erpnext.regional.india.e_invoice.utils import update_item_taxes
+import json
+
+from frappe.utils.data import today
+from bs4 import BeautifulSoup
+from datetime import timedelta
+
+
+
+@frappe.whitelist()
+def get_gst_accounts(
+	company=None, account_wise=False, only_reverse_charge=0, only_non_reverse_charge=0
+):
+	filters = {"parent": "GST Settings"}
+
+	if company:
+		filters.update({"company": company})
+	if only_reverse_charge:
+		filters.update({"is_reverse_charge_account": 1})
+	elif only_non_reverse_charge:
+		filters.update({"is_reverse_charge_account": 0})
+
+	gst_accounts = frappe._dict()
+	gst_settings_accounts = frappe.get_all(
+		"GST Account",
+		filters=filters,
+		fields=["cgst_account", "sgst_account", "igst_account", "cess_account"],
+	)
+
+	if not gst_settings_accounts and not frappe.flags.in_test and not frappe.flags.in_migrate:
+		frappe.throw(_("Please set GST Accounts in GST Settings"))
+
+	for d in gst_settings_accounts:
+		for acc, val in d.items():
+			if not account_wise:
+				gst_accounts.setdefault(acc, []).append(val)
+			elif val:
+				gst_accounts[val] = acc
+
+	return gst_accounts
+
+def update_item_taxes(invoice, item):
+	gst_accounts = get_gst_accounts(invoice.company)
+	gst_accounts_list = [d for accounts in gst_accounts.values() for d in accounts if d]
+
+	for attr in [
+		"tax_rate",
+		"cess_rate",
+		"cess_nadv_amount",
+		"cgst_amount",
+		"sgst_amount",
+		"igst_amount",
+		"cess_amount",
+		"cess_nadv_amount",
+		"other_charges",
+	]:
+		item[attr] = 0
+
+	for t in invoice.taxes:
+		is_applicable = t.tax_amount and t.account_head in gst_accounts_list
+		if is_applicable:
+			# this contains item wise tax rate & tax amount (incl. discount)
+			item_tax_detail = json.loads(t.item_wise_tax_detail).get(item.item_code or item.item_name)
+
+			item_tax_rate = item_tax_detail[0]
+			# item tax amount excluding discount amount
+			item_tax_amount = (item_tax_rate / 100) * item.taxable_value
+
+			if t.account_head in gst_accounts.cess_account:
+				item_tax_amount_after_discount = item_tax_detail[1]
+				if t.charge_type == "On Item Quantity":
+					item.cess_nadv_amount += abs(item_tax_amount_after_discount)
+				else:
+					item.cess_rate += item_tax_rate
+					item.cess_amount += abs(item_tax_amount_after_discount)
+
+			for tax_type in ["igst", "cgst", "sgst"]:
+				if t.account_head in gst_accounts[f"{tax_type}_account"]:
+					item.tax_rate += item_tax_rate
+					if tax_type == "utgst":
+						# utgst taxes are reported same as sgst tax
+						item["sgst_amount"] += abs(item_tax_amount)
+					else:
+						item[f"{tax_type}_amount"] += abs(item_tax_amount)
+		else:
+			# TODO: other charges per item
+			pass
+
+	return item
+
+
+
+def fetch_update_forecast(doc, method):
+	if not doc.is_forecast and not doc.legacy_erp_id:
+		forecast_conversion_done = False
+		for so_item in doc.items:
+			forecast_orders = frappe.db.sql(
+				"""
+				SELECT soi.name
+				FROM   `tabSales Order Item` soi
+					INNER JOIN `tabSales Order` so
+							ON so.name = soi.parent
+							AND soi.item_code = %s
+							AND soi.qty > 0
+							AND so.is_forecast = 1
+							AND so.company = %s
+							AND so.is_job_work = %s
+							AND so.customer = %s
+							AND so.docstatus = 1
+				ORDER BY soi.delivery_date
+				""",
+				(
+					so_item.item_code, doc.company, 
+					doc.is_job_work, doc.customer
+				),
+				as_dict = 1
+			)
+		
+			qty = so_item.qty
+			f_qty = 0
+			f_so_details = []
+			for rec in forecast_orders:
+				if qty == 0:
+					break
+				rec = frappe.get_doc('Sales Order Item', rec['name'])
+				# Validate item_code is present - required for forecast conversion
+				if not rec.item_code:
+					frappe.throw(
+						_("Sales Order Item {0} in Forecast Order {1} has no Item Code. "
+						  "Please update the Item Code before converting forecast.").format(
+							frappe.bold(rec.name), frappe.bold(rec.parent)
+						),
+						title=_("Missing Item Code")
+					)
+				parent = frappe.get_doc('Sales Order', rec.parent)
+				rec.flags.ignore_validate_update_after_submit = True
+				curr_qty = 0
+				
+				if rec.qty <= qty:
+					
+					qty -= rec.qty
+					curr_qty = rec.qty
+					rec.qty = 0
+				else:
+					rec.qty -= qty
+					curr_qty = qty
+					qty = 0
+				# Skip child-row validation and update qty directly for old forecast Sales Orders.
+				frappe.db.set_value("Sales Order Item", rec.name, "qty", rec.qty, update_modified=False)
+				
+				parent.reload()
+				
+				parent.flags.ignore_validate_update_after_submit = True
+				# Skip delivery date validation when updating from forecast conversion
+				parent.flags.skip_delivery_date_validation = True
+				# Clear the flag set by on_change_item to prevent HSN validation on parent save
+				# This flag would cause before_update_after_submit to run validation
+				frappe.flags.through_update_item = False
+				
+				# Ensure all items in the forecast order have customer_required_date
+				# This prevents mandatory field validation errors when saving old forecast orders
+				for parent_item in parent.items:
+					if not parent_item.customer_required_date:
+						# Default to delivery_date if customer_required_date is missing
+						parent_item.customer_required_date = parent_item.delivery_date
+				
+				# Handle None rate by defaulting to 0
+				rate = rec.rate or 0
+				parent.append("forecast_confirmation_details", {
+					"item_code":  rec.item_code,
+					"quantity": curr_qty,
+					"confirmed_on": doc.po_date,
+					"rate": rate,
+					"total_amount": rate * curr_qty,
+					"sales_order": doc.name,
+					"parent_so_detail": rec.name,
+					"delivery_date":so_item.delivery_date
+				})
+				f_qty += curr_qty
+				f_so_details.append({
+					'so_detail': rec.name,
+					'qty': curr_qty
+				})
+				parent.set_qty_as_per_stock_uom()
+				parent.calculate_taxes_and_totals()
+				parent.set_total_in_words()
+				parent.set_gross_profit()
+				parent.set_payment_schedule()
+				# Use db_set to bypass validation when updating forecast orders
+				frappe.db.set_value('Sales Order', parent.name, {
+					'total_qty': parent.total_qty,
+					'total': parent.total,
+					'net_total': parent.net_total,
+					'grand_total': parent.grand_total,
+					'in_words': parent.in_words
+				}, update_modified=True)
+				forecast_conversion_done = True
+			so_item.forecast_quantity = f_qty
+			so_item.forecast_so_details = json.dumps(f_so_details)
+		
+		doc.flags.ignore_validate_update_after_submit = True
+		doc.save()
+
+		if forecast_conversion_done:
+			frappe.msgprint('Forecast Conversion Successful', alert=True)
+
+@frappe.whitelist()
+def check_contract_review(sales_order):
+	return frappe.db.exists("Contract Review", {"sales_order":sales_order,"docstatus": 1})
+
+@frappe.whitelist()
+def get_item_price_custom(customer=None, item_code=None, price_list=None, currency=None, conversion_rate=None, transaction_date=None, uom=None):
+	if customer and item_code and price_list and currency and conversion_rate and transaction_date and uom:
+		data_args = {
+					'item_code': item_code,
+					'customer': customer,
+					'price_list': price_list,
+					'price_list_currency': currency,
+					'conversion_rate': conversion_rate,
+					'transaction_date': transaction_date,
+					'batch_no': None,
+					'uom': uom
+				}
+
+		item_price_details = get_item_price(data_args, item_code)
+		return item_price_details
+
+
+def validate_contract_review(doc, method):
+	if not doc.allow_sales_order_without_contract_review and not doc.is_forecast:
+		if not frappe.db.exists("Contract Review", {"sales_order":doc.name,"docstatus": 1}):
+			frappe.throw('Contract Review needs to be completed.')
+
+@frappe.whitelist()
+def get_customer_projects(customer):
+	try:
+		customer = frappe.get_doc('Customer', customer)
+		project= customer.get("projects")
+		frappe.log_error(title="project",message=project)
+		payment_term= customer.payment_terms if customer.payment_terms else None
+		incoterm=customer.incoterms if customer.incoterms else None
+		if project or incoterm or payment_term:
+			return project,incoterm,payment_term
+		# else:
+		# 	frappe.throw("Please Set Project and incoterm in Customer!")
+	except Exception as E:
+		frappe.log_error(title="get_customer_projects",message=frappe.get_traceback())
+
+def set_advance_amount(doc, method):
+	payment_schedule = doc.payment_schedule
+	for schedule in payment_schedule:
+		if schedule.payment_term:
+			if "Advance" in schedule.payment_term or "advance" in schedule.payment_term:
+				doc.advance_amount_payable = schedule.payment_amount
+				doc.advance_amount_payable_words = money_in_words(schedule.payment_amount, doc.currency)
+
+# def einvoice_validations(doc, method):
+# 	if doc.einvoice_status == 'Generated' and doc.docstatus == 0:
+# 		doc.submit()
+# 	if doc.einvoice_status == 'Cancelled' and doc.docstatus == 1:
+# 		doc.cancel()
+
+def validate_sales_order_print(doc, method, print_settings=None):
+	print_format = frappe.request.values.get('print_format')
+	if not print_format:
+		print_format = frappe.request.values.get('format')
+	if print_format == 'Proforma Invoice':
+		if not doc.bank_account:
+			frappe.msgprint("Please Set Bank Account!", alert=True, raise_exception=ValidationError, indicator="red")
+		bank_account = frappe.get_doc('Bank Account', doc.bank_account)
+		doc.bank_details = bank_account.bank_details
+
+def validate_sales_invoice_print(doc, method, print_settings=None):
+	print_format = frappe.request.values.get('print_format')
+	if not print_format:
+		print_format = frappe.request.values.get('format')
+		
+	if print_format == 'Shipping Bill':
+		shipping_address_country = frappe.get_value("Address", doc.shipping_address_name, "country")
+		if shipping_address_country == "India":
+			frappe.msgprint("Shipping Bill can only be generated for Export Sales Invoice!", alert=True, raise_exception=ValidationError, indicator="red")
+	if print_format == 'Tax Invoice Custom':
+		if frappe.get_value("Address", doc.shipping_address_name, "country") != "India":
+			doc.is_export = 1
+		if not doc.irn:
+			frappe.msgprint("Please Generate IRN!", alert=True, raise_exception=ValidationError, indicator="red")
+		# set tax rates
+		for item in doc.items:
+			if doc.display_week_number:
+				if not item.remarks:
+					item.remarks = 'Week Number: {0}'.format(getdate(doc.posting_date).strftime("%U"))
+				else:
+					item.remarks += '<br>Week Number: {0}'.format(getdate(doc.posting_date).strftime("%U"))
+
+			temp_item = frappe._dict({})
+			temp_item.update(item.as_dict())
+			item_with_tax_details = update_item_taxes(doc, temp_item)
+
+			item.igst_amount = item_with_tax_details.igst_amount
+			item.cgst_amount = item_with_tax_details.cgst_amount
+			item.sgst_amount = item_with_tax_details.sgst_amount
+			item.tax_rate = item_with_tax_details.tax_rate
+			item.cess_rate = item_with_tax_details.cess_rate
+			if doc.is_export:
+				# tax amount fix for export
+				item.igst_amount = item.igst_amount / doc.conversion_rate
+				item.cgst_amount = item.cgst_amount / doc.conversion_rate
+				item.sgst_amount = item.sgst_amount / doc.conversion_rate
+			item.net_amount += item.igst_amount + item.cgst_amount + item.sgst_amount
+	
+		if doc.is_export:
+			if not doc.bank_account:
+				customer = frappe.get_doc('Customer', doc.customer)
+				if not customer.default_bank_account:
+					frappe.msgprint("Please set Bank Account in Customer!", alert=True, raise_exception=ValidationError, indicator="red")
+
+				bank_account = frappe.get_doc('Bank Account', customer.default_bank_account)
+			else:
+				bank_account = frappe.get_doc('Bank Account', doc.bank_account)
+			
+			doc.bank_details = bank_account.bank_details
+
+		# Contact Person Details
+		if doc.contact_person:
+			validate_print(doc)
+		
+def validate_print(doc):
+	contact = frappe.get_doc("Contact", doc.contact_person)
+
+	doc.fullname = " ".join(
+			filter(lambda x: x, [contact.first_name, contact.middle_name, contact.last_name])
+		)
+
+	doc.email = contact.email_id
+	if not contact.email_id:
+		for email in contact.email_ids:
+			doc.email = email.email_id
+			break
+
+	doc.phone = contact.phone
+	if not contact.phone:
+		for phone in contact.phone_nos:
+			doc.phone = phone.phone
+			break			
+
+# def sales_invoice_autoname(doc, method):	
+# 	if doc.posting_date >= '2022-03-01':
+# 		prefix = 'SI-'
+# 		if doc.is_return:
+# 			prefix = 'CN-'
+# 		if doc.is_debit_note:
+# 			prefix = 'DN-'
+# 		if doc.company:
+# 			comp_abbr=frappe.get_value("Company",doc.company,"abbr")
+# 		if comp_abbr:
+# 			value = make_autoname(prefix + (comp_abbr if comp_abbr else doc.company) + '-.####')
+# 			frappe.log_error(title="value",message=value)
+# 			doc.name = value
+
+def sales_invoice_autoname(doc, method):
+	if doc.posting_date >= '2022-03-01':
+		prefix = 'SI-'
+	if doc.is_return:
+		prefix = 'CN-'
+	if doc.is_debit_note:
+		prefix = 'DN-'
+	doc.name = make_autoname((prefix + doc.company.split(' - ')[1] if len(doc.company.split(' - ')) > 1 else prefix) + '-' + str(getdate(doc.posting_date).year) + '-.#####')
+
+
+def validate_sales_invoice(doc, method):
+	if doc.is_opening == 'Yes':
+		doc.disable_rounded_total = True
+		return
+	
+	if doc.posting_date >= '2022-03-01':
+		if doc.is_return and 'CN-' not in doc.name:
+			frappe.throw('Naming series is incorrect for this Credit Note!')
+		
+		if doc.is_debit_note and 'DN-' not in doc.name:
+			frappe.throw('Naming series is incorrect for this Debit Note!')
+		
+		if not doc.is_debit_note and not doc.is_return and 'SI-' not in doc.name:
+			frappe.throw('Naming series is incorrect for this Sales Invoice!')
+
+	# link for return with stock movement
+	if doc.is_return:	
+		return_against = frappe.db.sql(
+			"""
+			select
+				nonret.parent
+			from
+				(
+				select
+					sii.delivery_note,
+					sii.parent
+				from
+					`tabSales Invoice Item` sii
+				inner join `tabSales Invoice` si on
+					si.name = sii.parent
+				where
+					si.is_return = 0
+					and sii.delivery_note is not null) nonret
+			inner join (
+				select
+					dn.return_against,
+					sii.delivery_note,
+					sii.parent
+				from
+					`tabSales Invoice Item` sii
+				inner join `tabSales Invoice` si on
+					si.name = sii.parent
+				inner join `tabDelivery Note` dn on
+					dn.name = sii.delivery_note
+				where
+					si.is_return = 1
+					and sii.delivery_note is not null) ret on
+				ret.return_against = nonret.delivery_note
+			where ret.parent = %s
+			""", (doc.name)
+		)
+		try:
+			doc.return_against = return_against[0][0]
+		except:
+			pass
+
+	delivery_note = None
+	for item in doc.items:
+		if not delivery_note:
+			delivery_note = item.delivery_note
+   
+		if not item.revision_number:
+			if item.dn_detail:
+				delivery_note_item_revision = frappe.get_value('Delivery Note Item', item.dn_detail, ['revision_number'])
+				item.revision_number = delivery_note_item_revision
+		
+		if not item.is_nil_exempt and not item.is_non_gst:
+			if not item.item_tax_template:
+				frappe.throw(
+					'Please specify Item Tax Template for Item - {0}'.format(item.item_code))
+		
+		if not item.gst_hsn_code:
+			frappe.throw("HSN code is mandatory for item - {} in row - {}".format(item.item_code, item.idx))
+		if len(item.gst_hsn_code) < 6:
+			frappe.throw(
+				'HSN code length should be minimum 6 digits for Item - {0}'.format(item.item_code))
+	
+	# validate if invoice is already generated
+	if not doc.is_return and not doc.is_debit_note:
+		existing_sales_invoice_count = frappe.db.sql(
+			"""
+				select
+					count(distinct si.name)
+				from
+					`tabSales Invoice Item` sii
+				inner join `tabSales Invoice` si on
+					si.name = sii.parent
+				where
+					sii.delivery_note = %s
+					and si.docstatus < 2
+					and si.name != %s
+			""",(delivery_note, doc.name)
+			)
+		if existing_sales_invoice_count[0][0] > 0 and not "System Manager" in frappe.get_roles():
+			frappe.throw('Sales Invoice already created for this delivery note!')
+	# validate mandatory fields
+	if not doc.is_charge:
+		if not doc.is_debit_note and not doc.is_return:
+			if not doc.gross_weight or doc.total_net_weight == 0:
+				pass
+				# frappe.throw('Net Weight / Gross Weight Cannot be Zero!')
+
+			if not doc.no_of_boxes or not doc.box_dimension:
+				pass
+				# frappe.throw('No of Boxes / Box Dimension cannot be empty!')
+	
+	if not doc.is_debit_note and not doc.is_return:
+		if doc.is_export:
+			if not doc.is_charge:
+				if not doc.pre_carriage_by:
+					frappe.throw('Please fill Pre Carriage By!')
+				if not doc.place_of_receipt_by_pre_carrier:
+					frappe.throw('Please fill Place of Receipt by Pre Carrier!')
+				if not doc.port_of_loading:
+					frappe.throw('Please fill Port of Loading!')
+				if not doc.port_of_discharge:
+					frappe.throw('Please fill Port of Discharge!')
+				if not doc.shipping_bill_number:
+					frappe.throw('Please fill Shipping Bill Number')
+				if not doc.shipping_bill_date:
+					frappe.throw('Please fill Shipping Bill Date')
+				if not doc.country_of_destination:
+					frappe.throw('Please fill Country of Destination!')
+				if not doc.marks:
+					frappe.throw('Please fill Marks!')
+
+			# disable rounded total for export
+			doc.disable_rounded_total = True
+
+			if not doc.iec_number:
+					frappe.throw('Please Specify IEC Number in Company!')
+			if not doc.arin:
+				frappe.throw('Please Specify ARIN in Company!')
+	
+	
+	
+	if not doc.is_return and not doc.is_debit_note:
+		order_type = None
+		is_job_work = None
+		for item in doc.items:
+			sales_order = frappe.get_doc('Sales Order', item.sales_order)
+			if order_type is None:
+				order_type = sales_order.order_type
+			if order_type != sales_order.order_type:
+				frappe.throw('You cannot invoice items from different order types under a single Sales Invoice!')
+
+			if is_job_work is None:
+				is_job_work = sales_order.is_job_work
+			if is_job_work != sales_order.is_job_work:
+				frappe.throw('You cannot combine items from job work and pat work under a single Sales Invoice!')
+		
+	
+		doc.order_type = order_type
+		doc.is_job_work = is_job_work
+
+	if doc.gst_category in ('Overseas','Deemed Export','SEZ') and not doc.export_type:
+		frappe.throw('You have to select the export type, if the gst category is Overseas/Deemed Export/SEZ !')
+
+# def validate_quotation(doc, method):
+# 	if not doc.legacy_erp_id:
+# 		if doc.repeat_order == 0:
+# 			for i, item in enumerate(doc.items):
+# 				if not item.prevdoc_docname:
+# 					frappe.throw('Quotation is mandatory item - {0} at line # {1}.'.format(item.item_code, i+1))
+
+def validate_quotation(doc, method):
+    if not doc.legacy_erp_id:
+        if doc.repeat_order == 0:
+            frappe.log_error(title="repeat_order",message="1")
+            # Collect all unique Quotation names from items
+            quotation_names = set(item.prevdoc_docname for item in doc.items if item.prevdoc_docname)
+            for quotation_name in quotation_names:
+                # Build a dict of total SO item qtys for all items with the same Quotation
+                quotation_item_qty_map = {}
+                for so_item in doc.items:
+                    if so_item.prevdoc_docname == quotation_name:
+                        quotation_item_qty_map.setdefault(so_item.item_code, 0)
+                        quotation_item_qty_map[so_item.item_code] += flt(so_item.qty)
+ 
+                quotation_doc = frappe.get_doc("Quotation", quotation_name)
+                quotation_items = {q_item.item_code: flt(q_item.qty) for q_item in quotation_doc.items}
+ 
+                # Compare total SO item qty with Quotation item qty
+				# Commented as requested by finstein team
+                # for so_item_code, so_total_qty in quotation_item_qty_map.items():
+                #     if so_item_code in quotation_items:
+                #         if flt(so_total_qty) > flt(quotation_items[so_item_code]):
+                #             frappe.throw(
+                #                 f"Total Sales Order quantity ({so_total_qty}) for item '{so_item_code}' cannot be greater than Quotation quantity ({quotation_items[so_item_code]}) in Quotation {quotation_doc.name}."
+                #             )
+            for i, item in enumerate(doc.items):
+                if not item.prevdoc_docname:
+                    frappe.throw('Quotation is mandatory item - {0} at line # {1}.'.format(item.item_code, i+1))
+                    
+                    
+def check_manufacturing_feasibility(doc, method):
+	if doc.allow_sales_order_without_opportunity_stage == 0 and doc.order_type !='Maintenance':
+		# if doc.repeat_order == 0 or doc.order_type != 'Maintenance':
+		for i, item in enumerate(doc.items):
+			if  item.prevdoc_docname and item.item_group not in ['Services', 'Raw Material', 'Charges']:
+				mf_count = frappe.db.sql(
+					"""
+					SELECT
+						mf.name
+					FROM
+						`tabManufacturing Feasibility` mf
+					INNER JOIN `tabOpportunity` ott ON
+						ott.name = mf.opportunity_number
+						AND mf.status = 'Stage 2 Draft'
+					INNER JOIN `tabQuotation` qtn ON
+						qtn.opportunity = ott.name
+						AND qtn.name = %s
+					""", (item.prevdoc_docname,), as_dict=True)
+				frappe.log_error(title="Manufacturing Feasibility", message=mf_count)
+				if mf_count:
+					if mf_count[0].get("name"):
+						link = f'<a href="/app/manufacturing-feasibility/{mf_count[0].get("name")}" target="_blank"><b>{mf_count[0].get("name")}</b></a>'
+						frappe.throw(f'Manufacturing Feasibility Stage 2 required for this SO {link}')
+
+def validate_delivery_note_print(doc, method, print_settings=None):
+	print_format = frappe.request.values.get('print_format')
+	if not print_format:
+		print_format = frappe.request.values.get('format')
+		
+	if print_format == 'Custom Delivery Note':
+		for item in doc.items:
+			temp_item = frappe._dict({})
+			temp_item.update(item.as_dict())
+			temp_item.taxable_value = temp_item.base_net_amount
+			item_with_tax_details = update_item_taxes(doc, temp_item)
+			
+			item.igst_amount = item_with_tax_details.igst_amount
+			item.cgst_amount = item_with_tax_details.cgst_amount
+			item.sgst_amount = item_with_tax_details.sgst_amount
+			item.tax_rate = item_with_tax_details.tax_rate
+			item.cess_rate = item_with_tax_details.cess_rate
+
+	#Contact Person Details
+	if doc.contact_person:
+		validate_print(doc)
+
+def fix_si_due_date():
+	sales_invoices = frappe.get_all("Sales Invoice", {"docstatus": 1, "is_opening":"No", "is_return": 0})
+	for sales_invoice in sales_invoices:
+		sales_invoice = frappe.get_doc('Sales Invoice', sales_invoice.name)
+		if sales_invoice.payment_terms_template:
+			payment_schedules = get_payment_terms(sales_invoice.payment_terms_template, sales_invoice.posting_date, sales_invoice.grand_total, sales_invoice.base_grand_total)
+			payment_schedule_map = {}
+			for payment_schedule in payment_schedules:
+				if payment_schedule.payment_term not in payment_schedule_map:
+					payment_schedule_map[payment_schedule.payment_term] = payment_schedule.due_date
+			for schedule in sales_invoice.payment_schedule:
+				if payment_schedule_map[schedule.payment_term] != schedule.due_date:
+					schedule.db_set("due_date", payment_schedule_map[schedule.payment_term], update_modified=False)
+
+def fix_si_main_due_date():
+	sales_invoices = frappe.get_all("Sales Invoice", {"docstatus": 1, "is_opening":"No", "is_return": 0})
+	for sales_invoice in sales_invoices:
+		sales_invoice = frappe.get_doc('Sales Invoice', sales_invoice.name)
+		if sales_invoice.payment_terms_template:
+			due_date = min([x.due_date for x in sales_invoice.payment_schedule])
+			frappe.db.set_value(
+				sales_invoice.doctype,
+				sales_invoice.name,
+				"due_date",
+				due_date,
+				update_modified=False)
+
+@frappe.whitelist()
+def update_cpo_details(data, so_name):
+	data = json.loads(data)
+	if data["po_date"] > today():
+		frappe.throw("future date not allowed !")
+	val = frappe.db.get_values("Sales Order",so_name,["po_no", "po_date", "po_attach"])
+	old_cpo_no, old_cpo_date, old_cpo_attach = val[0][0], val[0][1], val[0][2]
+
+	frappe.db.set_value("Sales Order",so_name,"po_no",data["po_no"])
+	frappe.db.set_value("Sales Order",so_name,"po_date",data["po_date"])
+	frappe.db.set_value("Sales Order",so_name,"po_attach",data["po_attach"])
+	
+	sales_order = frappe.get_doc("Sales Order",so_name)
+	child = sales_order.append("cpo_detail",{})
+	child.customers_purchase_order = old_cpo_no
+	child.customers_purchase_order_date = old_cpo_date
+	child.attach_customers_purchase_order = old_cpo_attach
+	child.remarks = data["remark"]
+	sales_order.flags.ignore_validate =1
+	sales_order.save()
+	sales_order.reload()
+	frappe.msgprint("CPO details updated successfully ",alert=True, indicator="green")
+
+def validate_so_delivery_date_and_discount(doc, method):
+	"""Validate delivery date and prevent any discount/margin in Sales Order items."""
+	
+	items_with_discount_margin = []
+	
+	for item in doc.items:
+		# Delivery date validation for internal customers
+		if doc.is_internal_customer:
+			if str(item.delivery_date) < str(today()):
+				frappe.throw(
+					_("Row #{0}: Delivery Date cannot be Less than Current Date").format(item.idx)
+				)
+		
+		# Skip Charges item group (allow pricing flexibility for charges)
+		if item.item_group == 'Charges':
+			continue
+		
+		# Skip non-stock items (services, etc.)
+		is_stock = frappe.db.get_value("Item", item.item_code, "is_stock_item")
+		if not is_stock:
+			continue
+		
+		# Check for discount
+		has_discount = (
+			flt(item.discount_percentage) != 0 or 
+			flt(item.discount_amount) != 0 or 
+			flt(getattr(item, 'distributed_discount_amount', 0)) != 0
+		)
+		
+		# Check for margin
+		has_margin = (
+			item.margin_type or 
+			flt(item.margin_rate_or_amount) != 0 or 
+			flt(getattr(item, 'rate_with_margin', 0)) != 0
+		)
+		
+		# Check for rate mismatch (root cause)
+		rate_mismatch = flt(item.rate) != flt(item.price_list_rate)
+		
+		if has_discount or has_margin or rate_mismatch:
+			items_with_discount_margin.append({
+				'idx': item.idx,
+				'item_code': item.item_code,
+				'rate': item.rate,
+				'price_list_rate': item.price_list_rate,
+				'discount_pct': getattr(item, 'discount_percentage', 0),
+				'discount_amt': getattr(item, 'discount_amount', 0),
+				'margin_type': item.margin_type or '',
+				'margin_amt': item.margin_rate_or_amount
+			})
+	
+	# If any items have discount/margin, throw detailed error
+	if items_with_discount_margin:
+		error_msg = _("<b>Discount/Margin Violation Detected</b><br><br>")
+		error_msg += _("The following items have discount or margin, which is not allowed:<br><br>")
+		
+		error_msg += "<table class='table table-bordered' style='margin-top: 10px;'>"
+		error_msg += "<tr><th>Row</th><th>Item Code</th><th>Rate</th><th>Price List Rate</th><th>Issue</th></tr>"
+		
+		for item_info in items_with_discount_margin:
+			issues = []
+			if flt(item_info['discount_pct']) != 0 or flt(item_info['discount_amt']) != 0:
+				issues.append(f"Discount: {item_info['discount_pct']}%")
+			if item_info['margin_type'] or flt(item_info['margin_amt']) != 0:
+				issues.append(f"Margin: {item_info['margin_amt']}")
+			if flt(item_info['rate']) != flt(item_info['price_list_rate']):
+				issues.append("Rate Mismatch")
+			
+			error_msg += "<tr>"
+			error_msg += f"<td>{item_info['idx']}</td>"
+			error_msg += f"<td><b>{item_info['item_code']}</b></td>"
+			error_msg += f"<td>{item_info['rate']}</td>"
+			error_msg += f"<td>{item_info['price_list_rate']}</td>"
+			error_msg += f"<td>{', '.join(issues)}</td>"
+			error_msg += "</tr>"
+		
+		error_msg += "</table><br>"
+		error_msg += _("<b>Action Required:</b><br>")
+		error_msg += _("This Sales Order cannot be submitted because discount and margin are strictly prohibited.<br>")
+		error_msg += _("Please ensure rate matches the Item Price List rate for all items.")
+		
+		frappe.throw(error_msg, title=_("Discount/Margin Not Allowed"))
+
+
+def set_forecast_backup(doc,method):
+	if doc.is_forecast and doc.items:
+		for item in doc.items:
+		
+			doc.append("custom_sales_order_backup",{
+				"item_code": item.item_code,
+				"item_name": item.item_name,
+				"qty": item.qty,
+				"rate": item.rate,
+				"amount": item.amount,
+				"delivery_date": item.delivery_date,
+				"sales_order_item": item.name,
+				"forecast_quantity": item.forecast_quantity,
+				"forecast_so_details": item.forecast_so_details,
+				"uom": item.uom,
+				"conversion_factor": item.conversion_factor,
+				"stock_uom": item.stock_uom,
+				"item_group": item.item_group,
+				"warehouse": item.warehouse,
+				"project": item.project,
+				"cost_center": item.cost_center,
+				"customer_required_date": item.customer_required_date,
+				"ensure_delivery_based_on_produced_serial_no":item.ensure_delivery_based_on_produced_serial_no,
+				"item_tax_template":item.item_tax_template,
+				"is_nil_exempt": item.is_nil_exempt,
+				"is_non_gst": item.is_non_gst,
+				"gst_hsn_code": item.gst_hsn_code,
+				"revision_number": item.revision_number,
+				"item_tax_rate": item.item_tax_rate,
+				"item_tax_amount": item.item_tax_amount,	
+				"description":item.description,
+				"price_list_rate": item.price_list_rate,
+				"base_price_list_rate": item.base_price_list_rate,
+				"base_rate": item.base_rate,
+				"base_amount": item.base_amount,
+				"net_rate": item.net_rate,
+				"net_amount": item.net_amount,
+				"base_net_rate": item.base_net_rate,
+				"base_net_amount": item.base_net_amount,
+				"igst_rate": item.igst_rate,
+				"igst_amount": item.igst_amount,
+				"cgst_rate": item.cgst_rate,
+				"cgst_amount": item.cgst_amount,
+				"sgst_rate": item.sgst_rate,
+				"sgst_amount": item.sgst_amount,
+				"cess_rate": item.cess_rate,
+				"cess_amount": item.cess_amount,
+				"cess_non_advol_rate": item.cess_non_advol_rate,
+				"cess_non_advol_amount": item.cess_non_advol_amount,
+				"gross_profit": item.gross_profit,
+				"parent_sales_order": doc.name,
+				"valuation_rate": item.valuation_rate,
+				"billed_amt": item.billed_amt ,
+				"project": item.project,
+				"cost_center": item.cost_center,
+				"material_request_item": item.material_request_item if hasattr(item, "material_request_item") else None,
+				"material_request": item.material_request if hasattr(item, "material_request") else None,
+				"additional_notes": item.additional_notes if hasattr(item, "additional_notes") else None,
+				"ordered_qty": item.ordered_qty if hasattr(item, "ordered_qty") else None,
+				"production_plan_qty": item.production_plan_qty if hasattr(item, "production_plan_qty") else None,
+				"picked_qty": item.picked_qty if hasattr(item, "picked_qty") else None,
+				"delivered_qty": item.delivered_qty if hasattr(item, "delivered_qty") else None,
+				"work_order_qty": item.work_order_qty if hasattr(item, "work_order_qty") else None,
+				"projected_qty": item.projected_qty if hasattr(item, "projected_qty") else None,
+				"bom_no": item.bom_no if hasattr(item, "bom_no") else None,
+				"actual_qty": item.actual_qty if hasattr(item, "actual_qty") else None,
+				"company_total_stock": item.company_total_stock if hasattr(item, "company_total_stock") else None,
+				"against_blanket_order": item.against_blanket_order if hasattr(item, "against_blanket_order") else None,
+				"warehouse": item.warehouse,
+				"delivered_by_supplier": item.delivered_by_supplier if hasattr(item, "delivered_by_supplier") else None,
+				"supplier": item.supplier if hasattr(item, "supplier") else None,
+				"total_weight": item.total_weight if hasattr(item, "total_weight") else None,
+				"weight_uom": item.weight_uom if hasattr(item, "weight_uom") else None,
+				"weight_per_unit": item.weight_per_unit if hasattr(item, "weight_per_unit") else None,
+				"gross_profit": item.gross_profit if hasattr(item, "gross_profit") else None,
+				"billed_amt": item.billed_amt if hasattr(item, "billed_amt") else None
+			})
+
+
+#Done By Deepika On 6/10/2025
+
+#---------------------------------Fetch Recommendation Details-----------------------------------------------
+@frappe.whitelist()
+def fetch_recommendation_notes(doc,method=None):
+	"""
+	Fetches recommendation details for a given FG Item.
+	:return: List of recommendation details
+	"""
+	items = doc.items
+	project = doc.project
+	for item in items:
+		frappe.log_error(title="items", message=item.item_code)
+		amount = 0  # Reset amount for each item
+		if item.item_code and project and  not item.margin_rate_or_amount:
+			recommendation_details = frappe.get_list(
+				"Recommendation Note",
+				filters={"project": project},
+				fields=["name"]
+			)
+			for data in recommendation_details:
+				note_doc = frappe.get_doc("Recommendation Note", data.name)
+				# Parse the HTML table to check if item_code exists in any cell
+				if note_doc.impact_on_gross_profit:
+					soup = BeautifulSoup(note_doc.impact_on_gross_profit, "html.parser")
+					found = False
+					for row in soup.find_all("tr"):
+						for cell in row.find_all(["td", "th"]):
+							if item.item_code == cell.get_text(strip=True):
+								found = True
+								break
+						if found:
+							break
+					if found:
+						amount += sum(
+							detail.burden_by_customer
+							for detail in note_doc.recommendation_details
+							if detail.burden_passed_to_the_customer
+						)
+		if item.qty and amount:
+			total_amount = amount / item.qty
+			item.price_list_rate = item.rate	
+			item.margin_type = "Amount"
+			item.margin_rate_or_amount = total_amount
+        
+    	
+#---------------------------------------------------------------------------------------------------------------
+
+@frappe.whitelist()
+def notify_assigned_employee(doc, method):
+	frappe.log_error("Triggered: notify_assigned_employee")
+
+	if not doc.project:
+		return
+
+	# Allowed departments
+	allowed_departments = {"Business Development - K", "Purchase", "Project Teams"}
+
+	project = frappe.get_doc("Project", doc.project)
+	notified_users = set()
+
+	for stakeholder in project.stakeholders_detail:
+		stakeholder_department = stakeholder.department
+		employee_id = stakeholder.stakeholder
+
+		# Check department
+		if stakeholder_department not in allowed_departments:
+			continue
+
+		# Get user_id from Employee
+		user_id = frappe.db.get_value("Employee", employee_id, "user_id")
+		if not user_id:
+			frappe.log_error(f"User ID not found for Employee {employee_id}")
+			continue
+
+		# Skip if already notified
+		if user_id in notified_users:
+			continue
+
+		# Skip if already has Notification Log
+		if frappe.db.exists("Notification Log", {
+			"document_type": "Sales Order",
+			"document_name": doc.name,
+			"for_user": user_id
+		}):
+			continue
+
+		# Create Notification Log
+		frappe.get_doc({
+			"doctype": "Notification Log",
+			"subject": f"Sales Order {doc.name} is being created.",
+			"for_user": user_id,
+			"document_type": "Sales Order",
+			"document_name": doc.name,
+			"from_user": frappe.session.user,
+			"type": "Alert",
+		}).insert(ignore_permissions=True)
+
+		# Mark user as notified
+		notified_users.add(user_id)
+
+	# Show popup to current user
+	if notified_users:
+		frappe.msgprint(f"Notification sent to: {', '.join(notified_users)}")
+	else:
+		pass
+
+
+
+@frappe.whitelist()
+def create_job_work_stock_entry(doc,method=None):
+	if doc.is_job_work:
+		items=doc.custom_customer_items
+		if len(items) > 0:
+			job_stock= frappe.new_doc("Stock Entry")
+			job_stock.stock_entry_type="Material Receipt"
+			for item in items:
+				if item.item != "NRE":
+					job_stock.append("items",{
+						"item_code": item.item,
+						"qty": item.qty,
+						"basic_rate":0,
+						"basic_amount":0,
+						"valuation_rate":0,
+						"amount":0,
+						"t_warehouse": item.warehouse,
+					})
+			job_stock.insert()
+			frappe.db.commit()
+
+@frappe.whitelist()
+def validate_exchange_rate(doc,method=None):
+	if doc.currency != "INR":
+		company_currency=frappe.get_value("Company",doc.company,"default_currency")
+		exchange_date=frappe.get_value("Currency Exchange",{"from_currency":doc.currency,"to_currency":company_currency},["date"])
+		if exchange_date:
+			so_date = getdate(doc.transaction_date)
+			exchange_dt = getdate(exchange_date)
+			if (so_date - exchange_dt).days > 15:
+				frappe.msgprint("Exchange rate for {0} is not updated for more than 15 days. Please update the exchange rate in Currency Exchange Master.".format(doc.currency))
+
+
+@frappe.whitelist()
+def get_credit_note_id(sales_order=None):
+	frappe.log_error(title="so_id", message=sales_order)
+	si_return_id = frappe.db.sql("""
+		SELECT SI.name 
+		FROM `tabSales Invoice` AS SI
+		INNER JOIN `tabSales Invoice Item` AS SII ON SI.name = SII.parent
+		WHERE SI.is_return = 1 and SII.sales_order = %s and SI.docstatus != 2
+	""", (sales_order,), as_dict=True)
+	frappe.log_error(title="Si Return Id", message=si_return_id)
+	if si_return_id and len(si_return_id) > 0:
+		return si_return_id[0].name
+	return None
+
+@frappe.whitelist()
+def get_job_work_details(bom_no=None):
+	if not bom_no:
+		return
+
+	job_work_details = frappe.db.sql("""
+		SELECT item_code, qty
+		FROM `tabBOM Item`
+		WHERE parent = %s
+	""", (bom_no,), as_dict=True)
+
+	return job_work_details
+
+# @frappe.whitelist()
+# def create_fefo_serial_and_batch_bundle(doc,method=None):
+# 	if doc.items:
+# 		for item in doc.items:
+# 			item_code = item.get("item_code")
+# 			qty = item.get("qty")
+# 			warehouse=item.get("warehouse")
+# 			result = []
+# 			if not item_code or not qty:
+# 				return
+
+# 			if item_code and qty:
+# 				item = frappe.get_value("Item", item_code, ["has_batch_no"])
+# 				if item:
+# 					batch_list=frappe.get_all("Batch",{"item": item_code, "batch_qty": (">", 0)}, ["name", "batch_qty", "expiry_date"], order_by="expiry_date asc")
+# 					frappe.log_error(title="batch_list",message=batch_list)
+# 					for batch in batch_list:
+# 						if qty <= 0:
+# 							break
+# 						take_qty = min(batch['batch_qty'], qty)
+# 						result.append({"batch_id": batch['name'], "qty": take_qty})
+# 						qty -= take_qty
+# 					frappe.log_error(title="result",message=result)
+# 			if result:
+# 				batch_bundle=frappe.new_doc("Serial and Batch Bundle")
+# 				batch_bundle.item_code=item_code
+# 				batch_bundle.type_of_transaction="Outward"
+# 				batch_bundle.warehouse=warehouse
+# 				for res in result:
+# 					batch_bundle.append("entries",{
+# 						"batch_no":res['batch_id'],
+# 						"qty":-(res['qty'])
+# 					})
+# 				batch_bundle.voucher_type=doc.doctype
+# 				batch_bundle.voucher_no=doc.name
+# 				batch_bundle.posting_date=today()
+# 				batch_bundle.posting_time=nowtime()
+# 				batch_bundle.save()
+# 				batch_bundle.insert()
+
+
+# code by britvasan
+@frappe.whitelist()
+def get_finished_goods_warehouse(company):
+    warehouse = frappe.db.get_value(
+        "Warehouse",
+        {
+            "company": company,
+            "warehouse_name": ["like", "%Finished Goods%"]
+        },
+        "name"
+    )
+    return warehouse
+
+@frappe.whitelist()
+def get_bin_location(company, item_code):
+    bin_location = frappe.db.get_value(
+        "Item Default",
+        {"parent": item_code, "company": company},
+        "bin_location"
+    )
+    return bin_location
+
+_CTRL_RE = re.compile(r'[\x00-\x08\x0B-\x0C\x0E-\x1F]')  # keep \t \n \r
+
+def _clean_json(s: str) -> str:
+    if not isinstance(s, str):
+        return s
+    return _CTRL_RE.sub(lambda m: '\\u%04x' % ord(m.group(0)), s)
+
+def _parse_signed(signed):
+    """
+    signed can be:
+    - dict  (already parsed)
+    - list  (take first object)
+    - str   (json string; can be object or list)
+    """
+    if not signed:
+        return {}
+
+    if isinstance(signed, (dict, list)):
+        payload = signed
+    else:
+        payload = json.loads(_clean_json(signed))
+
+    if isinstance(payload, list):
+        payload = payload[0] if payload else {}
+
+    if not isinstance(payload, dict):
+        return {}
+
+    return payload
+
+def _parse_ack_dt(s):
+    """Accept 'YYYY-MM-DD HH:MM:SS', 'DD/MM/YYYY', 'DD-MM-YYYY HH:MM:SS' etc."""
+    if not s:
+        return None
+    candidates = [
+        "%Y-%m-%d %H:%M:%S",
+        "%d/%m/%Y %H:%M:%S",
+        "%d-%m-%Y %H:%M:%S",
+        "%d/%m/%Y",
+        "%d-%m-%Y",
+        "%Y-%m-%d",
+    ]
+    for fmt in candidates:
+        try:
+            return get_datetime(s, format_string=fmt)
+        except Exception:
+            continue
+    # fallback – let Frappe try best-effort
+    try:
+        return get_datetime(s)
+    except Exception:
+        return None
+
+def update_ack_fields(doc, method=None):
+    """
+    Hook: Sales Invoice on_submit
+    Reads doc.signed_einvoice and sets doc.ack_no, doc.ack_date if present.
+    """
+    try:
+        payload = _parse_signed(doc.signed_einvoice)
+
+        ack_no = payload.get("AckNo")
+        ack_dt_raw = payload.get("AckDt")
+
+        # Some gateways nest everything under "SignedInvoice" etc.—also check there.
+        if ack_no is None or ack_dt_raw is None:
+            for k, v in payload.items():
+                if isinstance(v, dict) and ("AckNo" in v or "AckDt" in v):
+                    ack_no = ack_no or v.get("AckNo")
+                    ack_dt_raw = ack_dt_raw or v.get("AckDt")
+
+        if ack_no is not None:
+            doc.db_set("ack_no", str(ack_no), update_modified=False)
+
+        if ack_dt_raw:
+            ack_dt = _parse_ack_dt(ack_dt_raw)
+            if ack_dt:
+                # If your field is Date instead of Datetime, use ack_dt.date()
+                doc.db_set("ack_date", ack_dt, update_modified=False)
+
+    except Exception as e:
+        frappe.log_error(frappe.get_traceback(), "Update Ack fields from signed_einvoice (on_submit)")
+
+
+@frappe.whitelist()
+def clear_discount_and_margin_fields(doc, method=None):
+    """
+    Clear all discount and margin fields for all items in Quotation and Sales Order.
+    This ensures that no discount or margin is applied to the final rate.
+    
+    Called on:
+    - validate (on save)
+    - before_submit (on submit)
+    
+    Args:
+        doc: Quotation or Sales Order document
+        method: Event method name (not used)
+    """
+    if not doc.get("items"):
+        return
+    
+    for item in doc.items:
+        # Clear all discount fields
+        item.discount_percentage = 0
+        item.discount_amount = 0
+        item.distributed_discount_amount = 0
+        
+        # Clear all margin fields
+        item.margin_type = ""
+        item.margin_rate_or_amount = 0
+        item.rate_with_margin = 0
+        item.base_rate_with_margin = 0

@@ -1,0 +1,297 @@
+[Home](../README.md) > [API Reference](./api-reference.md)
+
+# API Reference
+
+All endpoints are Frappe-style: `https://<host>/api/method/<module_path>`. Authentication is session-based (logged-in Frappe user) unless noted. The webhook endpoint is `allow_guest=True` and is authenticated by HMAC, not by session.
+
+## Webhook endpoint
+
+### `POST /api/method/pinelabs_fin.api.webhook.handle_webhook`
+
+| Property | Value |
+|---|---|
+| Auth | `allow_guest=True` — HMAC-signed by Plural |
+| Content-Type | `application/json` |
+| Required header | `X-Verify`: HMAC-SHA256 of raw body with `payment_link_webhook_secret`, lower-case hex |
+
+**Request body** (Plural payload, simplified):
+
+```json
+{
+  "event": "ORDER_PROCESSED",
+  "data": {
+    "order_id": "PL-LNK-2026-00054-xyz",
+    "merchant_payment_link_reference": "PLT-2026-00123",
+    "payment_id": "PINELABS-PAY-987654321",
+    "status": "PAID",
+    "amount": {
+      "value": 25000,
+      "currency": "INR"
+    },
+    "payment_method": "UPI",
+    "completed_at": "2026-05-11T10:53:27+05:30"
+  }
+}
+```
+
+**Response (success):**
+
+```json
+{ "ok": true }
+```
+
+HTTP 200. Returned for both fresh processing and idempotent replays.
+
+**Error responses:**
+
+| HTTP | Body | When |
+|---|---|---|
+| 400 | `{ "ok": false, "error": "missing reference" }` | Malformed JSON or missing required fields |
+| 401 | `{ "ok": false, "error": "invalid signature" }` | Missing or wrong `X-Verify` |
+| 404 | `{ "ok": false, "error": "transaction not found" }` | No matching Pinelabs Transaction |
+| 405 | `{ "ok": false, "error": "method not allowed" }` | Non-POST request |
+| 500 | `{ "ok": false, "error": "..." }` | Unhandled exception (Plural will retry) |
+
+Full handler details: [docs/webhooks.md](webhooks.md).
+
+---
+
+## Terminal flow
+
+### `POST /api/method/pinelabs_fin.api.terminal.initiate_terminal_payment`
+
+| Property | Value |
+|---|---|
+| Auth | Frappe session — caller must have write permission on `reference_doctype` |
+
+**Request fields** (form-encoded or JSON body):
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `reference_doctype` | string | ✅ | Source doctype, e.g. `"Sales Invoice"` |
+| `reference_name` | string | ✅ | Source doc name, e.g. `"ACC-SINV-2026-00054"` |
+| `mode_of_payment` | string | ✅ | A `PineLabs - *` Mode of Payment name |
+
+**Response (success):**
+
+```json
+{
+  "message": {
+    "success": true,
+    "transaction_name": "PLT-2026-00123",
+    "machine": "Front counter",
+    "amount": 250.0
+  }
+}
+```
+
+**Response (failure):**
+
+```json
+{
+  "message": {
+    "success": false,
+    "error": "Pinelabs Machine 'X' is not enabled",
+    "transaction_name": "PLT-2026-00124"
+  }
+}
+```
+
+`transaction_name` may be present even on failure, so the caller can fetch the record's `error_message` for the full trace.
+
+---
+
+### `POST /api/method/pinelabs_fin.api.terminal.check_terminal_status`
+
+| Property | Value |
+|---|---|
+| Auth | Frappe session |
+
+**Request fields:**
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `transaction_name` | string | ✅ | The Pinelabs Transaction id from initiate |
+
+**Response:**
+
+```json
+{
+  "message": {
+    "status": "PENDING",          // INITIATED / PENDING / SUCCESS / FAILED / CANCELLED
+    "payment_id": null,
+    "payment_method": null,
+    "error_message": null
+  }
+}
+```
+
+The foreground UI poll calls this every 3 seconds. Idempotent and cheap — safe to overlap concurrent calls.
+
+---
+
+### `POST /api/method/pinelabs_fin.api.terminal.cancel_terminal_payment`
+
+| Property | Value |
+|---|---|
+| Auth | Frappe session |
+
+**Request fields:**
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `transaction_name` | string | ✅ | Transaction to cancel |
+| `reason` | string | ❌ | Free-text reason, stored on the transaction |
+
+**Response:**
+
+```json
+{ "message": { "ok": true, "status": "CANCELLED" } }
+```
+
+Issues a Pine Labs cancel API call first, then flips the local transaction. If the upstream cancel fails, the local status still flips to CANCELLED but with a warning in `error_message`.
+
+---
+
+## Pay-by-Link flow
+
+### `POST /api/method/pinelabs_fin.api.plural.initiate_payment_link`
+
+| Property | Value |
+|---|---|
+| Auth | Frappe session |
+
+**Request fields:**
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `reference_doctype` | string | ✅ | Source doctype |
+| `reference_name` | string | ✅ | Source doc name |
+| `flow` | string | ❌ | `"all_methods"` (default) / `"upi_only"` / `"card_only"` |
+
+**Response (success):**
+
+```json
+{
+  "message": {
+    "success": true,
+    "transaction_name": "PLT-2026-00125",
+    "payment_link_url": "https://uat-checkout.plural.in/pay/xxxxxx",
+    "expires_at": "2026-05-12T10:53:27+05:30"
+  }
+}
+```
+
+**Response (failure):**
+
+```json
+{
+  "message": {
+    "success": false,
+    "error": "Customer email or mobile is required to send a payment link.",
+    "trace": [
+      "tried mobile via Direct Field 'mobile_no' → null",
+      "tried mobile via Linked DocType Customer.mobile_no → null"
+    ]
+  }
+}
+```
+
+The `trace` array is human-readable — surface it to the cashier so they can fix the mapping.
+
+---
+
+## Settings helpers
+
+### `POST /api/method/pinelabs_fin.api.config.test_plural_connection`
+
+| Property | Value |
+|---|---|
+| Auth | Frappe session — System Manager recommended |
+
+Calls the Plural OAuth endpoint with the credentials currently saved in Pinelabs Settings.
+
+**Response (success):**
+
+```json
+{
+  "message": {
+    "success": true,
+    "message": "Connection OK — token retrieved (TTL ~3600s)"
+  }
+}
+```
+
+**Response (failure):**
+
+```json
+{
+  "message": {
+    "success": false,
+    "message": "OAuth failed: 401 Unauthorized",
+    "details": { "status_code": 401, "body": "..." }
+  }
+}
+```
+
+---
+
+### `POST /api/method/pinelabs_fin.api.customer_contact.get_doctype_field_options`
+
+Powers the cascading dropdowns on the Settings form. Used by the Pinelabs Payable Doctype row's Customer Contact Field Mapping section.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `doctype` | string | ✅ | Doctype to introspect |
+| `fieldname` | string | ❌ | If provided, narrows the response to fields compatible with this field's type |
+
+**Response:**
+
+```json
+{
+  "message": {
+    "amount_fields":    ["outstanding_amount", "grand_total", ...],
+    "status_fields":    ["status", ...],
+    "reference_fields": [...],
+    "link_fields":      ["customer", "contact_person", ...],
+    "mobile_fields":    ["contact_mobile", "mobile_no", ...],
+    "email_fields":     ["contact_email", "email_id", ...]
+  }
+}
+```
+
+---
+
+## Status values
+
+`Pinelabs Transaction.status`:
+
+| Value | Meaning | Next states |
+|---|---|---|
+| `INITIATED` | Just created; upstream API not yet called or pending its first response | `PENDING` / `FAILED` |
+| `PENDING` | Upstream acked; awaiting customer / webhook / poll result | `SUCCESS` / `FAILED` / `CANCELLED` |
+| `SUCCESS` | Settled; Payment Entry created (or mapped-status field updated) | terminal |
+| `FAILED` | Settled as failed; no PE | terminal |
+| `CANCELLED` | Cancelled by cashier or auto-cancel | terminal |
+
+---
+
+## Error codes (Pinelabs Transaction.error_message prefixes)
+
+| Prefix | Meaning |
+|---|---|
+| `MachineConfigError:` | Machine not found / not enabled / missing credentials |
+| `PineLabsError:` | Upstream Pine Labs Cloud API rejected the request |
+| `PluralError:` | Upstream Plural API rejected the request |
+| `ContactResolutionError:` | Customer email/mobile couldn't be resolved |
+| `PaymentEntryError:` | `get_payment_entry` raised — typically missing default account |
+
+The full error text follows the prefix, e.g. `PluralError: 401 Unauthorized — token request failed`.
+
+---
+
+## Next steps
+
+- → [docs/webhooks.md](webhooks.md) — full webhook protocol
+- → [docs/transaction-lifecycle.md](transaction-lifecycle.md) — state semantics
+- → [docs/developer-guide.md](developer-guide.md) — internal architecture

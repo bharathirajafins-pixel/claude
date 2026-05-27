@@ -1,0 +1,24 @@
+# EMI plan data for the Pine Labs simulator
+# Bins are the first 6 digits of a card number. The DEFAULT key is used when the bin is not found.
+
+EMI_PLANS = {
+    "411111": [  # HDFC BIN
+        {"bank": "HDFC", "tenure_months": 3, "interest_rate": 13.0},
+        {"bank": "HDFC", "tenure_months": 6, "interest_rate": 13.0},
+        {"bank": "HDFC", "tenure_months": 12, "interest_rate": 14.0},
+    ],
+    "411112": [  # ICICI BIN
+        {"bank": "ICICI", "tenure_months": 3, "interest_rate": 15.0},
+        {"bank": "ICICI", "tenure_months": 6, "interest_rate": 15.0},
+    ],
+    "411113": [  # AXIS BIN
+        {"bank": "AXIS", "tenure_months": 6, "interest_rate": 13.5},
+        {"bank": "AXIS", "tenure_months": 12, "interest_rate": 14.5},
+        {"bank": "AXIS", "tenure_months": 24, "interest_rate": 15.0},
+    ],
+    "DEFAULT": [
+        {"bank": "HDFC", "tenure_months": 6, "interest_rate": 13.0},
+        {"bank": "ICICI", "tenure_months": 6, "interest_rate": 15.0},
+        {"bank": "AXIS", "tenure_months": 6, "interest_rate": 13.5},
+    ],
+}

@@ -1,0 +1,79 @@
+### App Versions
+```
+{
+    "erpnext": "15.95.2",
+    "frappe": "15.98.1",
+    "pinelabs_fin": "0.0.1"
+}
+```
+### Route
+```
+Form/Sales Invoice/ACC-SINV-2026-00003
+```
+### Traceback
+```
+Traceback (most recent call last):
+  File "apps/frappe/frappe/app.py", line 120, in application
+    response = frappe.api.handle(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/api/__init__.py", line 52, in handle
+    data = endpoint(**arguments)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/api/v1.py", line 40, in handle_rpc_call
+    return frappe.handler.handle()
+           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/handler.py", line 53, in handle
+    data = execute_cmd(cmd)
+           ^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/handler.py", line 86, in execute_cmd
+    return frappe.call(method, **frappe.form_dict)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/__init__.py", line 1754, in call
+    return fn(*args, **newargs)
+           ^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/utils/typing_validations.py", line 32, in wrapper
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "apps/pinelabs_fin/pinelabs_fin/api/endpoints.py", line 664, in generate_payment_link
+    return services.generate_pinelabs_payment_link(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/pinelabs_fin/pinelabs_fin/api/services.py", line 519, in generate_pinelabs_payment_link
+    return payment_link.generate_payment_link(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/utils/typing_validations.py", line 32, in wrapper
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "apps/pinelabs_fin/pinelabs_fin/api/payment_link.py", line 57, in generate_payment_link
+    response = client.create_payment_link(payload)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/pinelabs_fin/pinelabs_fin/api/pinelabs_client.py", line 1148, in create_payment_link
+    client_id, client_secret = self._get_plural_credentials()
+    ^^^^^^^^^^^^^^^^^^^^^^^^
+ValueError: too many values to unpack (expected 2)
+
+```
+### Request Data
+```
+{
+    "type": "POST",
+    "args": {
+        "doctype": "Sales Invoice",
+        "docname": "ACC-SINV-2026-00003",
+        "expiry_minutes": 1440
+    },
+    "freeze": true,
+    "freeze_message": "Generating Payment Link...",
+    "headers": {},
+    "error_handlers": {},
+    "url": "/api/method/pinelabs_fin.api.endpoints.generate_payment_link",
+    "request_id": null
+}
+```
+### Response Data
+```
+{
+    "exception": "ValueError: too many values to unpack (expected 2)",
+    "exc_type": "ValueError",
+    "_exc_source": "pinelabs_fin (app)"
+}
+```

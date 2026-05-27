@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pine Labs POS Simulator</title>
+    <link rel="stylesheet" href="styles.css">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>P</text></svg>">
+</head>
+<body>
+    <div class="app-shell">
+        <header class="page-header">
+            <div>
+                <p class="eyebrow">Machine Style Simulator</p>
+                <h1>Pine Labs Device Experience</h1>
+            </div>
+            <div class="status-stack">
+                <div class="status-pill" id="connection-pill">Checking simulator...</div>
+                <div class="status-note" id="base-url-label">API: http://127.0.0.1:5000</div>
+            </div>
+        </header>
+
+        <main class="main-layout">
+            <section class="machine-area">
+                <div class="device-stage">
+                    <div class="device-shell">
+                        <div class="device-top">
+                            <div class="speaker-grill"></div>
+                            <div class="device-branding">
+                                <div class="device-brand-mark">P</div>
+                                <div class="device-brand-copy">
+                                    <span class="device-brand">Pine Labs</span>
+                                    <span class="device-model">A920</span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="device-screen">
+                            <div class="screen-chrome">
+                                <span class="screen-chip" id="screen-mode-label">manual mode</span>
+                                <span class="screen-time" id="screen-time-label">--:--</span>
+                            </div>
+
+                            <div class="merchant-strip">
+                                <span class="merchant-strip-icon">P</span>
+                                <span>Pine Labs</span>
+                                <span class="merchant-strip-status">Live</span>
+                            </div>
+
+                            <div class="screen-body" id="screen-body"></div>
+
+                            <div class="screen-footer">
+                                <span id="screen-footer-text">Ready for a new payment</span>
+                            </div>
+                        </div>
+
+                        <div class="device-bottom">
+                            <div class="terminal-note">
+                                <strong>Device Ready</strong>
+                                <span>
+                                    If ERPNext sends `UPI`, this terminal automatically shows the QR screen.
+                                    If ERPNext sends `CARD`, it shows the card flow.
+                                </span>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="contactless-pod">
+                        <span class="contactless-logo">Pine Labs</span>
+                    </div>
+                </div>
+            </section>
+
+            <!-- First Middle: Live Payment Action + Latest Result -->
+            <section class="control-area">
+                <section class="panel">
+                    <div class="panel-head">
+                        <h2>Live Payment Action</h2>
+                        <span class="result-pill neutral" id="live-action-status">No pending payment</span>
+                    </div>
+
+                    <div class="result-grid live-action-grid-meta">
+                        <div class="result-card">
+                            <span>Mode</span>
+                            <strong id="live-action-mode">-</strong>
+                        </div>
+                        <div class="result-card">
+                            <span>Amount</span>
+                            <strong id="live-action-amount">-</strong>
+                        </div>
+                        <div class="result-card">
+                            <span>Reference</span>
+                            <strong id="live-action-reference">-</strong>
+                        </div>
+                        <div class="result-card">
+                            <span>Transaction ID</span>
+                            <strong id="live-action-transaction">-</strong>
+                        </div>
+                    </div>
+
+                    <p class="helper-text" id="live-action-help">
+                        Use manual mode to control a live ERP POS payment after the QR or card screen appears.
+                    </p>
+
+                    <div class="live-action-buttons">
+                        <button id="live-approve-btn" class="action-btn approve-btn" disabled>Approve Payment</button>
+                        <button id="live-decline-btn" class="action-btn decline-btn" disabled>Decline Payment</button>
+                        <button id="live-timeout-btn" class="action-btn timeout-btn" disabled>Timeout / No Response</button>
+                    </div>
+                </section>
+
+                <section class="panel">
+                    <div class="panel-head">
+                        <h2>Latest Result</h2>
+                        <span class="result-pill neutral" id="result-status">Waiting</span>
+                    </div>
+
+                    <div class="result-grid">
+                        <div class="result-card">
+                            <span>Message</span>
+                            <strong id="result-message">No payment started</strong>
+                        </div>
+                        <div class="result-card">
+                            <span>Amount</span>
+                            <strong id="result-amount">-</strong>
+                        </div>
+                        <div class="result-card">
+                            <span>Reference</span>
+                            <strong id="result-reference">-</strong>
+                        </div>
+                        <div class="result-card">
+                            <span>Transaction ID</span>
+                            <strong id="result-transaction-id">-</strong>
+                        </div>
+                    </div>
+                </section>
+            </section>
+
+            <!-- Second Middle: Machine Log + Recent Payments -->
+            <section class="middle-area">
+                <section class="panel history-panel">
+                    <div class="panel-head">
+                        <h2>Machine Log</h2>
+                        <button id="clear-log-btn" class="secondary-btn">Clear</button>
+                    </div>
+                    <div class="log-list" id="terminal-output"></div>
+                </section>
+
+                <section class="panel transactions-panel">
+                    <div class="panel-head">
+                        <h2>Recent Payments</h2>
+                    </div>
+                    <div class="feed-list" id="transaction-feed"></div>
+                </section>
+            </section>
+
+            <!-- Right: Developer Tools -->
+            <aside class="devtools-area">
+                <details class="panel dev-panel" open>
+                    <summary class="dev-summary">Developer Tools</summary>
+
+                    <div class="dev-section">
+                        <div class="field-group">
+                            <label for="mode-select">Simulator Mode</label>
+                            <select id="mode-select">
+                                <option value="manual">manual</option>
+                                <option value="card_rules">card_rules</option>
+                                <option value="random">random</option>
+                            </select>
+                            <p class="helper-text">Current: <span id="mode-display">manual</span></p>
+                        </div>
+
+                        <div class="field-group">
+                            <label for="manual-outcome-select">Manual Result</label>
+                            <select id="manual-outcome-select">
+                                <option value="success">success</option>
+                                <option value="declined">declined</option>
+                                <option value="timeout">timeout</option>
+                            </select>
+                            <p class="helper-text">Current: <span id="manual-outcome-display">success</span></p>
+                            <p class="helper-text">Used for legacy demo requests. Live ERP payments use the action buttons above.</p>
+                        </div>
+
+                        <button id="apply-config-btn" class="primary-btn">Apply Simulator Settings</button>
+                    </div>
+
+                    <div class="dev-section">
+                        <h3 class="dev-title">Demo Request</h3>
+
+                        <div class="field-group">
+                            <label for="amount-input">Amount (&#x20B9;)</label>
+                            <input type="number" id="amount-input" value="1500" placeholder="1500">
+                        </div>
+
+                        <div class="field-group">
+                            <label for="reference-input">Reference Number</label>
+                            <input type="text" id="reference-input" value="TEST001" placeholder="TEST001">
+                        </div>
+
+                        <div class="field-group">
+                            <label for="payment-mode-select">Payment Mode</label>
+                            <select id="payment-mode-select">
+                                <option value="CARD">CARD</option>
+                                <option value="UPI">UPI</option>
+                            </select>
+                        </div>
+
+                        <div class="field-group">
+                            <label for="card-number-input">Test Card Number</label>
+                            <input type="text" id="card-number-input" value="4111111111110001" placeholder="4111111111110001">
+                            <p class="helper-text">`0001` approve, `0002` decline, `0003` timeout.</p>
+                        </div>
+
+                        <div class="field-group">
+                            <label for="upi-vpa-input">Test UPI VPA</label>
+                            <input type="text" id="upi-vpa-input" value="success@okaxis" placeholder="success@okaxis">
+                            <p class="helper-text">`success@okaxis`, `fail@upi`, `timeout@upi`.</p>
+                        </div>
+
+                        <div class="preset-grid">
+                            <button class="preset-btn" data-preset="success-card">Approved Card</button>
+                            <button class="preset-btn" data-preset="decline-card">Declined Card</button>
+                            <button class="preset-btn" data-preset="timeout-card">Timeout Card</button>
+                            <button class="preset-btn" data-preset="success-upi">UPI Success</button>
+                        </div>
+
+                        <button id="send-demo-btn" class="primary-btn demo-btn">Send Demo Payment Request</button>
+                    </div>
+
+                    <div class="dev-section">
+                        <h3 class="dev-title">ERPNext Doctype Setup</h3>
+                        <div class="doctype-grid" id="doctype-config">
+                            <div class="result-card">
+                                <span>Loading</span>
+                                <strong>Fetching simulator config...</strong>
+                            </div>
+                        </div>
+                    </div>
+                </details>
+            </aside>
+        </main>
+
+    </div>
+
+    <script src="terminal.js"></script>
+</body>
+</html>

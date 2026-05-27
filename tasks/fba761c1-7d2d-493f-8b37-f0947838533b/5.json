@@ -1,0 +1,9 @@
+{
+  "id": "5",
+  "subject": "Extend frappe_integration/pinelab_connector.py with new payment methods",
+  "description": "Add methods for the new Plural API payment modes: initiate_netbanking, initiate_wallet, initiate_cc_emi, initiate_cardless_emi, initiate_bnpl, create_payment_link, get_payment_link_status, get_emi_plans, get_payment_status.",
+  "activeForm": "Updating connector with new methods",
+  "status": "pending",
+  "blocks": [],
+  "blockedBy": []
+}

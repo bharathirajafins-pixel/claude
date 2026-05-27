@@ -1,0 +1,1 @@
+- [Stay strictly inside the asked scope](feedback_minimal_scope.md) — no helpers/rewrites/architecture changes when the user asks for a small additive change

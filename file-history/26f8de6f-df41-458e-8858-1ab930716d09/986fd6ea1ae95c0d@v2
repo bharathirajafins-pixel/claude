@@ -1,0 +1,82 @@
+[Home](../README.md) > [Overview](./overview.md)
+
+# pinelabs_fin — Simple Overview
+
+## What this app does
+
+It connects ERPNext to Pine Labs payments. When a customer needs to pay an invoice, the cashier clicks one button and either:
+
+- the **physical Pine Labs terminal** wakes up so the customer can tap a card / scan UPI, or
+- a **payment link** is sent to the customer's phone and email so they can pay online.
+
+When the payment succeeds, the app **automatically creates the Payment Entry** in ERPNext. The invoice flips to Paid. The cashier doesn't open the Pine Labs dashboard, doesn't copy-paste references, doesn't manually reconcile anything.
+
+---
+
+## Why use it
+
+Without this app, a typical Pine Labs + ERPNext workflow looks like:
+
+1. Cashier reads the invoice number.
+2. Cashier punches the amount on the Pine Labs terminal (or creates a link in the Pine Labs dashboard).
+3. Customer pays.
+4. Cashier returns to ERPNext, opens the invoice, manually creates a Payment Entry, types the reference number from the terminal receipt.
+5. At month-end, finance reconciles the Pine Labs settlement report against ERPNext by hand.
+
+Three of those five steps are error-prone busywork. This app removes them:
+
+| Pain point | What this app does |
+|---|---|
+| Manual amount entry on the terminal | App pushes amount + invoice ref to the terminal automatically |
+| Manual Payment Entry creation | App creates and submits the Payment Entry on success |
+| Manual SMS/email of payment link | Pine Labs delivers the link automatically when the app generates it |
+| Lost payments from missed webhooks | A 1-minute cron polls Pine Labs as a backstop — payments never get stranded |
+| Duplicate Payment Entries | Three idempotency guards make sure the same payment never produces two PEs |
+
+It's also designed to be **marketplace-clean**: zero custom fields on Sales Invoice or any ERPNext core doctype. Upgrades stay safe; uninstall is clean.
+
+---
+
+## How to use it — 2 flows
+
+### Flow 1: Customer is in front of you (Pay on Machine)
+
+1. Open the Sales Invoice in ERPNext.
+2. Click **Pay on Machine**.
+3. Pick Card or UPI.
+4. The Pine Labs terminal beeps. Customer taps card or scans UPI on the device.
+5. Done — invoice shows Paid, Payment Entry is created.
+
+Typical time: 5–10 seconds.
+
+### Flow 2: Customer is remote (Send Payment Link)
+
+1. Open the Sales Invoice in ERPNext.
+2. Click **Send Payment Link**.
+3. Pine Labs sends the link via SMS + email automatically.
+4. Customer opens the link on their phone and pays via card / UPI / net banking / wallet (whatever's enabled in your Plural dashboard).
+5. Done — invoice shows Paid, Payment Entry is created.
+
+The customer can pay any time within 24 hours (default link expiry).
+
+---
+
+## What you need to set up
+
+Just three things, once:
+
+1. **One machine entry** — your Pine Labs Cloud credentials (merchant id, security token, terminal id) in Pinelabs Settings.
+2. **Plural API credentials** — Client ID, Client Secret, and a Webhook Secret (for Send Payment Link). Get them from your Pine Labs dashboard.
+3. **One row per doctype** in Pinelabs Settings → Payable Documents — telling the app which doctypes should show the buttons (e.g. Sales Invoice).
+
+That's it. Full step-by-step in [docs/configuration.md](configuration.md).
+
+---
+
+## Where to go next
+
+- → [docs/installation.md](installation.md) — install commands
+- → [docs/configuration.md](configuration.md) — full 6-step setup
+- → [docs/terminal-payments.md](terminal-payments.md) — Pay on Machine walkthrough
+- → [docs/payment-links.md](payment-links.md) — Send Payment Link walkthrough
+- → [docs/troubleshooting.md](troubleshooting.md) — when something doesn't work

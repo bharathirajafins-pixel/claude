@@ -1,0 +1,36 @@
+rappe@ip-172-31-27-199:~/frappe-bench$ sudo nginx -t
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+frappe@ip-172-31-27-199:~/frappe-bench$ sudo systemctl reload nginx
+frappe@ip-172-31-27-199:~/frappe-bench$ bench config dns_multitenant on
+frappe@ip-172-31-27-199:~/frappe-bench$ bench setup nginx
+nginx.conf already exists and this will overwrite it. Do you want to continue? [y/N]: y
+frappe@ip-172-31-27-199:~/frappe-bench$ sudo nginx -t
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+frappe@ip-172-31-27-199:~/frappe-bench$ sudo systemctl reload nginx
+frappe@ip-172-31-27-199:~/frappe-bench$ sudo supervisorctl restart all
+frappe-bench-web:frappe-bench-node-socketio: stopped
+frappe-bench-workers:frappe-bench-frappe-schedule: stopped
+frappe-bench-redis:frappe-bench-redis-cache: stopped
+frappe-bench-redis:frappe-bench-redis-queue: stopped
+frappe-bench-workers:frappe-bench-frappe-short-worker-0: stopped
+frappe-bench-workers:frappe-bench-frappe-long-worker-0: stopped
+frappe-bench-web:frappe-bench-frappe-web: stopped
+frappe-bench-redis:frappe-bench-redis-cache: started
+frappe-bench-redis:frappe-bench-redis-queue: started
+frappe-bench-web:frappe-bench-frappe-web: started
+frappe-bench-web:frappe-bench-node-socketio: started
+frappe-bench-workers:frappe-bench-frappe-schedule: started
+frappe-bench-workers:frappe-bench-frappe-short-worker-0: started
+frappe-bench-workers:frappe-bench-frappe-long-worker-0: started
+frappe@ip-172-31-27-199:~/frappe-bench$ curl -I http://uat.13.239.246.15.nip.io
+HTTP/1.1 500 Internal Server Error
+Server: nginx/1.28.3 (Ubuntu)
+Date: Sat, 23 May 2026 04:47:19 GMT
+Content-Type: text/html
+Content-Length: 141
+Connection: keep-alive
+
+frappe@ip-172-31-27-199:~/frappe-bench$ 
+

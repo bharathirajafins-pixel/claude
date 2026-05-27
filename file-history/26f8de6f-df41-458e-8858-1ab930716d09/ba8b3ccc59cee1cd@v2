@@ -1,0 +1,178 @@
+[Home](../README.md) > [Payment Links](./payment-links.md)
+
+# Payment Links — Send Payment Link
+
+The "Send Payment Link" flow generates a Plural hosted checkout link and asks Pine Labs to deliver it to the customer via SMS + email. There is no per-method dialog; every click produces an "all methods" link covering whatever the Plural dashboard has enabled (Card, UPI, Net Banking, Wallet).
+
+## End-to-end flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Cashier
+    participant Frappe as Frappe App
+    participant API as api/plural.py
+    participant Plural as Plural API
+    actor Customer
+    participant Bank as Bank/UPI/Wallet
+
+    Cashier->>Frappe: Click "Send Payment Link" on Sales Invoice
+    Frappe->>API: initiate_payment_link(reference_doctype, reference_name, flow='all_methods')
+    API->>API: Create Pinelabs Transaction (INITIATED)
+    API->>API: Resolve customer email + mobile via Customer Contact Field Mapping
+    API->>Plural: OAuth: POST /api/pay/v1/access-token
+    Plural-->>API: bearer token (cached 3500 s)
+    API->>Plural: POST /api/pay/v1/payment-links {amount, ref, customer, expiry}
+    Plural-->>API: 200 + payment_link_id + hosted_url
+    API->>API: Pinelabs Transaction → PENDING
+    API-->>Frappe: success + payment_link_url
+    Frappe-->>Cashier: Toast: "Payment Link Generated" + URL
+
+    Note over Plural,Customer: Plural sends SMS + email to customer automatically.<br/>Frappe does NOT need any SMS/email code.
+
+    Customer->>Plural: Open hosted checkout, pick method
+    Customer->>Bank: Pay via card / UPI / NB / wallet
+    Bank-->>Plural: Settlement
+    Plural->>API: Webhook POST /api/method/pinelabs_fin.api.webhook.handle_webhook
+    API->>API: Verify X-Verify HMAC against raw body
+    API->>API: Pinelabs Transaction → SUCCESS, create Payment Entry
+    API-->>Plural: HTTP 200
+```
+
+## When the button appears
+
+`public/js/pinelabs_buttons.js` renders **Send Payment Link** when all four gating axes pass — identical to "Pay on Machine" — but with `enable_send_payment_link` instead of `enable_pay_on_machine`. See [docs/terminal-payments.md](terminal-payments.md#when-the-button-appears).
+
+> **📝 Note:** No per-method dialog. Every click generates one link covering every method enabled in your Plural dashboard.
+
+## What Pine Labs delivers automatically
+
+Plural delivers the link to the customer via **SMS and email** as soon as the link is created. The merchant doesn't need to wire up SMS or email templates — that lives on the Pine Labs side.
+
+The customer-facing message contains:
+
+- Merchant name
+- Amount due
+- Hosted checkout URL (e.g. `https://uat-checkout.plural.in/pay/xxx`)
+- Expiry timestamp (default 1440 minutes = 24 h; configurable per [docs/configuration.md](configuration.md))
+
+## Webhook lifecycle after the customer pays
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Customer
+    participant Plural
+    participant Frappe
+    participant Webhook as api/webhook.py
+    participant TX as api/transaction.py
+
+    Customer->>Plural: Complete checkout
+    Plural->>Frappe: POST /api/method/pinelabs_fin.api.webhook.handle_webhook
+    Note over Plural,Frappe: Header: X-Verify = HMAC-SHA256(raw_body, webhook_secret)
+    Frappe->>Webhook: handle_webhook(request)
+    Webhook->>Webhook: Validate X-Verify (constant-time compare)
+    alt missing / invalid X-Verify
+        Webhook-->>Plural: 401 Unauthorized
+    end
+    Webhook->>Webhook: Look up Pinelabs Transaction by order_id → payment_id → name
+    alt not found
+        Webhook-->>Plural: 404 Not Found
+    end
+    Webhook->>TX: classify event → mark_success / mark_failed
+    TX->>TX: Lock transaction row (SELECT FOR UPDATE)
+    TX->>TX: Bail if already SUCCESS/FAILED/CANCELLED (idempotent)
+    TX->>TX: Bail if PE with same reference_no exists
+    TX->>TX: Build PE via get_payment_entry, submit
+    TX-->>Webhook: ok
+    Webhook-->>Plural: 200 OK
+```
+
+> **⚠️ Warning:** Pine Labs retries the webhook (typically 3 attempts) on any non-200 response. The handler is **idempotent** — a replayed webhook that finds the transaction already in SUCCESS returns 200 with no second Payment Entry. Don't try to "fix" retry by returning 500.
+
+## Payment Entry automation
+
+Identical to the terminal flow — see [docs/terminal-payments.md](terminal-payments.md#payment-entry-creation). The same `transaction.py` helper is the only path that creates Payment Entries, so terminal-success / webhook-success / cron-success all funnel through the same idempotency guards.
+
+## Fallback: the 1-minute reconcile cron
+
+If a webhook never arrives — common when:
+
+- ERPNext is behind a firewall without a public URL
+- Plural's webhook URL is misconfigured in their dashboard
+- A transient network issue ate the request and Pine Labs already burned its retries
+
+…the per-minute cron job `pinelabs_fin.api.plural.reconcile_pending_plural_payments` polls Plural's status endpoint (`GET /api/pay/v1/payment-links/merchant/{merchant_ref}`) for every PENDING Plural transaction. When Plural reports `PROCESSED`, the cron path routes through the same `mark_success` helper and creates the Payment Entry.
+
+> **✅ Tip:** You can also click **Refresh Status** on any individual Pinelabs Transaction record in the desk — that calls the same endpoint on demand. Useful for admin investigation.
+
+Full cron details: [docs/scheduler.md](scheduler.md).
+
+## Customer contact resolution
+
+Plural requires customer `email_id` and `mobile_number` to deliver the link. The app resolves them in this priority order, evaluated in `pinelabs_fin/api/customer_contact.py`:
+
+1. **Per-doctype Customer Contact Field Mapping** (Pinelabs Settings → Payable Documents row). Two modes per channel:
+   - **Direct Field** — read a named field on the source doc.
+   - **Linked DocType** — follow a Link/Dynamic Link field on the source doc to a target doctype, then read a named field there.
+2. **Well-known direct fields** on the source doc:
+   - Mobile: `contact_mobile`, `mobile_no`, `phone`
+   - Email: `contact_email`, `email_id`, `email`
+3. **Default Contact** for the customer (via the `Contact` doctype).
+
+If all three priorities yield empty for both channels, the API call returns a clear error with a resolver trace showing which mapping was tried, which raw values were read, and where the gap is.
+
+### Recommended mappings
+
+For **Sales Invoice**:
+
+```
+Mobile — Fetch From: Linked DocType
+  Link Field:        contact_person
+  Linked DocType:    Contact
+  Field in Linked:   mobile_no
+
+Email  — Fetch From: Linked DocType
+  Link Field:        contact_person
+  Linked DocType:    Contact
+  Field in Linked:   email_id
+```
+
+Or, if you prefer customer-level fallback:
+
+```
+Mobile — Fetch From: Linked DocType
+  Link Field:        customer
+  Linked DocType:    Customer
+  Field in Linked:   mobile_no
+```
+
+The Settings form provides cascading autocompletes — pick a Linked DocType and only fields of compatible type appear in the Field in Linked dropdown.
+
+## What the cashier sees
+
+1. Open submitted Sales Invoice with outstanding > 0.
+2. Click **Send Payment Link**.
+3. (No dialog.) Spinner: "Generating payment link..."
+4. Modal: "Payment Link Generated", showing the URL with a copy link.
+5. Toast: "Pine Labs has sent the link to the customer via SMS/Email."
+6. Pinelabs Transaction is created, status PENDING.
+7. Customer pays at their convenience (up to 24 h).
+8. Webhook arrives → Pinelabs Transaction → SUCCESS → Payment Entry created.
+9. The Pinelabs Transaction form auto-refreshes via realtime. The Sales Invoice does *not* auto-refresh — reload, or wait for the cron.
+
+## Error handling
+
+| What happened | What you see | What the app does |
+|---|---|---|
+| Customer has no email or mobile | Error: "Customer email or mobile is required to send a payment link." + resolver trace | No transaction created. Fix the Customer Contact Field Mapping. |
+| Plural OAuth fails (bad creds) | Error: "You are not authenticated" | Transaction = FAILED. Verify `plural_client_id` / `plural_client_secret`. |
+| Webhook never arrives | Transaction stays PENDING > 1 min | Reconcile cron pulls status; finalizes if Plural reports PROCESSED. |
+| Customer abandons the link | Transaction stays PENDING until link expiry | After `payment_link_expiry_minutes` Plural marks the link expired; cron flips status to FAILED. |
+| Multiple browser tabs trigger same link | Different transactions, but PE idempotency prevents duplicates | Only one PE per `payment_id`. |
+
+## Next steps
+
+- → [docs/webhooks.md](webhooks.md) — webhook validation deep-dive
+- → [docs/quick-netbanking.md](quick-netbanking.md) — direct bank redirect variant
+- → [docs/transaction-lifecycle.md](transaction-lifecycle.md) — state machine details

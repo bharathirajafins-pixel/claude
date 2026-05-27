@@ -1,0 +1,154 @@
+# Pinelabs ERPNext Integration Guide
+
+This guide maps the simulator to your ERPNext/Frappe doctypes:
+
+- `Pinelabs Settings`
+- `Pinelabs Machine Config`
+- `Pinelabs API Endpoint`
+
+The simulator should handle only:
+
+- `CARD`
+- `UPI`
+
+Do not send `CASH` payments to the Pinelabs simulator. Cash should stay inside ERPNext only.
+
+## 1. Start the simulator
+
+```bash
+cd /home/finstein-emp/pinelab/pinelab_simulator/server
+python3 app.py
+```
+
+Optional UI:
+
+```bash
+cd /home/finstein-emp/pinelab/pinelab_simulator/ui
+python3 -m http.server 8080
+```
+
+Open:
+
+- `http://127.0.0.1:8080`
+
+## 2. Fill `Pinelabs Machine Config`
+
+Use these values:
+
+- Machine Name: `Local Simulator Machine`
+- Merchant ID: `MID20241001`
+- Client ID: `37639`
+- Security Token: `SIM_TOKEN_DEMO`
+- Store ID: `1221255000`
+- Device Number: `TID00700007`
+- Enabled: checked
+
+Warehouse and description can be anything you want.
+
+## 3. Fill `Pinelabs API Endpoint`
+
+Use these values:
+
+- Endpoint Name: `Local Simulator`
+- Base API URL: `http://127.0.0.1:5000`
+- Upload Transaction Endpoint: `/API/CloudBasedIntegration/V1/UploadBilledTransaction`
+- Get Status Endpoint: `/API/CloudBasedIntegration/V1/GetCloudBasedTxnStatus`
+- Cancel Transaction Endpoint: `/API/CloudBasedIntegration/V1/CancelTransaction`
+- Is Active: checked
+
+## 4. Fill `Pinelabs Settings`
+
+- Enable Pinelabs integration: checked
+- Add one machine row using the values from `Pinelabs Machine Config`
+- Add one API endpoint row using the values from `Pinelabs API Endpoint`
+- Only one API endpoint should be active
+
+## 5. Dynamic simulator responses
+
+The simulator supports dynamic behavior:
+
+### Manual mode
+
+Set in the UI or `POST /api/config`:
+
+- `success`
+- `declined`
+- `timeout`
+
+This forces every `CARD` or `UPI` payment to return that result.
+
+### Card rules mode
+
+Use test cards:
+
+- `4111111111110001` → Approved
+- `4111111111110002` → Declined
+- `4111111111110003` → Timeout
+- `4111111111110004` → Declined (`05`)
+- `4111111111110005` → Declined (`14`)
+- `4111111111110006` → Declined (`61`)
+
+### UPI rules mode
+
+Use test VPAs:
+
+- `success@okaxis` → Approved
+- `success@upi` → Approved
+- `fail@upi` → Declined
+- `timeout@upi` → Timeout
+
+## 6. Important payment-mode rule
+
+Your application has:
+
+- `Cash`
+- `UPI`
+- `Card`
+
+Only `UPI` and `Card` should call Pine Labs.
+
+The simulator now rejects `CASH` on the machine-payment API.
+
+## 7. Useful simulator endpoints
+
+- `GET /api/status`
+- `GET /api/ui-state`
+- `GET /api/transactions`
+- `GET /api/pay/v1/emi-plans` - EMI plan lookup
+- `POST /api/config`
+- `POST /api/reset`
+
+## 8. Pay by Link (Plural API) Integration
+
+The simulator supports the Pine Labs Plural V2 API for Pay by Link flows. This is a REST-based integration distinct from the machine-based Cloud flow.
+
+### Configuration
+
+Use these credentials in your ERPNext configuration:
+
+- **Client ID**: `SIM_CLIENT_ID_DEMO`
+- **Client Secret**: `SIM_CLIENT_SECRET_DEMO`
+- **Webhook Secret**: `SIM_WEBHOOK_SECRET_DEMO`
+- **Token Endpoint**: `http://127.0.0.1:5000/api/auth/v1/token`
+- **Create Link Endpoint**: `http://127.0.0.1:5000/api/pay/v1/payment-links`
+
+### Integration Flow
+
+1. **Authentication**: Call the Token Endpoint with `grant_type=client_credentials`. Use the returned `access_token` as a Bearer token.
+2. **Creation**: `POST` to the Create Link Endpoint. The simulator returns a `payment_link_url`.
+3. **Simulation**: Open the `payment_link_url` in your browser. This is the simulator's "Customer View" where you can pick a payment method and click **Approve** or **Decline**.
+4. **Webhooks**: Once resolved, the simulator sends a signed HMAC-SHA256 payload to your configured webhook URL.
+
+### Webhook Verification
+
+- **Header**: `x-verify` (contains the hex signature)
+- **Secret**: `SIM_WEBHOOK_SECRET_DEMO`
+- **Algorithm**: HMAC-SHA256 of the raw JSON body.
+
+## 9. Quick check
+
+You can verify all current config values (including Plural endpoints) directly from:
+
+- `GET http://127.0.0.1:5000/api/integration-config`
+
+That endpoint returns a consolidated view of machine IDs and API endpoints for easy copy-pasting into ERPNext.

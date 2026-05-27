@@ -1,0 +1,145 @@
+[Home](../README.md) > [Marketplace Readiness](./marketplace-readiness.md)
+
+# Marketplace Readiness
+
+This page documents the marketplace-compliance posture of `pinelabs_fin`. Use it during the Frappe Marketplace submission review and as a self-audit before publishing each release.
+
+## Zero core doctype modification — proof
+
+The hard rule: this app must not add a single custom field to any ERPNext core doctype that carries transactional data.
+
+| Core doctype | Fields added | Notes |
+|---|---|---|
+| Sales Invoice | **0** | All payment metadata in Pinelabs Transaction; link via Dynamic Link |
+| POS Invoice | **0** | Same |
+| Payment Entry | **0** | Same. `reference_no` is a stock ERPNext field, not added by this app |
+| Customer | **0** | Customer Contact Field Mapping reads existing fields; doesn't add any |
+| Contact | **0** | Same |
+| Mode of Payment | **4** (see below) | Mode of Payment is a configuration doctype, not transactional |
+
+The four fields on Mode of Payment:
+
+| Field | Type | Purpose |
+|---|---|---|
+| `pinelabs_enabled` | Check | Marks this Mode as PineLabs-eligible |
+| `pinelabs_flow_type` | Select | Terminal / Plural / Both |
+| `pinelabs_terminal_code` | Int | The Pine Labs API code for this Mode (1=Card, 11=UPI) |
+| `pinelabs_plural_method` | Data | The Plural API method string (CARD/UPI/NB/WALLET) |
+
+These are installed by [pinelabs_fin/patches/install_pinelabs_modes.py](../pinelabs_fin/patches/install_pinelabs_modes.py). They are read by `pinelabs_buttons.js` (to filter the Pay-on-Machine dialog) and `terminal.py` (to send the right code upstream). They are not read or written by any ERPNext core code.
+
+> **📝 Note:** During marketplace review, point reviewers to this section + the install patch. The 4 fields are the entire "field-touch surface" of this app.
+
+## Idempotency guarantees
+
+Three independent guards prevent duplicate Payment Entries. All three must be evaluated before any PE creation.
+
+1. **Status lock** — every status mutation in `transaction.py` takes `SELECT ... FOR UPDATE` on the transaction row. Terminal states (SUCCESS/FAILED/CANCELLED) reject all further finalize attempts.
+2. **PE link check** — if `transaction.payment_entry` is already populated, that PE is returned.
+3. **PE reference check** — if a Payment Entry with `reference_no = transaction.payment_id` exists in `tabPayment Entry`, that PE is returned.
+
+The order is fixed. Any of the three paths that creates a PE (terminal-success, webhook PAID, cron status refresh) hits all three guards in order. A webhook replay, a cron-triggered re-finalize, and a foreground poll racing the webhook all converge on the same single Payment Entry.
+
+## Scheduler dependency declaration
+
+`hooks.py` declares two scheduler jobs under `scheduler_events.cron` (`* * * * *`):
+
+- `pinelabs_fin.api.terminal.reconcile_pending_terminal_payments`
+- `pinelabs_fin.api.plural.reconcile_pending_plural_payments`
+
+The app **requires** the Frappe scheduler to be enabled for full reliability. Without it, missed webhooks strand transactions in PENDING.
+
+> **⚠️ Warning:** Marketplace reviewers should note that this dependency is documented in [docs/installation.md](installation.md#enable-the-scheduler) and the README. Sites that disable the scheduler should expect manual reconciliation via the per-record **Refresh Status** button.
+
+## ERPNext version compatibility
+
+| ERPNext | Status | Notes |
+|---|---|---|
+| 14.x | ❌ Not supported | `get_payment_entry` signature differs |
+| 15.x | ✅ Supported | Reference platform; CI runs against this |
+| 16.x (when released) | ⚠️ Untested | Likely needs minor work on doctype JSON schema |
+
+App declares Python `>= 3.10` (`pyproject.toml`). Tested on Python 3.11 (Frappe v15 default).
+
+## Known limitations
+
+1. **No refund flow.** Refunds must be processed via the standard Pine Labs portal or a manual Journal Entry in ERPNext. Planned for a future release.
+2. **No multi-currency.** All amounts assumed INR. The Plural API endpoint accepts only INR in current Pine Labs production.
+3. **No BNPL / Cardless EMI.** Plural supports it in their dashboard but this app's UI doesn't expose the selector.
+4. **Quick Net Banking is back-end only.** The seamless API path exists but no Frappe UI ships with this release.
+5. **Test suite has 6 known failures.** Root cause: fixtures that don't survive `frappe.db.rollback()`. Fix pattern is already used in `TestRouting`. See [docs/developer-guide.md](developer-guide.md#testing-strategy).
+6. **PE direct creation supports 3 doctypes.** Sales Invoice, POS Invoice, Payment Request. Other doctypes must use the `finalize_via_payment_entry = 0` mapped-status path.
+7. **`required_apps`** in `hooks.py` is currently commented out. Should be uncommented to declare ERPNext as a hard dependency before publishing.
+8. **App metadata is placeholder.** `app_publisher = "pine"`, `app_description = "pine"` — replace with real values before submission.
+
+## Upgrade path
+
+Migrations between versions of this app are handled by `pinelabs_fin/patches/*` and listed in `pinelabs_fin/patches.txt`. Each patch runs exactly once per site; re-running `bench migrate` is idempotent.
+
+When publishing a new version:
+
+1. Add a patch under `pinelabs_fin/patches/` if you've changed doctype schemas or migrated data.
+2. Append the patch entry to `patches.txt` (Frappe runs them in order).
+3. Bump the version in `pinelabs_fin/__init__.py`.
+4. Tag the release and submit to marketplace.
+
+## Data migration notes
+
+Existing installations using older log doctypes (pre-Phase 1) need to migrate:
+
+- `migrate_machine_warehouse_to_mapping.py` — converts the old `Machine Config.warehouse` value into `Pinelabs Machine Mapping` rows.
+- `redesign_plural_settings_fields.py` — migrates `tabSingles` rows when Plural Settings fields were renamed/removed.
+
+Both run automatically on `bench migrate`. No manual steps required.
+
+## Uninstall procedure
+
+```bash
+bench --site <site> uninstall-app pinelabs_fin
+```
+
+Frappe removes:
+
+- All `Pinelabs *` doctypes and their data.
+- The 4 custom fields on Mode of Payment.
+
+Frappe does **not** remove:
+
+- The 4 seeded `PineLabs - *` Mode of Payment records (data, not schema).
+- Any Payment Entry records created by this app — they're standard ERPNext PEs and remain.
+
+Drop the seeded Modes by hand if desired:
+
+```sql
+DELETE FROM `tabMode of Payment` WHERE name IN
+  ('PineLabs - Card', 'PineLabs - UPI', 'PineLabs - NetBanking', 'PineLabs - Wallet');
+```
+
+> **⚠️ Warning:** Don't drop the Modes if any existing Payment Entries reference them — ERPNext will flag those PEs as orphaned. Soft-disable instead (`enabled = 0`).
+
+## Compliance summary
+
+| Check | Status |
+|---|---|
+| Zero modifications to core transactional doctypes | ✅ |
+| Only 4 fields on Mode of Payment, all in own section | ✅ |
+| Idempotent payment processing | ✅ — three guards |
+| Webhook signature validation (HMAC-SHA256, raw body) | ✅ |
+| Fail-closed on missing webhook secret | ✅ |
+| Secrets stored encrypted via Frappe `Password` type | ✅ |
+| OAuth tokens not logged in plaintext | ✅ |
+| Scheduler dependency declared in docs | ✅ |
+| App metadata populated (publisher, description, email) | ❌ — placeholder |
+| `required_apps = ["erpnext"]` declared | ❌ — commented out |
+| All tests passing | ❌ — 6 known failures |
+| Test suite covers state machine, idempotency, routing | ✅ |
+| Frappe `migrate` is idempotent | ✅ |
+| Uninstall is clean (no orphaned schema) | ✅ |
+
+The three ❌ items are tracked in [MARKETPLACE_PLAN.md](../MARKETPLACE_PLAN.md). Estimated effort: ~half a day.
+
+## Next steps
+
+- → [docs/security.md](security.md) — security posture deep-dive
+- → [docs/developer-guide.md](developer-guide.md) — internals reviewers may want to see
+- → Repository root [MARKETPLACE_PLAN.md](../MARKETPLACE_PLAN.md) — the open-items checklist

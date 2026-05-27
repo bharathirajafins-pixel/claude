@@ -1,0 +1,553 @@
+/**
+ * API Service Layer
+ * Calls fin_pos Frappe backend (ERPNext).
+ * All methods use frappe.call() to hit whitelisted Python API endpoints.
+ */
+const ApiService = {
+
+  _extractErrorMessage(err) {
+    if (!err) return '';
+
+    const parseServerMessages = (value) => {
+      if (!value) return '';
+      try {
+        const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+        if (!Array.isArray(parsed) || !parsed.length) return '';
+        const first = parsed[0];
+        if (typeof first === 'string') {
+          try {
+            const nested = JSON.parse(first);
+            return nested.message || first;
+          } catch (e) {
+            return first;
+          }
+        }
+        return first.message || '';
+      } catch (e) {
+        return '';
+      }
+    };
+
+    const responseJSON = err.responseJSON || err.xhr?.responseJSON || null;
+    const candidate =
+      parseServerMessages(err._server_messages)
+      || parseServerMessages(responseJSON?._server_messages)
+      || responseJSON?.exception
+      || responseJSON?._error_message
+      || responseJSON?.message
+      || err.message
+      || err.exc
+      || err.statusText;
+
+    if (!candidate) return '';
+
+    return String(candidate)
+      .replace(/^Error:\s*/i, '')
+      .replace(/<[^>]+>/g, '')
+      .trim();
+  },
+
+  _isOffline() {
+    return typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+  },
+
+  /**
+   * Show error toast - central place for user-visible errors
+   */
+  _showErrorToast(message) {
+    if (typeof Toast !== 'undefined' && Toast.show) {
+      Toast.show(message, 'error', 5000);
+    }
+  },
+
+  /**
+   * Centralized API wrapper with offline detection, retry on timeout.
+   * Use this for new API calls - wraps _frappeCall with retry logic.
+   */
+  async call(method, args = {}) {
+    const self = this;
+    const isOfflineMode = this._isOffline();
+
+    if (isOfflineMode) {
+      try {
+        return await self._frappeCall(method, args);
+      } catch (err) {
+        const msg = err.message || 'Request failed while offline';
+        self._showErrorToast(msg);
+        throw err;
+      }
+    }
+
+    let lastError = null;
+    let retryCount = 0;
+    const MAX_RETRIES = 1;
+
+    while (retryCount <= MAX_RETRIES) {
+      try {
+        return await self._frappeCall(method, args);
+      } catch (err) {
+        lastError = err;
+        const isTimeout = err && (
+          err.status === 0 ||
+          err.status === 408 ||
+          err.status === 503 ||
+          err.status === 504 ||
+          err.message?.toLowerCase().includes('timeout') ||
+          err.message?.toLowerCase().includes('network')
+        );
+
+        if (isTimeout && retryCount < MAX_RETRIES) {
+          retryCount++;
+          continue;
+        }
+
+        const msg = self._extractErrorMessage(err) || 'Request failed';
+        self._showErrorToast(msg);
+        throw err;
+      }
+    }
+    throw lastError;
+  },
+
+  /**
+   * Call a whitelisted Frappe method.
+   * Uses frappe.call if available (inside Frappe desk), otherwise fetch.
+   */
+  async _frappeCall(method, args = {}) {
+    if (typeof frappe !== 'undefined' && frappe.call) {
+      return new Promise((resolve, reject) => {
+        frappe.call({
+          method: method,
+          args: args,
+          async: true,
+          freeze: false,
+          callback: function (r) {
+            if (r && r.message !== undefined) {
+              resolve(r.message);
+            } else {
+              resolve(r);
+            }
+          },
+          error: (err) => {
+            const message = this._extractErrorMessage(err) || 'Request failed.';
+            const wrapped = new Error(message);
+            wrapped.cause = err;
+            reject(wrapped);
+          }
+        });
+      });
+    }
+    // Fallback: fetch
+    const response = await fetch('/api/method/' + method, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Frappe-CSRF-Token': window.frappe?.csrf_token || ''
+      },
+      body: JSON.stringify(args)
+    });
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}));
+      throw new Error(this._extractErrorMessage(err) || `API error: ${response.status}`);
+    }
+    const data = await response.json();
+    return data.message;
+  },
+
+  // ========================================================================
+  //  AUTH & STARTUP
+  // ========================================================================
+
+  async getStartupContext() {
+    return this._frappeCall('fin_pos.api.auth.get_startup_context');
+  },
+
+  async getCurrentPosContext() {
+    return this._frappeCall('fin_pos.api.pos_context.get_current_pos_context');
+  },
+
+  async getCurrentUser() {
+    const ctx = await this._frappeCall('fin_pos.api.auth.get_startup_context');
+    return ctx.user;
+  },
+
+  async getBrandingContext() {
+    return this._frappeCall('fin_pos.api.auth.get_branding_context');
+  },
+
+  async updateCompanyLogo(companyLogo) {
+    return this._frappeCall('fin_pos.api.auth.update_company_logo', {
+      company_logo: companyLogo
+    });
+  },
+
+  // ========================================================================
+  //  NOTIFICATIONS
+  // ========================================================================
+
+  async getPosNotifications(limit = 20) {
+    return this._frappeCall('fin_pos.api.notifications.get_pos_notifications', {
+      limit_page_length: limit
+    });
+  },
+
+  async markPosNotificationsRead() {
+    return this._frappeCall('fin_pos.api.notifications.mark_pos_notifications_read');
+  },
+
+  // ========================================================================
+  //  ITEMS
+  // ========================================================================
+
+  async searchItems(query, priceList, warehouse, limit) {
+    return this._frappeCall('fin_pos.api.items.search_items', {
+      query,
+      price_list: priceList,
+      warehouse,
+      limit,
+    });
+  },
+
+  async getItemByBarcode(barcode) {
+    return this._frappeCall('fin_pos.api.items.get_item_by_barcode', { barcode });
+  },
+
+  async getItem(itemId) {
+    return this._frappeCall('frappe.client.get', { doctype: 'Item', name: itemId });
+  },
+
+  async validateItemForCart(itemCode, warehouse) {
+    return this._frappeCall('fin_pos.api.items.validate_item_for_cart', {
+      item_code: itemCode,
+      warehouse,
+    });
+  },
+
+  async getItemStockSnapshot(itemCode, warehouse) {
+    return this._frappeCall('fin_pos.api.items.get_item_stock_snapshot', {
+      item_code: itemCode,
+      warehouse,
+    });
+  },
+
+  async getItemPricing(itemCode, price, qty, priceList) {
+    return this._frappeCall('fin_pos.api.items.get_item_pricing', {
+      item_code: itemCode,
+      price,
+      qty,
+      price_list: priceList,
+    });
+  },
+
+  async getTransactionPricingRules() {
+    return this._frappeCall('fin_pos.api.items.get_transaction_pricing_rules');
+  },
+
+  async getSalesmen(posProfile) {
+    return this._frappeCall('fin_pos.api.items.get_salesmen', {
+      pos_profile: posProfile,
+    });
+  },
+
+  async getProfileStock(query = '', limit = 100, showZero = 0) {
+    return this._frappeCall('fin_pos.api.items.get_profile_stock', {
+      query,
+      limit,
+      show_zero: showZero,
+    });
+  },
+
+  // ========================================================================
+  //  CUSTOMERS
+  // ========================================================================
+
+  async searchCustomers(query) {
+    return this._frappeCall('fin_pos.api.customers.search_customers', { query });
+  },
+
+  async createCustomer(data) {
+    return this._frappeCall('fin_pos.api.customers.create_customer', data);
+  },
+
+  async getCustomerCreditBalance(customer) {
+    return this._frappeCall('fin_pos.api.customers.get_customer_credit_balance', { customer });
+  },
+
+  async createCustomerCreditTopup(data) {
+    return this._frappeCall('fin_pos.api.customers.create_customer_credit_topup', data);
+  },
+
+  async getCustomerCreditEntries(filters = {}) {
+    return this._frappeCall('fin_pos.api.customers.list_customer_credit_entries', filters);
+  },
+
+  // ========================================================================
+  //  CURRENCY
+  // ========================================================================
+
+  async getPosCurrencies() {
+    return this._frappeCall('fin_pos.api.currency.get_pos_currencies');
+  },
+
+  async getExchangeRate(fromCurrency, toCurrency, transactionDate) {
+    return this._frappeCall('fin_pos.api.currency.get_exchange_rate', {
+      from_currency: fromCurrency,
+      to_currency: toCurrency,
+      transaction_date: transactionDate,
+    });
+  },
+
+  // ========================================================================
+  //  LOYALTY PROGRAM
+  // ========================================================================
+
+  async getCustomerLoyalty(customer) {
+    return this._frappeCall('fin_pos.api.loyalty.get_customer_loyalty', { customer });
+  },
+
+  async enrollCustomer(customer, loyaltyProgram) {
+    return this._frappeCall('fin_pos.api.loyalty.enroll_customer', {
+      customer,
+      loyalty_program: loyaltyProgram,
+    });
+  },
+
+  async getAvailableLoyaltyPrograms(company) {
+    return this._frappeCall('fin_pos.api.loyalty.get_available_loyalty_programs', { company });
+  },
+
+  async calculateRedemption(customer, loyaltyProgram, pointsToRedeem) {
+    return this._frappeCall('fin_pos.api.loyalty.calculate_redemption', {
+      customer,
+      loyalty_program: loyaltyProgram,
+      points_to_redeem: pointsToRedeem,
+    });
+  },
+
+  // ========================================================================
+  //  CART & PRICING
+  // ========================================================================
+
+  async recalculateCart(cartData) {
+    return this._frappeCall('fin_pos.api.invoice.recalculate_cart', cartData);
+  },
+
+  // ========================================================================
+  //  SALES INVOICE
+  // ========================================================================
+
+  async createInvoice(invoiceData) {
+    return this._frappeCall('fin_pos.api.invoice.create_invoice', invoiceData);
+  },
+
+  async updateDraftInvoice(invoiceName, invoiceData) {
+    return this._frappeCall('fin_pos.api.invoice.update_draft_invoice', {
+      invoice_name: invoiceName,
+      ...invoiceData,
+    });
+  },
+
+  async submitInvoice(invoiceName) {
+    return this._frappeCall('fin_pos.api.invoice.submit_invoice', { invoice_name: invoiceName });
+  },
+
+  async cancelDraftInvoice(invoiceName) {
+    return this._frappeCall('fin_pos.api.invoice.cancel_draft_invoice', { invoice_name: invoiceName });
+  },
+
+  // ========================================================================
+  //  BILLING HISTORY
+  // ========================================================================
+
+  async getBillingHistory(filters = {}) {
+    return this._frappeCall('fin_pos.api.invoice.get_billing_history', filters);
+  },
+
+  async getBillingSummary() {
+    return this._frappeCall('fin_pos.api.invoice.get_billing_history', { summary_only: true });
+  },
+
+  async getInvoiceDetail(invoiceId) {
+    return this._frappeCall('fin_pos.api.invoice.get_invoice_detail', { invoice_name: invoiceId });
+  },
+
+  async getReturnableInvoices(filters = {}) {
+    return this._frappeCall('fin_pos.api.invoice.get_returnable_invoices', filters);
+  },
+
+  async getReturnInvoicePreview(invoiceId) {
+    return this._frappeCall('fin_pos.api.invoice.get_return_invoice_preview', { invoice_name: invoiceId });
+  },
+
+  async createReturnInvoice(data) {
+    return this._frappeCall('fin_pos.api.invoice.create_return_invoice', data);
+  },
+
+  // ========================================================================
+  //  PETTY EXPENSE
+  // ========================================================================
+
+  async getPettyExpenses(filters = {}) {
+    return this._frappeCall('fin_pos.api.expense.list_entries', filters);
+  },
+
+  async createPettyExpense(data) {
+    return this._frappeCall('fin_pos.api.expense.create_entry', data);
+  },
+
+  async updatePettyExpense(entryId, data) {
+    return this._frappeCall('fin_pos.api.expense.update_entry', { entry_id: entryId, ...data });
+  },
+
+  async getPettyExpense(entryId) {
+    return this._frappeCall('fin_pos.api.expense.get_entry', { entry_id: entryId });
+  },
+
+  async getExpenseCategories() {
+    return this._frappeCall('fin_pos.api.expense.list_entries', { categories_only: true });
+  },
+
+  // ========================================================================
+  //  CASH DEPOSIT
+  // ========================================================================
+
+  async getCashDeposits(filters = {}) {
+    return this._frappeCall('fin_pos.api.cash.list_deposits', filters);
+  },
+
+  async createCashDeposit(data) {
+    return this._frappeCall('fin_pos.api.cash.create_deposit', data);
+  },
+
+  async getDeposit(entryId) {
+    return this._frappeCall('fin_pos.api.cash.get_deposit', { entry_id: entryId });
+  },
+
+  async getBankAccounts(company) {
+    return this._frappeCall('fin_pos.api.cash.get_bank_accounts', { company });
+  },
+
+  // ========================================================================
+  //  CASH WITHDRAWAL
+  // ========================================================================
+
+  async getCashWithdrawals(filters = {}) {
+    return this._frappeCall('fin_pos.api.cash.list_withdrawals', filters);
+  },
+
+  async createCashWithdrawal(data) {
+    return this._frappeCall('fin_pos.api.cash.create_withdrawal', data);
+  },
+
+  async getWithdrawal(entryId) {
+    return this._frappeCall('fin_pos.api.cash.get_withdrawal', { entry_id: entryId });
+  },
+
+  // ========================================================================
+  //  SHIFT MANAGEMENT
+  // ========================================================================
+
+  async getOpenShiftDefaults() {
+    return this._frappeCall('fin_pos.api.shift.get_open_shift_defaults');
+  },
+
+  async openShift(data) {
+    return this._frappeCall('fin_pos.api.shift.open_shift', data);
+  },
+
+  async getActiveShift() {
+    return this._frappeCall('fin_pos.api.shift.get_active_shift');
+  },
+
+  async getShiftStatus() {
+    return this.getActiveShift();
+  },
+
+  async getCloseShiftSummary() {
+    return this._frappeCall('fin_pos.api.shift.get_close_shift_summary');
+  },
+
+  async getShiftSummary() {
+    return this.getCloseShiftSummary();
+  },
+
+  async closeShift(reconciliationData) {
+    return this._frappeCall('fin_pos.api.shift.close_shift', reconciliationData);
+  },
+
+  async syncOfflineShiftOpen(data) {
+    return this._frappeCall('fin_pos.api.shift.sync_offline_shift_open', data);
+  },
+
+  async syncOfflineShiftClose(data) {
+    return this._frappeCall('fin_pos.api.shift.sync_offline_shift_close', data);
+  },
+
+  async getShiftProfitLossSummary(filters = {}) {
+    return this._frappeCall('fin_pos.api.analytics.get_shift_profit_loss_summary', filters);
+  },
+
+  // ========================================================================
+  //  TERMINAL PAYMENTS (via external payment apps)
+  // ========================================================================
+
+  async getTerminalPaymentConfig(modeOfPayment) {
+    return this._frappeCall('fin_pos.api.payments.get_terminal_payment_config', {
+      mode_of_payment: modeOfPayment
+    });
+  },
+
+  async initiateTerminalPayment(args) {
+    return this._frappeCall('fin_pos.api.payments.initiate_terminal_payment', args);
+  },
+
+  async getTerminalPaymentStatus(transactionRef) {
+    return this._frappeCall('fin_pos.api.payments.get_terminal_payment_status', {
+      transaction_reference: transactionRef
+    });
+  },
+
+  async cancelTerminalPayment(transactionRef) {
+    return this._frappeCall('fin_pos.api.payments.cancel_terminal_payment', {
+      transaction_reference: transactionRef
+    });
+  },
+
+  // ========================================================================
+  //  PRINTER
+  // ========================================================================
+
+  async getReceiptData(invoiceName) {
+    return this._frappeCall('fin_pos.api.printer.get_receipt_data', { invoice_name: invoiceName });
+  },
+
+  async getPrinterSettings() {
+    return this._frappeCall('fin_pos.api.printer.get_printer_settings');
+  },
+
+  async savePrinterSettings(data) {
+    return this._frappeCall('fin_pos.api.printer.save_printer_settings', data);
+  },
+
+  async sendToNetworkPrinter(data, ip, port) {
+    return this._frappeCall('fin_pos.api.printer.send_to_network_printer', {
+      data, ip, port: port || 9100
+    });
+  },
+
+  async ping() {
+    return this._frappeCall('fin_pos.api.auth.ping');
+  },
+
+  async getOfflineBootstrap() {
+    return this._frappeCall('fin_pos.api.auth.get_offline_bootstrap');
+  },
+
+  async getOfflineItems(limit = 10000) {
+    return this._frappeCall('fin_pos.api.items.get_offline_items', { limit });
+  },
+
+  async getOfflineCustomers(limit = 5000) {
+    return this._frappeCall('fin_pos.api.customers.get_offline_customers', { limit });
+  },
+};

@@ -1,0 +1,153 @@
+[Home](../README.md) > [Terminal Payments](./terminal-payments.md)
+
+# Terminal Payments — Pay on Machine
+
+The "Pay on Machine" flow pushes the bill from ERPNext to a physical Pine Labs Cloud terminal. The customer taps card / scans UPI on the device. As soon as the terminal reports success, the app creates a submitted Payment Entry on the source doctype.
+
+## End-to-end flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Cashier
+    participant Frappe as Frappe App
+    participant API as api/terminal.py
+    participant Pine as Pine Labs Cloud
+    participant Term as Physical Terminal
+    actor Customer
+
+    Cashier->>Frappe: Click "Pay on Machine" on Sales Invoice
+    Frappe->>Cashier: Open Mode of Payment dialog
+    Cashier->>Frappe: Pick "PineLabs - Card" (or UPI), click Start
+    Frappe->>API: initiate_terminal_payment(reference_doctype, reference_name, mode_of_payment)
+    API->>API: Create Pinelabs Transaction (INITIATED)
+    API->>Pine: POST /UploadBilledTransaction (amount, ref, mode)
+    Pine-->>API: 200 + transaction reference
+    API-->>Frappe: success + transaction_name
+    Frappe->>Customer: Display "Tap card / scan UPI on the device"
+    Pine->>Term: Push transaction to terminal
+    Customer->>Term: Tap card / scan UPI
+    Term->>Pine: Result (approved / declined)
+    Frappe->>API: check_terminal_status (every 3 s)
+    API->>Pine: POST /GetCloudBasedTxnStatus
+    Pine-->>API: status payload
+    alt success
+        API->>API: Pinelabs Transaction → SUCCESS, create Payment Entry
+        API-->>Frappe: SUCCESS
+        Frappe-->>Cashier: Modal closes, invoice reloads, Outstanding = 0
+    else timeout / closed dialog
+        Note over API: 1-min reconcile cron picks up<br/>via reconcile_pending_terminal_payments
+    end
+```
+
+## When the button appears
+
+`public/js/pinelabs_buttons.js` renders **Pay on Machine** when **all four** of these hold:
+
+1. The doctype has a row in `Pinelabs Settings.payable_doctypes` with `is_enabled = 1`.
+2. The form's `docstatus` is in the row's `show_on_docstatus` set (default: Submitted only).
+3. The doc's outstanding amount > 0 (reads `outstanding_amount → grand_total → amount → paid_amount`, first non-null wins).
+4. The row's `enable_pay_on_machine = 1`.
+
+Fail any axis and the button is silently suppressed. Console logs (open DevTools) show which axis blocked it:
+
+```
+[Pinelabs] skip: docstatus not allowed by row config Sales Invoice ACC-SINV-... docstatus= 0 allowed= [1]
+[Pinelabs] skip: no outstanding amount on Sales Invoice ACC-SINV-...
+```
+
+## The Mode of Payment dialog
+
+Clicking **Pay on Machine** opens a modal with a single field — Mode of Payment. The dropdown is restricted server-side to Modes where:
+
+```
+enabled = 1
+AND pinelabs_enabled = 1
+AND pinelabs_flow_type IN ('Terminal', 'Both')
+```
+
+So out of the box you see **PineLabs - Card** and **PineLabs - UPI**. Net Banking and Wallet don't appear because their seeded `pinelabs_flow_type` is `Plural` (not terminal-eligible).
+
+> **✅ Tip:** Disabling a Mode of Payment, or unticking its `pinelabs_enabled` field, removes it from this dialog instantly — no code change. This is the supported way to lock specific stores to one method (e.g. UPI only).
+
+![Pay on Machine dialog](assets/screenshots/02-pay-on-machine.png)
+*Caption: Modes are filtered to PineLabs-enabled Modes whose flow includes Terminal.*
+
+## The polling modal
+
+After "Start Payment", the dialog is replaced by a static modal showing:
+
+- The Pinelabs Transaction id (e.g. `PLT-2026-00123`)
+- "Waiting for customer to complete payment..."
+- A Cancel button
+
+Three concurrent listeners watch for the terminal state:
+
+1. **Foreground poll** — fires every 3 seconds via `pinelabs_fin.api.terminal.check_terminal_status`. Idempotent; safe to overlap.
+2. **Realtime push** — subscribes to the `pinelabs_txn_update` event published by `transaction.py` when the status transitions. Updates the modal instantly.
+3. **1-minute cron** — `reconcile_pending_terminal_payments` polls Pine Labs for any PENDING terminal transaction and finalizes when terminal state is reached.
+
+The modal is locked: backdrop click / Esc / X are all suppressed until either a terminal status arrives or the user clicks Cancel. This prevents accidentally orphaning a transaction mid-flow.
+
+![Polling modal](assets/screenshots/03-polling-modal.png)
+*Caption: The polling modal is "static" — only Cancel or a terminal status closes it.*
+
+## Transaction states during this flow
+
+```mermaid
+stateDiagram-v2
+    [*] --> INITIATED: initiate_terminal_payment
+    INITIATED --> PENDING: Pine Labs returns response_code = 0
+    PENDING --> SUCCESS: GetCloudBasedTxnStatus → APPROVED
+    PENDING --> FAILED: GetCloudBasedTxnStatus → DECLINED
+    PENDING --> CANCELLED: Cashier clicks Cancel<br/>OR auto_cancel_duration elapsed
+    SUCCESS --> [*]
+    FAILED --> [*]
+    CANCELLED --> [*]
+```
+
+Every transition takes a row-level lock — see [docs/transaction-lifecycle.md](transaction-lifecycle.md#concurrency-handling) for the locking model.
+
+## Payment Entry creation
+
+On `PENDING → SUCCESS`, `transaction.py` builds the Payment Entry:
+
+1. Locks the transaction row.
+2. Bails if `transaction.payment_entry` is already populated, or if a PE with `reference_no = transaction.payment_id` exists (idempotency rules).
+3. Calls `erpnext.accounts.doctype.payment_entry.payment_entry.get_payment_entry(reference_doctype, reference_name)` — the same helper ERPNext itself uses.
+4. Sets explicit fields: `mode_of_payment`, `paid_amount`, `received_amount`, `reference_no = transaction.payment_id`, `reference_date`, `remarks`.
+5. Inserts with `ignore_permissions = True`, then submits.
+6. Updates `transaction.payment_entry` with the PE name.
+
+The user sees the source doc reload (via `frm.reload_doc()`) — Outstanding becomes 0, the **Payments** section shows the new PE.
+
+## What the cashier sees
+
+1. Open submitted Sales Invoice with outstanding > 0.
+2. Click **Pay on Machine** in the button row.
+3. Pick `PineLabs - Card` (or UPI) in the dialog, click **Start Payment**.
+4. Polling modal appears, status: "Waiting for customer to complete payment..."
+5. Customer taps / scans on the terminal.
+6. Modal flips to "Status: SUCCESS" briefly, then closes.
+7. Toast: "Payment SUCCESS" (green).
+8. Invoice reloads — Outstanding 0, Payment Entry visible in the Payments section.
+
+Typical end-to-end latency: 5–10 seconds, dominated by customer action time on the device.
+
+## Error handling
+
+| What happened | What you see | What the app does |
+|---|---|---|
+| Cashier picks a Mode of Payment whose machine isn't enabled | Error: "Pinelabs Machine 'X' is not enabled" | No transaction created. Re-enable the machine in Settings. |
+| Customer declines the card | Modal: "Status: FAILED" (red toast) | Pinelabs Transaction = FAILED, no PE. Cashier may retry. |
+| Customer never taps card | Modal stays "Waiting for customer..." | After `auto_cancel_duration_minutes` (default 3), the transaction auto-cancels on the Pine Labs side; reconcile cron flips status to CANCELLED. |
+| Cashier closes the dialog | Modal closes silently | Transaction is still PENDING. The 1-min cron will finalize when terminal state arrives. |
+| Pine Labs API is down | Error: "Failed to reach Pine Labs" | Transaction = FAILED with the error in `error_message`. No PE. |
+
+For deeper investigation, open the Pinelabs Transaction record itself — `request_payload` and `response_payload` (JSON) show the last API exchange.
+
+## Next steps
+
+- → [docs/payment-links.md](payment-links.md) — the other flow
+- → [docs/machine-routing.md](machine-routing.md) — how the app picks which terminal to send a payment to
+- → [docs/troubleshooting.md](troubleshooting.md) — for stuck transactions

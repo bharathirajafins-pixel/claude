@@ -1,0 +1,9 @@
+{
+  "id": "3",
+  "subject": "Update server/app.py with new Plural API endpoints",
+  "description": "Add new Flask routes for the Plural API endpoints (order payments, EMI plans, payment methods, payment links, webhook trigger, redirect page) and import necessary modules.",
+  "activeForm": "Updating app.py with new endpoints",
+  "status": "pending",
+  "blocks": [],
+  "blockedBy": []
+}

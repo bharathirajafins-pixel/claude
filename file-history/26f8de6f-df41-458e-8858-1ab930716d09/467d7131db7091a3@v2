@@ -1,0 +1,332 @@
+[Home](../README.md) > [Custom Button Integration](./custom-button-integration.md)
+
+# Custom Button Integration
+
+> **🔧 Developer:** Use this guide when you want to trigger Pine Labs payments from a custom button, a custom doctype, a workflow action, or an external system — instead of (or alongside) the auto-injected buttons.
+
+## The short version
+
+You don't need a new API. The whitelisted endpoints used by `pinelabs_buttons.js` are also your public API. Calling them from custom code produces **identical behavior**:
+
+- Same Pinelabs Transaction state machine.
+- Same Payment Entry creation rules + idempotency guards.
+- Same webhook + cron finalization.
+- Same row-level locking.
+
+The auto-injected buttons are just a thin UI on top of the API. Your custom button is a different thin UI on top of the same API.
+
+## Prerequisites
+
+You still need a **Payable Documents row** in Pinelabs Settings for the source doctype — that row holds the config that the back-end uses (customer contact mapping, PE settings, finalize-via-PE vs. mapped-status, amount_field).
+
+> **✅ Tip:** If you want the API but **not** the auto-injected buttons (because your custom UI is the only entry point), uncheck both `enable_pay_on_machine` and `enable_send_payment_link` on the row. The row is still registered for config purposes; the auto-buttons just won't render.
+
+| What you want | `is_enabled` | `enable_pay_on_machine` | `enable_send_payment_link` |
+|---|---|---|---|
+| Auto-buttons only | ✅ | ✅ | ✅ |
+| Auto-buttons + custom button | ✅ | ✅ | ✅ |
+| Custom button only (no auto-buttons) | ✅ | ❌ | ❌ |
+| Custom button for Pay on Machine, no Send Payment Link at all | ✅ | ❌ | ❌ — and never call `initiate_payment_link` |
+
+The row's `amount_field` and contact-mapping fields must still be filled in — the API reads them.
+
+## Recipe 1 — Custom button on a form
+
+Drop this into your custom doctype's form JS (e.g. `apps/your_app/your_app/doctype/your_dt/your_dt.js`):
+
+```javascript
+frappe.ui.form.on("Your Custom DocType", {
+  refresh(frm) {
+    if (frm.doc.docstatus !== 1) return;
+    if ((frm.doc.outstanding_amount || 0) <= 0) return;
+
+    // Custom "Take Payment" button under the Action group
+    frm.add_custom_button(
+      __("Take Payment (Custom)"),
+      () => take_payment(frm),
+      __("Actions"),
+    );
+  },
+});
+
+function take_payment(frm) {
+  frappe.prompt(
+    {
+      fieldtype: "Link",
+      fieldname: "mode_of_payment",
+      label: __("Mode of Payment"),
+      options: "Mode of Payment",
+      reqd: 1,
+      get_query() {
+        return {
+          filters: {
+            enabled: 1,
+            pinelabs_enabled: 1,
+            pinelabs_flow_type: ["in", ["Terminal", "Both"]],
+          },
+        };
+      },
+    },
+    (values) => start_terminal(frm, values.mode_of_payment),
+    __("Pay on Machine"),
+    __("Start"),
+  );
+}
+
+function start_terminal(frm, mode_of_payment) {
+  frappe.call({
+    method: "pinelabs_fin.api.terminal.initiate_terminal_payment",
+    args: {
+      reference_doctype: frm.doctype,
+      reference_name: frm.docname,
+      mode_of_payment,
+    },
+    freeze: true,
+    freeze_message: __("Sending to terminal..."),
+    callback(r) {
+      const msg = r.message || {};
+      if (!msg.success) {
+        frappe.msgprint({
+          title: __("Failed"),
+          message: msg.error || msg.message,
+          indicator: "red",
+        });
+        return;
+      }
+      poll_until_done(frm, msg.transaction_name);
+    },
+  });
+}
+
+function poll_until_done(frm, transaction_name) {
+  const interval = setInterval(() => {
+    frappe.call({
+      method: "pinelabs_fin.api.terminal.check_terminal_status",
+      args: { transaction_name },
+      callback(r) {
+        const status = (r.message || {}).status;
+        if (["SUCCESS", "FAILED", "CANCELLED"].includes(status)) {
+          clearInterval(interval);
+          frappe.show_alert({
+            message: __("Payment {0}", [status]),
+            indicator: status === "SUCCESS" ? "green" : "red",
+          });
+          frm.reload_doc();
+        }
+      },
+    });
+  }, 3000);
+}
+```
+
+For Send Payment Link, swap `initiate_terminal_payment` for `initiate_payment_link` and skip the poll — finalization is webhook-driven:
+
+```javascript
+function send_link(frm) {
+  frappe.call({
+    method: "pinelabs_fin.api.plural.initiate_payment_link",
+    args: {
+      reference_doctype: frm.doctype,
+      reference_name: frm.docname,
+      flow: "all_methods",
+    },
+    freeze: true,
+    freeze_message: __("Generating payment link..."),
+    callback(r) {
+      const msg = r.message || {};
+      if (!msg.success) {
+        frappe.msgprint({
+          title: __("Failed"),
+          message: msg.error || msg.message,
+          indicator: "red",
+        });
+        return;
+      }
+      frappe.msgprint({
+        title: __("Link Sent"),
+        message: `<a href="${msg.payment_link_url}" target="_blank">${msg.payment_link_url}</a>`,
+        indicator: "green",
+      });
+      frm.reload_doc();
+    },
+  });
+}
+```
+
+## Recipe 2 — Server-side trigger
+
+From any Python code (a doc_event hook, a scheduled job, a manual `bench console` run):
+
+```python
+import frappe
+
+# Pay on Machine
+result = frappe.call(
+    "pinelabs_fin.api.terminal.initiate_terminal_payment",
+    reference_doctype="Sales Invoice",
+    reference_name="ACC-SINV-2026-00054",
+    mode_of_payment="PineLabs - Card",
+)
+# result -> {"success": True, "transaction_name": "PLT-2026-00123", ...}
+
+# Send Payment Link
+result = frappe.call(
+    "pinelabs_fin.api.plural.initiate_payment_link",
+    reference_doctype="Sales Invoice",
+    reference_name="ACC-SINV-2026-00054",
+    flow="all_methods",
+)
+# result -> {"success": True, "transaction_name": "...", "payment_link_url": "https://..."}
+```
+
+> **📝 Note:** When called from server-side context (not an HTTP request), permissions are evaluated against the current user. Inside a scheduled job that runs as Administrator, this is unrestricted. Inside a doc_event triggered by a regular user, the user must have read access to `reference_doctype`.
+
+### Example: auto-send link when an invoice is submitted
+
+`apps/your_app/your_app/hooks.py`:
+
+```python
+doc_events = {
+    "Sales Invoice": {
+        "on_submit": "your_app.payments.maybe_send_pine_labs_link",
+    },
+}
+```
+
+`apps/your_app/your_app/payments.py`:
+
+```python
+import frappe
+
+
+def maybe_send_pine_labs_link(doc, method=None):
+    # Only auto-send for invoices flagged for it
+    if not doc.get("custom_auto_send_pine_labs_link"):
+        return
+    if doc.outstanding_amount <= 0:
+        return
+
+    try:
+        result = frappe.call(
+            "pinelabs_fin.api.plural.initiate_payment_link",
+            reference_doctype="Sales Invoice",
+            reference_name=doc.name,
+            flow="all_methods",
+        )
+        if not result.get("success"):
+            frappe.log_error(
+                title="Auto Pine Labs link failed",
+                message=f"{doc.name}: {result.get('error')}",
+            )
+    except Exception:
+        frappe.log_error(title="Auto Pine Labs link crashed")
+```
+
+## Recipe 3 — External system via REST
+
+From any non-Frappe system (ERP-adjacent app, mobile shell, in-store POS hardware), call the same endpoints over HTTPS using a Frappe API key + secret.
+
+### One-time setup: API token
+
+1. Open the System Manager user record in the desk.
+2. Section **API Access** → click **Generate Keys**.
+3. Copy the `api_key` and `api_secret`. Authorization header is `token <api_key>:<api_secret>`.
+
+### Pay on Machine
+
+```bash
+curl -X POST 'https://<your-host>/api/method/pinelabs_fin.api.terminal.initiate_terminal_payment' \
+  -H 'Authorization: token <api_key>:<api_secret>' \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  --data-urlencode 'reference_doctype=Sales Invoice' \
+  --data-urlencode 'reference_name=ACC-SINV-2026-00054' \
+  --data-urlencode 'mode_of_payment=PineLabs - Card'
+```
+
+Response:
+
+```json
+{
+  "message": {
+    "success": true,
+    "transaction_name": "PLT-2026-00123",
+    "machine": "Front counter",
+    "amount": 250.0
+  }
+}
+```
+
+Poll status:
+
+```bash
+curl -X POST 'https://<your-host>/api/method/pinelabs_fin.api.terminal.check_terminal_status' \
+  -H 'Authorization: token <api_key>:<api_secret>' \
+  --data-urlencode 'transaction_name=PLT-2026-00123'
+```
+
+### Send Payment Link
+
+```bash
+curl -X POST 'https://<your-host>/api/method/pinelabs_fin.api.plural.initiate_payment_link' \
+  -H 'Authorization: token <api_key>:<api_secret>' \
+  --data-urlencode 'reference_doctype=Sales Invoice' \
+  --data-urlencode 'reference_name=ACC-SINV-2026-00054' \
+  --data-urlencode 'flow=all_methods'
+```
+
+Response includes `payment_link_url`. You don't need to poll — the Plural webhook + the 1-minute reconcile cron finalize the transaction asynchronously. Your external system can fetch the resulting `Pinelabs Transaction` via the standard Frappe REST:
+
+```bash
+curl 'https://<your-host>/api/resource/Pinelabs Transaction/PLT-2026-00123' \
+  -H 'Authorization: token <api_key>:<api_secret>'
+```
+
+## Finalization — same as the auto-buttons
+
+You don't have to do anything to "finish" the payment. After `initiate_*` succeeds:
+
+- **Pay on Machine**: poll `check_terminal_status` until status ∈ {SUCCESS, FAILED, CANCELLED}, OR rely on the 1-minute cron + the realtime `pinelabs_txn_update` event.
+- **Send Payment Link**: trust the webhook + the 1-minute cron. Status will land in {SUCCESS, FAILED} within seconds of the customer paying.
+
+Either way, on SUCCESS:
+
+- A submitted Payment Entry is created (for Sales Invoice / POS Invoice / Payment Request).
+- For custom doctypes with `finalize_via_payment_entry = 0`, the configured `status_field` is updated to `paid_status_value` instead.
+- `Pinelabs Transaction.payment_entry` is populated.
+- The realtime event `pinelabs_txn_update` is published for any UI listening.
+
+## Idempotency guarantees still apply
+
+Calling `initiate_*` **twice** for the same source doc creates **two transactions** (that's by design — the user might genuinely retry). But each transaction's SUCCESS path checks:
+
+1. Is this transaction already SUCCESS / FAILED / CANCELLED? → no-op.
+2. Is `transaction.payment_entry` already populated? → return that PE.
+3. Does a PE with `reference_no = transaction.payment_id` already exist? → return that PE.
+
+So:
+
+- A webhook replayed twice → one PE.
+- A user double-clicking the custom button → two transactions, but if the second transaction settles the same upstream payment, both link to the same PE.
+- A user clicking the custom button while the cron is finalizing the same transaction → one PE wins; the loser no-ops on the status lock.
+
+You **cannot** create duplicate Payment Entries by calling the API in weird patterns. The three guards are unconditional.
+
+## Error handling
+
+`initiate_*` returns `{success: false, error, transaction_name?}` on known failure modes (no contact, machine offline, OAuth failure). The transaction record is still created in INITIATED → FAILED so you can inspect `error_message` for forensics.
+
+`check_terminal_status` is the safe poll method — it never throws on missing transactions, just returns whatever the current status is.
+
+Unexpected errors (DB error, upstream timeout) raise — let them bubble; don't swallow.
+
+## Things you cannot do from the API
+
+- **Refunds** — no flow exists in any path (auto-buttons or API). Planned.
+- **Multi-currency** — assumes INR throughout.
+- **Skip the Payable Documents row** — the row is mandatory because `transaction.py` reads its config. There's no "anonymous" mode.
+
+## Next steps
+
+- → [docs/api-reference.md](api-reference.md) — full request / response schema for each endpoint
+- → [docs/transaction-lifecycle.md](transaction-lifecycle.md) — state machine details
+- → [docs/webhooks.md](webhooks.md) — when you've called `initiate_payment_link` and want to understand how it finalizes

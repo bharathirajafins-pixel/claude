@@ -1,0 +1,83 @@
+pinelabs_buttons.js:19 [Pinelabs] registering form handler for Sales Invoice
+pinelabs_buttons.js:19 [Pinelabs] registering form handler for POS Invoice
+pinelabs_buttons.js:19 [Pinelabs] registering form handler for Payment Request
+pinelabs_buttons.js:19 [Pinelabs] pinelabs_buttons.js loaded
+assets.js:77 localStorage cleared
+desk.js:116 Using this console may allow attackers to impersonate you and steal your information. Do not enter or paste code that you do not understand.
+pinelabs_buttons.js:19 [Pinelabs] payable doctypes from Settings: []
+pinelabs_buttons.js:19 [Pinelabs] rendering Pine Labs buttons on Sales Invoice ACC-SINV-2026-00019 amount= 33
+ACC-SINV-2026-00019:1 Blocked aria-hidden on an element because its descendant retained focus. The focus must not be hidden from assistive technology users. Avoid using aria-hidden on a focused element or its ancestor. Consider using the inert attribute instead, which will also prevent focus. For more details, see the aria-hidden section of the WAI-ARIA specification at https://w3c.github.io/aria/#aria-hidden.
+Element with focus: <button.btn btn-primary btn-sm btn-modal-primary>
+Ancestor with aria-hidden: <div.modal fade> <div class=​"modal fade" style=​"overflow:​ auto;​ display:​ none;​" tabindex=​"-1" aria-hidden=​"true">​…​</div>​
+pinelabs_buttons.js:19 [Pinelabs] rendering Pine Labs buttons on Sales Invoice ACC-SINV-2026-00019 amount= 33
+ACC-SINV-2026-00019:1 Blocked aria-hidden on an element because its descendant retained focus. The focus must not be hidden from assistive technology users. Avoid using aria-hidden on a focused element or its ancestor. Consider using the inert attribute instead, which will also prevent focus. For more details, see the aria-hidden section of the WAI-ARIA specification at https://w3c.github.io/aria/#aria-hidden.
+Element with focus: <button.btn btn-modal-close btn-link>
+Ancestor with aria-hidden: <div.modal fade> <div class=​"modal fade" style=​"overflow:​ auto;​ z-index:​ 2000;​ padding-right:​ 10px;​ display:​ block;​" tabindex=​"-1" aria-hidden=​"true">​…​</div>​
+ACC-SINV-2026-00019:1 Blocked aria-hidden on an element because its descendant retained focus. The focus must not be hidden from assistive technology users. Avoid using aria-hidden on a focused element or its ancestor. Consider using the inert attribute instead, which will also prevent focus. For more details, see the aria-hidden section of the WAI-ARIA specification at https://w3c.github.io/aria/#aria-hidden.
+Element with focus: <button.btn btn-primary btn-sm btn-modal-primary>
+Ancestor with aria-hidden: <div.modal fade> <div class=​"modal fade" style=​"overflow:​ auto;​ padding-right:​ 10px;​ display:​ none;​" tabindex=​"-1" aria-hidden=​"true">​…​</div>​
+pinelabs_buttons.js:19 [Pinelabs] +0ms polling modal opened for PLT-2026-00009
+pinelabs_buttons.js:19 [Pinelabs] +16ms realtime subscribed to pinelabs_txn_update
+pinelabs_buttons.js:19 [Pinelabs] +17ms polling armed (interval=3000ms)
+pinelabs_buttons.js:19 [Pinelabs] +517ms poll #1 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +587ms poll #1 <- response (round-trip 70ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +3019ms poll #2 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +3279ms poll #2 <- response (round-trip 261ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +6021ms poll #3 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +6225ms poll #3 <- response (round-trip 204ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +9017ms poll #4 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +9409ms poll #4 <- response (round-trip 392ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +12017ms poll #5 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +12386ms poll #5 <- response (round-trip 369ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +15017ms poll #6 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +15201ms poll #6 <- response (round-trip 184ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +18017ms poll #7 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +18235ms poll #7 <- response (round-trip 218ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +21017ms poll #8 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +21443ms poll #8 <- response (round-trip 426ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +24020ms poll #9 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +24099ms poll #9 <- response (round-trip 79ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +27017ms poll #10 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +27589ms poll #10 <- response (round-trip 572ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +30022ms poll #11 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +30617ms poll #11 <- response (round-trip 595ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +33017ms poll #12 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +33165ms poll #12 <- response (round-trip 149ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +36017ms poll #13 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +36284ms poll #13 <- response (round-trip 267ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +39017ms poll #14 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +39325ms poll #14 <- response (round-trip 309ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +42020ms poll #15 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +42540ms poll #15 <- response (round-trip 521ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +45018ms poll #16 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +45411ms poll #16 <- response (round-trip 393ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +48017ms poll #17 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +48108ms poll #17 <- response (round-trip 91ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +51017ms poll #18 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +51311ms poll #18 <- response (round-trip 295ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +54017ms poll #19 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +54401ms poll #19 <- response (round-trip 384ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +57017ms poll #20 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +57323ms poll #20 <- response (round-trip 306ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +60017ms poll #21 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +60364ms poll #21 <- response (round-trip 348ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +63017ms poll #22 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +63192ms poll #22 <- response (round-trip 175ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +66018ms poll #23 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +66808ms poll #23 <- response (round-trip 789ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +69021ms poll #24 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +69299ms poll #24 <- response (round-trip 278ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +72022ms poll #25 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +72815ms poll #25 <- response (round-trip 793ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +75018ms poll #26 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +75395ms poll #26 <- response (round-trip 377ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +78017ms poll #27 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +78128ms poll #27 <- response (round-trip 111ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +81017ms poll #28 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +81543ms poll #28 <- response (round-trip 526ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +84017ms poll #29 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +84151ms poll #29 <- response (round-trip 135ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +87019ms poll #30 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +87156ms poll #30 <- response (round-trip 137ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}
+pinelabs_buttons.js:19 [Pinelabs] +90017ms poll #31 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +90122ms poll #31 <- response (round-trip 105ms) {success: false, status: 'PENDING', response_code: null, message: 'PlutusTransactionReferenceID missing'}

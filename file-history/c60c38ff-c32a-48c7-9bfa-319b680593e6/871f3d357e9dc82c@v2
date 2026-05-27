@@ -1,0 +1,4251 @@
+/**
+ * POS Main Screen — Cart, item search, customer, summary, payment actions
+ */
+const PosScreen = {
+  // Cart state
+  _cart: [],
+  _customer: null,
+  _searchTimeout: null,
+  _transactionRules: [],  // transaction-level pricing rules loaded from backend
+  _transactionRulesLoadedAt: 0,
+  _TRANSACTION_RULES_TTL_MS: 5 * 60 * 1000,
+  _transactionDiscountRemoved: false,
+  _heldCarts: [],
+  _activeHeldCartId: null,
+  _heldCartStorageKeyLoaded: null,
+  _shiftStatusOff: null,
+  _responsiveLayoutHandler: null,
+  _itemBrowseCache: null,
+  _globalListenersBound: false,
+  _currencyState: {
+    baseCurrency: 'INR',
+    selectedCurrency: 'INR',
+    conversionRate: 1,
+    availableCurrencies: [],
+    loading: false,
+  },
+  _container: null,
+  // Warehouse state
+  _selectedWarehouse: null,
+  _warehouses: [],
+  // Salesman state
+  _salesmen: [],
+  _selectedSalesman: '',
+  
+  async loadTransactionRules(force = false) {
+    const now = Date.now();
+    if (!force && now - this._transactionRulesLoadedAt < this._TRANSACTION_RULES_TTL_MS) {
+      return this._transactionRules;
+    }
+    if (this._transactionRulesRefreshPromise) {
+      return this._transactionRulesRefreshPromise;
+    }
+
+    this._transactionRulesRefreshPromise = (async () => {
+      try {
+        this._transactionRules = await ApiService.getTransactionPricingRules() || [];
+        this._transactionRulesLoadedAt = Date.now();
+      } catch (e) {
+        this._transactionRulesLoadedAt = Date.now();
+        console.error('Failed to refresh transaction rules', e);
+      } finally {
+        this._transactionRulesRefreshPromise = null;
+      }
+      return this._transactionRules;
+    })();
+
+    return this._transactionRulesRefreshPromise;
+  },
+
+  _refreshTransactionRulesIfStale() {
+    if (Date.now() - this._transactionRulesLoadedAt < this._TRANSACTION_RULES_TTL_MS) return;
+    this.loadTransactionRules();
+  },
+
+  async _initWarehouses() {
+    try {
+      const pos_profile = App.getStartupContext()?.pos_profile?.name;
+      const isOffline = typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+      if (isOffline && typeof OfflineDbService !== 'undefined') {
+        this._warehouses = await OfflineDbService.getCachedDataset(OfflineDbService.CACHE_KEYS.WAREHOUSES) || [];
+      } else {
+        const data = await frappe.call('fin_pos.api.items.get_warehouses', { pos_profile });
+        this._warehouses = data.message || [];
+      }
+      if (this._warehouses.length > 0) {
+        const ctxWarehouse = App.getStartupContext()?.warehouse || App.getStartupContext()?.pos_profile?.warehouse;
+        const currentWarehouse = this._selectedWarehouse || ctxWarehouse;
+        const matchingWarehouse = this._warehouses.find(w => w.name === currentWarehouse);
+        this._selectedWarehouse = (matchingWarehouse || this._warehouses[0]).name;
+      }
+      this._refreshAuxiliarySelectors();
+    } catch (e) {
+      console.error('Failed to load warehouses', e);
+      this._warehouses = [];
+      this._refreshAuxiliarySelectors();
+    }
+  },
+
+  _getSalesmanStorageKey() {
+    const ctx = typeof App !== 'undefined' && App.getStartupContext ? App.getStartupContext() : null;
+    const pos_profile = ctx?.pos_profile?.name || '';
+    return `fin_pos_salesman:${pos_profile}`;
+  },
+
+  _loadSavedSalesman() {
+    try {
+      const key = this._getSalesmanStorageKey();
+      return window.localStorage.getItem(key) || '';
+    } catch (e) {
+      return '';
+    }
+  },
+
+  _saveSelectedSalesman(name) {
+    try {
+      const key = this._getSalesmanStorageKey();
+      if (name) {
+        window.localStorage.setItem(key, name);
+      } else {
+        window.localStorage.removeItem(key);
+      }
+    } catch (e) {
+      // ignore
+    }
+  },
+
+  _getShiftSalesman() {
+    const shift = typeof App !== 'undefined' && App.getActiveShift ? App.getActiveShift() : null;
+    return shift?.sales_person || '';
+  },
+
+  _syncSelectedSalesmanToShift() {
+    const shiftSalesman = this._getShiftSalesman();
+    if (!shiftSalesman) return;
+    if (!this._salesmen.some((salesman) => salesman.name === shiftSalesman)) return;
+
+    this._selectedSalesman = shiftSalesman;
+    this._saveSelectedSalesman(shiftSalesman);
+  },
+
+  async _initSalesmen() {
+    try {
+      const pos_profile = App.getStartupContext()?.pos_profile?.name;
+      const isOffline = typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+      if (isOffline && typeof OfflineDbService !== 'undefined') {
+        this._salesmen = await OfflineDbService.getCachedDataset(OfflineDbService.CACHE_KEYS.SALESMEN) || [];
+      } else {
+        this._salesmen = await ApiService.getSalesmen(pos_profile) || [];
+      }
+      const savedSalesman = this._loadSavedSalesman();
+      if (savedSalesman && this._salesmen.some((s) => s.name === savedSalesman)) {
+        this._selectedSalesman = savedSalesman;
+      } else {
+        this._syncSelectedSalesmanToShift();
+      }
+      if (!this._selectedSalesman && this._salesmen.length > 0) {
+        const preferred = this._salesmen.find((salesman) => Number(salesman.default || 0) === 1) || this._salesmen[0];
+        this._selectedSalesman = preferred?.name || '';
+        if (this._selectedSalesman) {
+          this._saveSelectedSalesman(this._selectedSalesman);
+        }
+      }
+      if (!this._salesmen.some((s) => s.name === this._selectedSalesman)) {
+        this._selectedSalesman = '';
+        this._saveSelectedSalesman('');
+      }
+      this._refreshAuxiliarySelectors();
+    } catch (e) {
+      console.error('Failed to load salesmen', e);
+      this._salesmen = [];
+      this._refreshAuxiliarySelectors();
+    }
+  },
+
+  _heldCartStorageKey() {
+    const ctx = typeof App !== 'undefined' && App.getStartupContext ? App.getStartupContext() : null;
+    const user = ctx?.user?.email || 'anonymous';
+    const shift = typeof App !== 'undefined' && App.getActiveShift ? App.getActiveShift() : null;
+    const shiftId = shift?.shift_id || ctx?.shift?.shift_id;
+    if (!shiftId) return null;
+    return `fin_pos_held_carts:${user}:${shiftId}`;
+  },
+
+  _showShiftLoadingAlert() {
+    if (typeof frappe !== 'undefined' && typeof frappe.show_alert === 'function') {
+      frappe.show_alert({
+        message: 'Shift is still loading. Please wait...',
+        indicator: 'orange',
+      });
+      return;
+    }
+    if (typeof Toast !== 'undefined' && Toast.warning) {
+      Toast.warning('Shift is still loading. Please wait...');
+    }
+  },
+
+  _loadHeldCarts() {
+    try {
+      const key = this._heldCartStorageKey();
+      if (!key) {
+        this._heldCarts = [];
+        this._heldCartStorageKeyLoaded = null;
+        return;
+      }
+      const raw = window.localStorage.getItem(key);
+      const parsed = raw ? JSON.parse(raw) : [];
+      this._heldCarts = Array.isArray(parsed) ? parsed : [];
+      this._heldCartStorageKeyLoaded = key;
+    } catch (e) {
+      this._heldCarts = [];
+      this._heldCartStorageKeyLoaded = null;
+    }
+  },
+
+  _saveHeldCarts() {
+    try {
+      const key = this._heldCartStorageKey();
+      if (!key) {
+        this._showShiftLoadingAlert();
+        return false;
+      }
+      window.localStorage.setItem(key, JSON.stringify(this._heldCarts || []));
+      this._heldCartStorageKeyLoaded = key;
+      return true;
+    } catch (e) {
+      // ignore storage failures
+    }
+    return false;
+  },
+
+  _ensureHeldCartStorageReady() {
+    const key = this._heldCartStorageKey();
+    if (key) {
+      if (this._heldCartStorageKeyLoaded !== key) {
+        this._loadHeldCarts();
+      }
+      return true;
+    }
+    this._showShiftLoadingAlert();
+    return false;
+  },
+
+  _getVisibleHeldCarts() {
+    return (this._heldCarts || []).filter((held) => held.id !== this._activeHeldCartId);
+  },
+
+  _getResumeCartCount() {
+    return this._getVisibleHeldCarts().length;
+  },
+
+  _findHeldCartIndexById(heldCartId) {
+    return (this._heldCarts || []).findIndex((held) => held.id === heldCartId);
+  },
+
+  _findHeldCartIndexByDraftInvoiceName(invoiceName) {
+    if (!invoiceName) return -1;
+    return (this._heldCarts || []).findIndex((held) => held.draft_invoice_name === invoiceName);
+  },
+
+  _removeHeldCartById(heldCartId) {
+    if (!heldCartId) return false;
+    const originalLength = this._heldCarts.length;
+    this._heldCarts = this._heldCarts.filter((held) => held.id !== heldCartId);
+    if (this._activeHeldCartId === heldCartId) {
+      this._activeHeldCartId = null;
+    }
+    return this._heldCarts.length !== originalLength;
+  },
+
+  _removeHeldCartByDraftInvoiceName(invoiceName) {
+    if (!invoiceName) return false;
+    const matchingIds = (this._heldCarts || [])
+      .filter((held) => held.draft_invoice_name === invoiceName)
+      .map((held) => held.id);
+    if (!matchingIds.length) return false;
+    this._heldCarts = this._heldCarts.filter((held) => held.draft_invoice_name !== invoiceName);
+    if (this._activeHeldCartId && matchingIds.includes(this._activeHeldCartId)) {
+      this._activeHeldCartId = null;
+    }
+    return true;
+  },
+
+  _getCurrentDraftLink() {
+    if (typeof PaymentModal === 'undefined' || typeof PaymentModal.getActiveDraftSession !== 'function') {
+      return null;
+    }
+    const draft = PaymentModal.getActiveDraftSession();
+    if (!draft || !draft.invoiceName) return null;
+    return {
+      draft_invoice_name: draft.invoiceName,
+      draft_invoice_doctype: draft.invoiceDoctype || 'POS Invoice',
+    };
+  },
+
+  _buildHeldCartPayload(existingHeldCart = null) {
+    const totals = this._getCartTotals();
+    const draftLink = this._getCurrentDraftLink();
+    const now = new Date().toISOString();
+
+    return {
+      id: existingHeldCart?.id || `HC-${Date.now()}`,
+      created_at: existingHeldCart?.created_at || now,
+      updated_at: now,
+      customer: this._customer ? { ...this._customer } : null,
+      currency: this._getSelectedCurrency(),
+      base_currency: this._getBaseCurrency(),
+      conversion_rate: this._getConversionRate(),
+      totals: { total: totals.total, itemCount: totals.itemCount, qtyCount: totals.qtyCount },
+      cart: JSON.parse(JSON.stringify(this._cart)),
+      transactionDiscountRemoved: !!this._transactionDiscountRemoved,
+      draft_invoice_name: draftLink?.draft_invoice_name || null,
+      draft_invoice_doctype: draftLink?.draft_invoice_doctype || null,
+      linked_at: draftLink ? now : null,
+      source: draftLink ? 'draft' : 'cart',
+    };
+  },
+
+  _upsertHeldCartForCurrentCart() {
+    const draftLink = this._getCurrentDraftLink();
+    let existingIndex = -1;
+
+    if (this._activeHeldCartId) {
+      existingIndex = this._findHeldCartIndexById(this._activeHeldCartId);
+    }
+    if (existingIndex < 0 && draftLink?.draft_invoice_name) {
+      existingIndex = this._findHeldCartIndexByDraftInvoiceName(draftLink.draft_invoice_name);
+    }
+
+    const existingHeldCart = existingIndex >= 0 ? this._heldCarts[existingIndex] : null;
+    const payload = this._buildHeldCartPayload(existingHeldCart);
+
+    if (existingIndex >= 0) {
+      this._heldCarts.splice(existingIndex, 1);
+    }
+
+    this._heldCarts.unshift(payload);
+    return payload;
+  },
+
+  _attachDraftSessionForHeldCart(held) {
+    if (typeof PaymentModal === 'undefined') return;
+
+    if (held?.draft_invoice_name && typeof PaymentModal._setActiveDraftSession === 'function') {
+      PaymentModal._setActiveDraftSession({
+        invoiceName: held.draft_invoice_name,
+        invoiceDoctype: held.draft_invoice_doctype || 'POS Invoice',
+        payments: [],
+        selectedMethod: null,
+      });
+      return;
+    }
+
+    if (typeof PaymentModal.clearActiveDraftSession === 'function') {
+      PaymentModal.clearActiveDraftSession();
+    }
+  },
+
+  _restoreHeldCart(held) {
+    if (!held) return false;
+
+    this._cart = JSON.parse(JSON.stringify(held.cart || []));
+    this._customer = held.customer || null;
+    this._transactionDiscountRemoved = !!held.transactionDiscountRemoved;
+    this._activeHeldCartId = held.id;
+    this._setCurrencyState(held.currency || this._getBaseCurrency(), held.conversion_rate || 1);
+    this._attachDraftSessionForHeldCart(held);
+    const customerSearch = document.getElementById('customer-search');
+    if (customerSearch) {
+      customerSearch.value = this._customer?.name || '';
+    }
+    return true;
+  },
+
+  _refreshResumeCartButtonState() {},
+
+  getActiveHeldCartSettlement() {
+    if (!this._activeHeldCartId) return null;
+    const held = this._heldCarts.find((entry) => entry.id === this._activeHeldCartId);
+    return {
+      heldCartId: this._activeHeldCartId,
+      draftInvoiceName: held?.draft_invoice_name || null,
+    };
+  },
+
+  _syncHeldCartAfterPayment(result, container) {
+    let didChange = false;
+    const invoiceName = result?.invoice?.invoice_name || result?.invoice?.id || result?.invoice_name || result?.id || null;
+    const heldCartSettlement = result?.heldCartSettlement || null;
+
+    if (heldCartSettlement?.heldCartId) {
+      didChange = this._removeHeldCartById(heldCartSettlement.heldCartId) || didChange;
+    }
+
+    if (invoiceName) {
+      didChange = this._removeHeldCartByDraftInvoiceName(invoiceName) || didChange;
+    }
+
+    this._activeHeldCartId = null;
+
+    if (didChange) {
+      this._saveHeldCarts();
+    }
+
+    this._refreshResumeCartButtonState(container);
+  },
+
+  _renderBottomActionContent({ icon, label, shortcut = '', meta = '' }) {
+    return `
+      <span class="bottom-action-icon">${icon}</span>
+      <span class="bottom-action-content">
+        <span class="bottom-action-label-row">
+          <span class="bottom-action-label">${label}</span>
+          ${shortcut ? `<span class="bottom-action-shortcut">${shortcut}</span>` : ''}
+        </span>
+        ${meta ? `<span class="bottom-action-meta">${meta}</span>` : ''}
+      </span>
+    `;
+  },
+
+  _renderBottomActionButton({ id, icon, label, shortcut = '', meta = '', className = '' }) {
+    const classes = ['bottom-action-btn', className].filter(Boolean).join(' ');
+    return `
+      <button class="${classes}" id="${id}">
+        ${this._renderBottomActionContent({ icon, label, shortcut, meta })}
+      </button>
+    `;
+  },
+
+  _renderQuickActionCurrencyControl() {
+    const selectedCurrency = this._getSelectedCurrency();
+    return `
+      <div class="quick-action-currency-row">
+        <div class="quick-action-currency-trigger" id="quick-action-currency-trigger" role="button" tabindex="0" aria-haspopup="listbox" aria-expanded="false">
+          <span class="quick-action-currency-trigger-label" id="quick-action-currency-value">Currency: ${selectedCurrency}</span>
+          <span class="quick-action-currency-trigger-icon" aria-hidden="true">
+            <svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+          </span>
+        </div>
+        <div class="quick-action-currency-popover" id="quick-action-currency-popover" hidden>
+          <div class="quick-action-currency-search-wrap">
+            <input
+              type="text"
+              id="quick-action-currency-search"
+              class="quick-action-currency-search"
+              placeholder="Search currency"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              inputmode="search"
+              enterkeyhint="search"
+            >
+          </div>
+          <div class="quick-action-currency-list" id="quick-action-currency-list" role="listbox" aria-label="Currencies"></div>
+        </div>
+      </div>
+    `;
+  },
+
+  _renderWarehousePopoverControl() {
+    const selectedValue = this._getSelectedValueForSelect('warehouse-select') || this._getSelectedValueFallback('warehouse-select');
+    return `
+      <div class="bottom-warehouse-wrap">
+        <div class="bottom-action-btn warehouse-popover-trigger" id="warehouse-popover-trigger" role="button" tabindex="0" aria-haspopup="listbox" aria-expanded="false">
+          <span class="bottom-action-icon warehouse-trigger-icon" aria-hidden="true">
+            <svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+          </span>
+          <span class="bottom-action-content warehouse-trigger-content">
+            <span class="warehouse-trigger-label">Warehouse - <span class="warehouse-trigger-value" id="warehouse-popover-value">${selectedValue}</span></span>
+          </span>
+        </div>
+        <div class="warehouse-popover" id="warehouse-popover" hidden>
+          <div class="warehouse-popover-search-wrap">
+            <input
+              type="text"
+              id="warehouse-popover-search"
+              class="warehouse-popover-search"
+              placeholder="Search warehouse"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              inputmode="search"
+              enterkeyhint="search"
+            >
+          </div>
+          <div class="warehouse-popover-list" id="warehouse-popover-list" role="listbox" aria-label="Warehouses"></div>
+        </div>
+      </div>
+    `;
+  },
+
+  _getSalesmanDisplayName(salesman) {
+    if (!salesman) return '';
+    return salesman.sales_person_name || salesman.name || '';
+  },
+
+  _getSelectedSalesmanDisplayValue() {
+    const salesman = (this._salesmen || []).find((row) => row.name === this._selectedSalesman);
+    return this._getSalesmanDisplayName(salesman);
+  },
+
+  _getSelectedValueForSelect(selectId) {
+    if (selectId === 'warehouse-select') {
+      const warehouse = (this._warehouses || []).find(w => w.name === this._selectedWarehouse);
+      return warehouse ? (warehouse.warehouse_name || warehouse.name) : '';
+    }
+    return '';
+  },
+
+  _getFilteredSalesmen(query = '') {
+    const normalizedQuery = String(query || '').trim().toLowerCase();
+    if (!normalizedQuery) return this._salesmen || [];
+    return (this._salesmen || []).filter((salesman) => {
+      const haystack = [
+        salesman.name,
+        salesman.user,
+        this._getSalesmanDisplayName(salesman),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(normalizedQuery);
+    });
+  },
+
+  _renderSalesmanList(query = '') {
+    const salesmen = this._getFilteredSalesmen(query);
+    if (!salesmen.length) {
+      return '<div class="sidebar-salesman-empty">No salesman found.</div>';
+    }
+
+    return salesmen.map((salesman) => {
+      const isSelected = salesman.name === this._selectedSalesman;
+      const salesmanName = escapeHtml(salesman.name);
+      const salesmanDisplay = escapeHtml(this._getSalesmanDisplayName(salesman));
+      const salesmanMeta = escapeHtml(salesman.user || salesman.name);
+      return `
+        <button
+          type="button"
+          class="sidebar-salesman-item${isSelected ? ' is-selected' : ''}"
+          data-salesman-id="${salesmanName}"
+        >
+          <span class="sidebar-salesman-item-main">
+            <span class="sidebar-salesman-item-name">${salesmanDisplay}</span>
+            <span class="sidebar-salesman-item-meta">${salesmanMeta}</span>
+          </span>
+          ${isSelected ? '<span class="sidebar-salesman-item-badge">Selected</span>' : ''}
+        </button>
+      `;
+    }).join('');
+  },
+
+  _renderCustomerBlock() {
+    const selectedSalesman = this._getSelectedSalesmanDisplayValue() || 'Select salesman';
+    const placeholderClass = this._selectedSalesman ? '' : ' is-placeholder';
+    return `
+      <div class="sidebar-customer" id="pos-customer-block">
+        <div class="sidebar-salesman-block">
+          <button type="button" id="salesman-picker-btn" class="sidebar-salesman-trigger">
+            <span class="sidebar-salesman-trigger-icon">
+              <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+            </span>
+            <span class="sidebar-salesman-trigger-copy">
+              <span class="sidebar-salesman-trigger-label">Salesman</span>
+              <span id="salesman-picker-value" class="sidebar-salesman-trigger-value${placeholderClass}">${selectedSalesman}</span>
+            </span>
+            <span class="sidebar-salesman-trigger-chevron">
+              <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+            </span>
+          </button>
+        </div>
+        <div class="sidebar-customer-label">
+          <svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+          <span>Customer</span>
+        </div>
+       
+      <div class="customer-toolbar-row">
+  <div class="customer-search-input-wrap" style="position:relative;">
+    <input
+      type="text"
+      id="customer-search"
+      class="customer-search-field"
+      placeholder="Search / Enter mobile number"
+      autocomplete="off"
+      autocapitalize="words"
+      inputmode="text"
+      enterkeyhint="search"
+    >
+    <button class="customer-chevron-btn" id="customer-toggle" type="button">
+      <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+    </button>
+    <div id="customer-results" class="customer-search-dropdown" style="display:none;"></div>
+  </div>
+</div>
+        <div id="loyalty-badge" class="loyalty-badge" style="display:none;"></div>
+      </div>
+    `;
+  },
+
+  _renderWarehouseOptions() {
+    if (!Array.isArray(this._warehouses) || !this._warehouses.length) {
+      return '<option value="">No warehouses found</option>';
+    }
+    return this._warehouses
+      .map((warehouse) => {
+        const warehouseName = escapeHtml(warehouse.name);
+        const warehouseLabel = escapeHtml(warehouse.warehouse_name || warehouse.name);
+        return `<option value="${warehouseName}" ${warehouse.name === this._selectedWarehouse ? 'selected' : ''}>${warehouseLabel}</option>`;
+      })
+      .join('');
+  },
+
+  _getFilteredWarehouses(query = '') {
+    const normalized = String(query || '').trim().toLowerCase();
+    const warehouses = Array.isArray(this._warehouses) ? this._warehouses : [];
+    if (!normalized) return warehouses;
+    return warehouses.filter((warehouse) => {
+      const name = String(warehouse.name || '').toLowerCase();
+      const label = String(warehouse.warehouse_name || '').toLowerCase();
+      return name.includes(normalized) || label.includes(normalized);
+    });
+  },
+
+  _renderWarehousePopoverItems(query = '') {
+    const rows = this._getFilteredWarehouses(query);
+    if (!rows.length) {
+      return `<div class="warehouse-popover-empty">No warehouses found</div>`;
+    }
+
+    return rows.map((warehouse) => {
+      const label = warehouse.warehouse_name || warehouse.name;
+      const selected = warehouse.name === this._selectedWarehouse;
+      const warehouseName = escapeHtml(warehouse.name);
+      const warehouseLabel = escapeHtml(label);
+      return `
+        <button
+          type="button"
+          class="warehouse-popover-item${selected ? ' is-selected' : ''}"
+          data-warehouse-value="${warehouseName}"
+          role="option"
+          aria-selected="${selected ? 'true' : 'false'}"
+        >
+          <span class="warehouse-popover-item-name">${warehouseLabel}</span>
+          ${warehouse.name && warehouse.name !== label ? `<span class="warehouse-popover-item-meta">${warehouseName}</span>` : ''}
+        </button>
+      `;
+    }).join('');
+  },
+
+  _refreshWarehousePopover(query = null) {
+    const trigger = document.getElementById('warehouse-popover-trigger');
+    const valueEl = document.getElementById('warehouse-popover-value');
+    const listEl = document.getElementById('warehouse-popover-list');
+    const searchEl = document.getElementById('warehouse-popover-search');
+    const selectedValue = this._getSelectedValueForSelect('warehouse-select') || this._getSelectedValueFallback('warehouse-select');
+
+    if (valueEl) valueEl.textContent = selectedValue;
+    if (listEl) {
+      const searchQuery = query != null ? query : (searchEl ? searchEl.value : '');
+      listEl.innerHTML = this._renderWarehousePopoverItems(searchQuery);
+    }
+    if (trigger) {
+      trigger.classList.toggle('is-disabled', !this._warehouses.length);
+      trigger.setAttribute('aria-disabled', !this._warehouses.length ? 'true' : 'false');
+    }
+  },
+
+  _closeWarehousePopover({ restoreFocus = false } = {}) {
+    const trigger = document.getElementById('warehouse-popover-trigger');
+    const popover = document.getElementById('warehouse-popover');
+    const searchEl = document.getElementById('warehouse-popover-search');
+    if (!popover || popover.hidden) return;
+    popover.hidden = true;
+    popover.style.position = '';
+    popover.style.bottom = '';
+    popover.style.right = '';
+    popover.style.top = '';
+    popover.style.left = '';
+    if (searchEl) searchEl.value = '';
+    if (trigger) trigger.setAttribute('aria-expanded', 'false');
+    this._refreshWarehousePopover('');
+    if (restoreFocus && trigger) trigger.focus();
+  },
+
+  _openWarehousePopover() {
+    const trigger = document.getElementById('warehouse-popover-trigger');
+    const popover = document.getElementById('warehouse-popover');
+    const searchEl = document.getElementById('warehouse-popover-search');
+    if (!trigger || !popover || !this._warehouses.length) return;
+    const rect = trigger.getBoundingClientRect();
+    popover.style.position = 'fixed';
+    popover.style.bottom = `${window.innerHeight - rect.top + 8}px`;
+    popover.style.right = `${Math.max(8, window.innerWidth - rect.right)}px`;
+    popover.style.top = 'auto';
+    popover.style.left = 'auto';
+    popover.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    this._refreshWarehousePopover('');
+    if (searchEl) searchEl.focus();
+  },
+
+  _toggleWarehousePopover() {
+    const popover = document.getElementById('warehouse-popover');
+    if (!popover) return;
+    if (popover.hidden) {
+      this._openWarehousePopover();
+      return;
+    }
+    this._closeWarehousePopover({ restoreFocus: true });
+  },
+
+  _selectWarehouse(value) {
+    this._selectedWarehouse = value || '';
+    this._refreshCartForWarehouse();
+    this._refreshWarehousePopover();
+    this._closeWarehousePopover();
+  },
+
+  _refreshAuxiliarySelectors() {
+    const container = this._container;
+    if (!container) return;
+
+    this._refreshWarehousePopover();
+    this._refreshSalesmanPickerValue();
+  },
+
+  _openSalesmanPickerDialog() {
+    Modal.open({
+      title: 'Salesman',
+      subtitle: 'Search and select a salesman for this billing session.',
+      size: 'md',
+      body: `
+        <div style="display:flex; flex-direction:column; gap:12px;">
+          <div class="sidebar-salesman-search-wrap" style="margin-bottom:0;">
+            <svg class="sidebar-salesman-search-icon" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            <input
+              type="text"
+              id="salesman-picker-search"
+              class="sidebar-salesman-search-field"
+              placeholder="Search salesman"
+              autocomplete="off"
+              autocapitalize="off"
+              inputmode="search"
+              enterkeyhint="search"
+            >
+          </div>
+          <div id="salesman-picker-results" class="sidebar-salesman-list salesman-picker-modal-list">
+            ${this._renderSalesmanList()}
+          </div>
+        </div>
+      `,
+      footer: `<button class="btn btn-outline" id="salesman-picker-close">Close</button>`,
+      onRender: (modalEl) => {
+        const searchInput = modalEl.querySelector('#salesman-picker-search');
+        const resultsEl = modalEl.querySelector('#salesman-picker-results');
+        const closeBtn = modalEl.querySelector('#salesman-picker-close');
+
+        const renderResults = (query = '') => {
+          resultsEl.innerHTML = this._renderSalesmanList(query);
+        };
+
+        if (searchInput) {
+          searchInput.focus();
+          searchInput.addEventListener('input', (e) => {
+            renderResults(e.target.value || '');
+          });
+        }
+
+        if (resultsEl) {
+          resultsEl.addEventListener('click', (e) => {
+            const item = e.target.closest('[data-salesman-id]');
+            if (!item) return;
+            this._selectedSalesman = item.dataset.salesmanId || '';
+            this._saveSelectedSalesman(this._selectedSalesman);
+            this._refreshAuxiliarySelectors();
+            this._refreshCart();
+            Modal.close();
+          });
+        }
+
+        if (closeBtn) {
+          closeBtn.addEventListener('click', () => Modal.close());
+        }
+      },
+    });
+  },
+
+  _refreshSalesmanPickerValue() {
+    const valueEl = document.getElementById('salesman-picker-value');
+    if (!valueEl) return;
+
+    const selectedValue = this._getSelectedSalesmanDisplayValue();
+    valueEl.textContent = selectedValue || 'Select salesman';
+    valueEl.classList.toggle('is-placeholder', !selectedValue);
+  },
+
+  _getSelectedValueFallback(selectId) {
+    if (selectId === 'warehouse-select') return 'Warehouse';
+    return '';
+  },
+
+    _allowDiscountChange() {
+    const ctx = typeof App !== 'undefined' && App.getStartupContext ? App.getStartupContext() : null;
+    return !!(ctx?.pos_profile?.allow_discount_change);
+  },
+  _canSalesmanGiveDiscount() {
+    return !!(this._allowDiscountChange() && this._selectedSalesman);
+  },
+  _getAllowedSalesmanNames() {
+    return new Set((this._salesmen || []).map((salesman) => salesman.name).filter(Boolean));
+  },
+  getSelectedSalesmanValidation() {
+    const salesman = this._selectedSalesman || '';
+    const allowedSalesmen = this._getAllowedSalesmanNames();
+
+    if (!salesman) {
+      return {
+        valid: false,
+        salesman: '',
+        message: 'Please select a Sales Person before continuing.',
+      };
+    }
+
+    if (!allowedSalesmen.size) {
+      return {
+        valid: false,
+        salesman,
+        message: 'No Sales Person is configured in the active POS Profile.',
+      };
+    }
+
+    if (!allowedSalesmen.has(salesman)) {
+      return {
+        valid: false,
+        salesman,
+        message: 'The selected Sales Person is not allowed for the active POS Profile.',
+      };
+    }
+
+    return {
+      valid: true,
+      salesman,
+      message: '',
+    };
+  },
+  ensureValidSelectedSalesman(showToast = true) {
+    const validation = this.getSelectedSalesmanValidation();
+    if (!validation.valid && showToast) {
+      Toast.warning(validation.message);
+    }
+    return validation;
+  },
+  getSelectedSalesman() {
+    return this._selectedSalesman || '';
+  },
+  async _editManualDiscount(itemId) {
+    if (!this._allowDiscountChange()) {
+      Toast.warning('Enable "Allow Discount Change" in POS Profile.');
+      return;
+    }
+    if (!this._selectedSalesman) {
+      Toast.warning('Select a salesman before giving manual discount.');
+      return;
+    }
+    const item = this._cart.find((row) => row.id === itemId);
+    if (!item) return;
+    const currentValue = Number(item.discPercent || 0);
+    const applyDiscount = (discountValue) => {
+      if (Number(item.price) === 0) {
+        Toast.info('Discount cannot be applied to a zero-price item.');
+        return;
+      }
+      const parsed = Number(discountValue);
+      if (Number.isNaN(parsed) || parsed < 0 || parsed > 100) {
+        Toast.error('Enter a valid discount percentage between 0 and 100.');
+        return;
+      }
+      item.discPercent = parsed;
+      item.pricing_rule = '';
+      item.discountRemoved = false;
+      item.manualDiscount = parsed > 0;
+      this._refreshCart();
+      Toast.success(`Discount updated for ${item.name}`);
+    };
+    Modal.open({
+      title: `Discount — ${item.name}`,
+      subtitle: 'Enter a percentage between 0 and 100',
+      size: 'sm',
+      body: `
+        <div style="display:flex; flex-direction:column; gap:8px; padding:4px 0;">
+          ${FormField.input({
+            id: 'manual-disc-input',
+            label: 'Discount %',
+            type: 'number',
+            placeholder: '0',
+            value: String(currentValue),
+          })}
+        </div>
+      `,
+      footer: `
+        <button class="btn btn-outline" id="disc-cancel-btn">Cancel</button>
+        <button class="btn btn-primary" id="disc-apply-btn">Apply</button>
+      `,
+      onRender: (dialogEl) => {
+        const input = dialogEl.querySelector('#manual-disc-input');
+        input?.setAttribute('min', '0');
+        input?.setAttribute('max', '100');
+        input?.setAttribute('step', '0.01');
+        const submit = () => {
+          applyDiscount(input ? input.value : '');
+          Modal.close();
+        };
+        setTimeout(() => { if (input) { input.focus(); input.select(); } }, 50);
+        input?.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); submit(); }
+        });
+        dialogEl.querySelector('#disc-apply-btn')?.addEventListener('click', submit);
+        dialogEl.querySelector('#disc-cancel-btn')?.addEventListener('click', () => Modal.close());
+      },
+    });
+  },
+
+  _getBaseCurrency() {
+    const ctx = typeof App !== 'undefined' && App.getStartupContext ? App.getStartupContext() : null;
+    return this._currencyState.baseCurrency
+      || ctx?.pos_profile?.company_currency
+      || ctx?.pos_profile?.currency
+      || 'INR';
+  },
+
+  _getSelectedCurrency() {
+    return this._currencyState.selectedCurrency || this._getBaseCurrency();
+  },
+
+  _getConversionRate() {
+    const selectedCurrency = this._getSelectedCurrency();
+    const baseCurrency = this._getBaseCurrency();
+    if (selectedCurrency === baseCurrency) return 1;
+    const rate = Number(this._currencyState.conversionRate || 0);
+    return rate > 0 ? rate : 1;
+  },
+
+  getCurrencyContext() {
+    return {
+      baseCurrency: this._getBaseCurrency(),
+      selectedCurrency: this._getSelectedCurrency(),
+      conversionRate: this._getConversionRate(),
+      availableCurrencies: Array.isArray(this._currencyState.availableCurrencies)
+        ? [...this._currencyState.availableCurrencies]
+        : [],
+    };
+  },
+
+  convertFromBaseAmount(amount) {
+    const value = Number(amount) || 0;
+    if (this._getSelectedCurrency() === this._getBaseCurrency()) return value;
+    return value / this._getConversionRate();
+  },
+
+  convertToBaseAmount(amount) {
+    const value = Number(amount) || 0;
+    if (this._getSelectedCurrency() === this._getBaseCurrency()) return value;
+    return value * this._getConversionRate();
+  },
+
+  formatMoney(baseAmount, currency = null) {
+    const targetCurrency = currency || this._getSelectedCurrency();
+    const numericBaseAmount = Number(baseAmount) || 0;
+    const value = targetCurrency === this._getBaseCurrency()
+      ? numericBaseAmount
+      : this.convertFromBaseAmount(numericBaseAmount);
+    return Fmt.currency(value, { currency: targetCurrency });
+  },
+
+  formatDualMoney(baseAmount) {
+    const baseCurrency = this._getBaseCurrency();
+    const selectedCurrency = this._getSelectedCurrency();
+    const numericBaseAmount = Number(baseAmount) || 0;
+    if (selectedCurrency === baseCurrency) {
+      return this.formatMoney(numericBaseAmount, baseCurrency);
+    }
+    return `${this.formatMoney(numericBaseAmount, selectedCurrency)} (${Fmt.currency(numericBaseAmount, { currency: baseCurrency })} @ ${Fmt.number(this._getConversionRate())})`;
+  },
+
+  _setCurrencyState(currency, conversionRate = null) {
+    const baseCurrency = this._getBaseCurrency();
+    this._currencyState.baseCurrency = baseCurrency;
+    this._currencyState.selectedCurrency = currency || baseCurrency;
+    this._currencyState.conversionRate = this._currencyState.selectedCurrency === baseCurrency
+      ? 1
+      : (Number(conversionRate || 0) || this._currencyState.conversionRate || 1);
+    this._renderCurrencySelector();
+  },
+
+  _renderCurrencySelector() {
+    const trigger = document.getElementById('quick-action-currency-trigger');
+    const valueEl = document.getElementById('quick-action-currency-value');
+    const listEl = document.getElementById('quick-action-currency-list');
+    const searchEl = document.getElementById('quick-action-currency-search');
+    const baseCurrency = this._getBaseCurrency();
+    const selectedCurrency = this._getSelectedCurrency();
+    const currencies = Array.isArray(this._currencyState.availableCurrencies) && this._currencyState.availableCurrencies.length
+      ? this._currencyState.availableCurrencies
+      : [{ code: baseCurrency, name: baseCurrency, symbol: '', is_default: 1 }];
+
+    if (valueEl) {
+      if (this._currencyState.loading) {
+        valueEl.textContent = 'Loading currency...';
+      } else {
+        valueEl.textContent = `Currency: ${selectedCurrency}`;
+      }
+    }
+
+    if (listEl) {
+      const query = searchEl ? searchEl.value : '';
+      listEl.innerHTML = this._renderCurrencyPopoverItems(currencies, query);
+    }
+
+    if (trigger) {
+      trigger.classList.toggle('is-disabled', !!this._currencyState.loading);
+      trigger.setAttribute('aria-disabled', this._currencyState.loading ? 'true' : 'false');
+    }
+  },
+
+  _getFilteredCurrencies(query = '') {
+    const baseCurrency = this._getBaseCurrency();
+    const currencies = Array.isArray(this._currencyState.availableCurrencies) && this._currencyState.availableCurrencies.length
+      ? this._currencyState.availableCurrencies
+      : [{ code: baseCurrency, name: baseCurrency, symbol: '', is_default: 1 }];
+    const normalized = String(query || '').trim().toLowerCase();
+    if (!normalized) return currencies;
+    return currencies.filter((currency) => {
+      const code = String(currency.code || '').toLowerCase();
+      const name = String(currency.name || '').toLowerCase();
+      return code.includes(normalized) || name.includes(normalized);
+    });
+  },
+
+  _renderCurrencyPopoverItems(currencies = null, query = '') {
+    const rows = currencies || this._getFilteredCurrencies(query);
+    const filteredRows = currencies ? rows.filter((currency) => {
+      const normalized = String(query || '').trim().toLowerCase();
+      if (!normalized) return true;
+      const code = String(currency.code || '').toLowerCase();
+      const name = String(currency.name || '').toLowerCase();
+      return code.includes(normalized) || name.includes(normalized);
+    }) : rows;
+    if (!filteredRows.length) {
+      return `<div class="quick-action-currency-empty">No currencies found</div>`;
+    }
+
+    return filteredRows.map((currency) => {
+      const code = currency.code || '';
+      const label = currency.name && currency.name !== code ? currency.name : code;
+      const selected = code === this._getSelectedCurrency();
+      const currencyCode = escapeHtml(code);
+      const currencyLabel = escapeHtml(label);
+      return `
+        <button
+          type="button"
+          class="quick-action-currency-item${selected ? ' is-selected' : ''}"
+          data-currency-value="${currencyCode}"
+          role="option"
+          aria-selected="${selected ? 'true' : 'false'}"
+        >
+          <span class="quick-action-currency-item-name">${currencyCode}</span>
+          ${label && label !== code ? `<span class="quick-action-currency-item-meta">${currencyLabel}</span>` : ''}
+        </button>
+      `;
+    }).join('');
+  },
+
+  _closeCurrencyPopover({ restoreFocus = false } = {}) {
+    const trigger = document.getElementById('quick-action-currency-trigger');
+    const popover = document.getElementById('quick-action-currency-popover');
+    const searchEl = document.getElementById('quick-action-currency-search');
+    if (!popover || popover.hidden) return;
+    popover.hidden = true;
+    if (searchEl) searchEl.value = '';
+    if (trigger) trigger.setAttribute('aria-expanded', 'false');
+    this._renderCurrencySelector();
+    if (restoreFocus && trigger) trigger.focus();
+  },
+
+  _openCurrencyPopover() {
+    const trigger = document.getElementById('quick-action-currency-trigger');
+    const popover = document.getElementById('quick-action-currency-popover');
+    const searchEl = document.getElementById('quick-action-currency-search');
+    if (!trigger || !popover || this._currencyState.loading) return;
+    popover.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    this._renderCurrencySelector();
+    if (searchEl) searchEl.focus();
+  },
+
+  _toggleCurrencyPopover() {
+    const popover = document.getElementById('quick-action-currency-popover');
+    if (!popover) return;
+    if (popover.hidden) {
+      this._openCurrencyPopover();
+      return;
+    }
+    this._closeCurrencyPopover({ restoreFocus: true });
+  },
+
+  async _initializeCurrencyState() {
+    const baseCurrency = this._getBaseCurrency();
+    this._currencyState.baseCurrency = baseCurrency;
+    this._currencyState.selectedCurrency = this._currencyState.selectedCurrency || baseCurrency;
+    this._currencyState.conversionRate = this._currencyState.selectedCurrency === baseCurrency
+      ? 1
+      : (this._currencyState.conversionRate || 1);
+
+    try {
+      const response = await ApiService.getPosCurrencies();
+      this._currencyState.availableCurrencies = Array.isArray(response?.currencies) && response.currencies.length
+        ? response.currencies
+        : [{ code: baseCurrency, name: baseCurrency, symbol: '', is_default: 1 }];
+      if (response?.company_currency) {
+        this._currencyState.baseCurrency = response.company_currency;
+      }
+    } catch (e) {
+      console.warn('Failed to load POS currencies', e);
+      this._currencyState.availableCurrencies = [{ code: baseCurrency, name: baseCurrency, symbol: '', is_default: 1 }];
+    }
+
+    if (!this._currencyState.availableCurrencies.find((row) => row.code === this._currencyState.selectedCurrency)) {
+      this._currencyState.selectedCurrency = this._currencyState.baseCurrency;
+      this._currencyState.conversionRate = 1;
+    }
+
+    this._renderCurrencySelector();
+  },
+
+  async setCurrency(currency, conversionRate = null) {
+    const targetCurrency = (currency || this._getBaseCurrency()).trim();
+    const baseCurrency = this._getBaseCurrency();
+    const previousCurrency = this._getSelectedCurrency();
+    const previousRate = this._getConversionRate();
+
+    if (targetCurrency === previousCurrency && (conversionRate == null || Number(conversionRate || 0) === previousRate)) {
+      this._renderCurrencySelector();
+      return true;
+    }
+
+    this._currencyState.loading = true;
+    this._renderCurrencySelector();
+
+    try {
+      let resolvedRate = Number(conversionRate || 0);
+      if (targetCurrency === baseCurrency) {
+        resolvedRate = 1;
+      } else if (!(resolvedRate > 0)) {
+        const response = await ApiService.getExchangeRate(targetCurrency, baseCurrency, Fmt.today());
+        resolvedRate = Number(response?.exchange_rate || 0);
+      }
+
+      if (!(resolvedRate > 0)) {
+        throw new Error(`Exchange rate not found for ${targetCurrency}.`);
+      }
+
+      this._currencyState.selectedCurrency = targetCurrency;
+      this._currencyState.conversionRate = resolvedRate;
+      this._currencyState.loading = false;
+      this._renderCurrencySelector();
+      this._refreshCart();
+      return true;
+    } catch (e) {
+      this._currencyState.selectedCurrency = previousCurrency;
+      this._currencyState.conversionRate = previousRate;
+      this._currencyState.loading = false;
+      this._renderCurrencySelector();
+      Toast.error(e.message || 'Failed to update currency.');
+      return false;
+    }
+  },
+
+  _syncResponsiveLayout(container) {
+    const customerBlock = container.querySelector('#pos-customer-block');
+    const mainSlot = container.querySelector('#customer-slot-main');
+    const sidebarSlot = container.querySelector('#customer-slot-sidebar');
+    if (!customerBlock || !mainSlot || !sidebarSlot) return;
+
+    const isMobile = window.matchMedia('(max-width: 768px)').matches;
+    const target = isMobile ? mainSlot : sidebarSlot;
+    if (customerBlock.parentElement !== target) {
+      target.appendChild(customerBlock);
+    }
+    container.classList.toggle('pos-customer-top', isMobile);
+  },
+
+  _bindResponsiveLayout(container) {
+    if (this._responsiveLayoutHandler) {
+      window.removeEventListener('resize', this._responsiveLayoutHandler);
+    }
+    this._responsiveLayoutHandler = () => this._syncResponsiveLayout(container);
+    window.addEventListener('resize', this._responsiveLayoutHandler, { passive: true });
+    this._syncResponsiveLayout(container);
+  },
+
+  _renderOfflineBanner() {
+    const isOffline = typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+    if (!isOffline) return '';
+    return `
+      <div class="pos-offline-banner">
+        You are offline. Cash payments only.
+      </div>
+    `;
+  },
+
+  render(container) {
+    // Reset cart state on navigation so old items don't bleed across tabs.
+    // The held-cart resume flow sets _activeHeldCartId before render() can
+    // fire again, so a real resume is preserved; bare navigation isn't.
+    if (!this._activeHeldCartId) {
+      this._cart = [];
+      this._customer = null;
+      this._customerLoyalty = null;
+      this._transactionDiscountRemoved = false;
+    }
+
+    // Load transaction pricing rules, warehouses and salesmen in background
+    this._container = container;
+    this.loadTransactionRules();
+    this._initWarehouses();
+    this._initSalesmen();
+    this._loadHeldCarts();
+    container.className = 'pos-screen';
+    container.innerHTML = `
+      <div class="pos-screen-content">
+        <!-- Left: Main area -->
+        <div class="pos-main">
+        <div id="pos-network-banner-slot">${this._renderOfflineBanner()}</div>
+        <div id="customer-slot-main" class="customer-slot customer-slot-main"></div>
+        <!-- Item search row -->
+        <div class="item-input-row">
+          <input
+            type="text"
+            id="item-search"
+            class="item-search-input"
+            placeholder="Type here or scan an item to add"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            inputmode="search"
+            enterkeyhint="search"
+          >
+        </div>
+
+        <!-- Item search dropdown -->
+	        <div id="item-search-results" style="display:none; position:relative;">
+	          <div class="customer-search-dropdown" id="item-dropdown" style="position:absolute; top:0; left:14px; right:14px; z-index:100;"></div>
+	        </div>
+
+	        <div class="cart-header-row pos-cart-grid">
+	          <span class="cart-header-name">Name</span>
+          <span class="cart-header-qty">Qty</span>
+          <span class="cart-header-price">Unit Price</span>
+          <span class="cart-header-disc-pct">Disc %</span>
+          <span class="cart-header-disc-amt">Disc Amt</span>
+          <span class="cart-header-rate">Rate</span>
+          <span class="cart-header-amount">Amount</span>
+        </div>
+
+        <!-- Cart table / empty state -->
+        <div class="cart-area" id="cart-area">
+          ${this._renderCartContent()}
+        </div>
+
+        <!-- Bottom actions -->
+        <div class="pos-bottom-bar">
+          ${this._renderBottomActionButton({
+            id: 'btn-clear-cart',
+            label: 'Clear Cart',
+            shortcut: '[F6]',
+            icon: '<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/></svg>'
+          })}
+          ${this._renderBottomActionButton({
+            id: 'btn-hold-cart',
+            label: 'Hold Cart',
+            shortcut: '[F7]',
+            icon: '<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 01-2-2V5a2 2 0 012-2h11l5 5v11a2 2 0 01-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg>'
+          })}
+          ${this._renderBottomActionButton({
+            id: 'btn-scan-bottom',
+            label: 'Scan',
+            className: 'bottom-action-btn-scan',
+            icon: '<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 012-2h2m10 0h2a2 2 0 012 2v2m0 10v2a2 2 0 01-2 2h-2M3 17v2a2 2 0 002 2h2"/><rect x="7" y="7" width="10" height="10" rx="1"/></svg>'
+          })}
+          ${this._renderBottomActionButton({
+            id: 'btn-quick-actions',
+            label: 'Quick Actions',
+            className: 'bottom-action-btn-quick',
+            icon: '<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>'
+          })}
+          ${this._renderWarehousePopoverControl()}
+        </div>
+        </div>
+
+        <!-- Right: Sidebar -->
+        <div class="pos-sidebar">
+        <div id="customer-slot-sidebar" class="customer-slot customer-slot-sidebar">${this._renderCustomerBlock()}</div>
+        <!-- Spacer -->
+        <div class="sidebar-spacer"></div>
+
+        <!-- Collapse toggle -->
+        <div class="sidebar-collapse-btn">
+          <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+        </div>
+
+        <!-- Sales Summary -->
+        <div class="summary-section" id="cart-summary">
+          ${this._renderSummary()}
+        </div>
+
+        <div class="sidebar-bottom-stack">
+          <!-- Total Row -->
+          <div class="summary-total-row" id="cart-total-row">
+            ${this._renderTotalRow()}
+          </div>
+
+          <!-- Payment buttons -->
+          <div class="payment-section" id="payment-grid">
+            ${this._renderPaymentButtons()}
+          </div>
+        </div>
+        </div>
+      </div>
+      <div class="pos-shift-overlay" id="pos-shift-overlay" hidden>
+        <div class="pos-shift-overlay-card">
+          <div class="pos-shift-overlay-title">Shift is not opened</div>
+          <div class="pos-shift-overlay-text">Please open shift to continue billing.</div>
+          <button class="open-shift-btn" id="pos-open-shift-overlay-btn" type="button">Open Shift</button>
+        </div>
+      </div>
+    `;
+
+    this._bindResponsiveLayout(container);
+    this._bindEvents(container);
+    this._bindShiftState(container);
+    this._applyShiftLock(container, typeof App !== 'undefined' && App.getActiveShift ? App.getActiveShift() : null);
+    this._initializeCurrencyState();
+  },
+
+  // ---- Rendering helpers ----
+
+  _renderCartContent() {
+    if (this._cart.length === 0) {
+      return `
+        <div class="cart-empty-state">
+          <div class="cart-empty-icon">
+            <svg width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+              <circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/>
+              <path d="M1 1h4l2.68 13.39a2 2 0 002 1.61h9.72a2 2 0 002-1.61L23 6H6"/>
+            </svg>
+          </div>
+          <div class="cart-empty-title">No items in cart</div>
+          <div class="cart-empty-text">Type in the search row above or press F10</div>
+        </div>
+      `;
+    }
+
+    const breakdown = this._buildCartLineBreakdown();
+    let rows = '';
+    breakdown.lines.forEach((line, idx) => {
+      const item = line.item;
+      const lineBaseAmount = item.price * item.qty;
+      const totalDiscAmt = line.baseDiscAmt + (breakdown.txnAllocByIndex[idx] || 0);
+      const totalDiscPct = lineBaseAmount > 0
+        ? (totalDiscAmt / lineBaseAmount) * 100
+        : 0;
+      const amount = line.finalAmount;
+      const rate = item.qty > 0 ? (amount / item.qty) : 0;
+      const hasRemovableDiscount = !item.discountRemoved && (!!item.pricing_rule || !!item.discPercent);
+      const canGiveDiscount = this._canSalesmanGiveDiscount();
+      const itemName = escapeHtml(item.name);
+      const pricingRuleLabel = escapeHtml(item.pricing_rule || (item.manualDiscount ? 'Manual Discount' : 'Discount Applied'));
+      const discountEditButton = `
+        <button
+          class="offer-tag-edit ${canGiveDiscount ? '' : 'is-disabled'}"
+          data-edit-discount="${item.id}"
+          type="button"
+          title="${canGiveDiscount ? 'Give discount' : 'Select salesman and enable Allow Discount Change in POS Profile'}"
+        >
+          ${item.manualDiscount ? 'Edit Discount' : 'Give Discount'}
+        </button>
+      `;
+      const prBadge = item.discountRemoved
+        ? `<div class="offer-tag offer-tag-removed">Discount removed ${discountEditButton}</div>`
+        : hasRemovableDiscount
+          ? `
+            <div class="offer-tag">
+              <span class="offer-tag-label">${pricingRuleLabel}</span>
+              <button class="offer-tag-remove" data-remove-discount="${item.id}" title="Remove discount" type="button">Remove</button>
+              ${discountEditButton}
+            </div>
+          `
+          : `<div class="offer-tag offer-tag-empty">No offer ${discountEditButton}</div>`;
+      rows += `
+        <div class="cart-item-row pos-cart-grid" data-item-id="${item.id}">
+          <div class="cart-item-cell item-name-col">
+            <div class="item-name-content">
+              <div class="item-name">${itemName}</div>
+              ${prBadge}
+            </div>
+            <button type="button" class="cart-remove-btn" data-item-id="${item.id}" title="Remove item">&times;</button>
+          </div>
+          <div class="cart-item-cell qty-control-cell">${QuantityStepper.render(item.qty, item.id)}</div>
+          <div class="cart-item-cell price-cell">${this.formatMoney(item.price)}</div>
+          <div class="cart-item-cell discount-percent-cell">${Fmt.percent(totalDiscPct)}</div>
+          <div class="cart-item-cell discount-amount-cell">${this.formatMoney(totalDiscAmt)}</div>
+          <div class="cart-item-cell rate-cell">${this.formatMoney(rate)}</div>
+          <div class="cart-item-cell amount-cell">${this.formatMoney(amount)}</div>
+        </div>
+      `;
+    });
+
+    return `
+      <div class="cart-item-list">${rows}</div>
+    `;
+  },
+
+  _buildCartLineBreakdown() {
+    this._refreshTransactionRulesIfStale();
+
+    const itemCount = this._cart.length;
+    let qtyCount = 0;
+    let totalItemDiscount = 0;
+
+    const lines = this._cart.map(item => {
+      const itemDiscountPct = item.discountRemoved ? 0 : (item.discPercent || 0);
+      const baseDiscAmt = item.price * item.qty * (itemDiscountPct / 100);
+      const rate = item.price - (item.price * itemDiscountPct / 100);
+      const lineAmount = rate * item.qty;  // gross amount (tax-inclusive)
+      const hasItemDiscount = !!(item.discountRemoved || item.pricing_rule || itemDiscountPct);
+
+      totalItemDiscount += baseDiscAmt;
+      qtyCount += item.qty;
+
+      return { item, lineAmount, hasItemDiscount, baseDiscAmt };
+    });
+
+    const preTotal = lines.reduce((s, l) => s + l.lineAmount, 0);
+    let nonDiscountedTotal = 0;
+    lines.forEach(l => { if (!l.hasItemDiscount) nonDiscountedTotal += l.lineAmount; });
+
+    let transactionDiscount = 0;
+    let transactionRule = null;
+
+    if (
+      !this._transactionDiscountRemoved &&
+      this._transactionRules &&
+      this._transactionRules.length > 0 &&
+      nonDiscountedTotal > 0
+    ) {
+      for (const rule of this._transactionRules) {
+        const minAmt = parseFloat(rule.min_amt) || 0;
+        const maxAmt = parseFloat(rule.max_amt) || 0;
+        if (preTotal >= minAmt && (maxAmt === 0 || preTotal <= maxAmt)) {
+          transactionRule = rule;
+          break;
+        }
+      }
+
+      if (transactionRule) {
+        if (transactionRule.rate_or_discount === 'Discount Percentage') {
+          const pct = parseFloat(transactionRule.discount_percentage) || 0;
+          transactionDiscount = nonDiscountedTotal * (pct / 100);
+        } else if (transactionRule.rate_or_discount === 'Discount Amount') {
+          transactionDiscount = Math.min(
+            parseFloat(transactionRule.discount_amount) || 0,
+            nonDiscountedTotal
+          );
+        }
+        transactionDiscount = Math.round(transactionDiscount * 100) / 100;
+      }
+    }
+
+    // Allocate bill discount across lines with no item-level discount.
+    const txnAllocByIndex = lines.map(() => 0);
+    if (transactionDiscount > 0 && nonDiscountedTotal > 0) {
+      const eligibleIdx = lines
+        .map((l, i) => (!l.hasItemDiscount ? i : -1))
+        .filter((i) => i >= 0);
+      let allocated = 0;
+      eligibleIdx.forEach((idx, j) => {
+        const l = lines[idx];
+        let share;
+        if (j === eligibleIdx.length - 1) {
+          share = Math.round((transactionDiscount - allocated) * 100) / 100;
+        } else {
+          share = Math.round(transactionDiscount * (l.lineAmount / nonDiscountedTotal) * 100) / 100;
+          allocated += share;
+        }
+        txnAllocByIndex[idx] = share;
+      });
+    }
+
+    // Final displayed amount after item discount + allocated transaction discount.
+    lines.forEach((l, idx) => {
+      const alloc = txnAllocByIndex[idx] || 0;
+      l.finalAmount = Math.max(0, Math.round((l.lineAmount - alloc) * 100) / 100);
+    });
+
+    return {
+      lines,
+      txnAllocByIndex,
+      totalItemDiscount,
+      transactionDiscount,
+      transactionRule,
+      itemCount,
+      qtyCount
+    };
+  },
+
+  _getCartTotals() {
+    const breakdown = this._buildCartLineBreakdown();
+    const {
+      lines, txnAllocByIndex, totalItemDiscount, transactionDiscount, transactionRule, itemCount, qtyCount
+    } = breakdown;
+
+    // Net / tax from discounted inclusive (or exclusive) line amounts.
+    let subtotal = 0, totalTax = 0;
+
+    lines.forEach((l, idx) => {
+      const alloc = txnAllocByIndex[idx] || 0;
+      const finalAmount = Math.max(0, Math.round((l.lineAmount - alloc) * 100) / 100);
+
+      const taxRatePct = (l.item.tax_rate || 0) / 100;
+      if (l.item.tax_inclusive && taxRatePct > 0) {
+        const lineNet = finalAmount / (1 + taxRatePct);
+        subtotal += lineNet;
+        totalTax += finalAmount - lineNet;
+      } else {
+        subtotal += finalAmount;
+        totalTax += finalAmount * taxRatePct;
+      }
+    });
+
+    const totalDiscount = totalItemDiscount + transactionDiscount;
+    // Bill discount is already inside finalAmount per line; do not subtract again.
+    const totalBeforeRoundOff = subtotal + totalTax;
+
+    // Custom Round Half Up: decimal >= 0.50 rounds UP, else DOWN. 10.50 -> 11, 10.49 -> 10.
+    // Mirrors api/invoice.py:1648–1656 which rounds doc.grand_total (display currency)
+    // then derives base_rounded_total = rounded_total * conversion_rate.
+    const roundHalfUp = (val) => {
+      const decimalPart = val - Math.floor(val);
+      return decimalPart >= 0.499999 ? Math.floor(val) + 1 : Math.floor(val);
+    };
+
+    const isForeignCurrency = this._getSelectedCurrency() !== this._getBaseCurrency();
+    const conversionRate = this._getConversionRate();
+
+    let baseTotal, baseRoundOff, displayTotal, displayRoundOff;
+    if (isForeignCurrency) {
+      // Round in display currency; derive base by back-conversion so the
+      // identity baseTotal = displayTotal * conversionRate holds (matches
+      // server-side base_rounded_total = rounded_total * conversion_rate).
+      const displayTotalRaw = totalBeforeRoundOff / conversionRate;
+      displayTotal = roundHalfUp(displayTotalRaw);
+      displayRoundOff = Number((displayTotal - displayTotalRaw).toFixed(2));
+      baseTotal = displayTotal * conversionRate;
+      baseRoundOff = baseTotal - totalBeforeRoundOff;
+    } else {
+      baseTotal = roundHalfUp(totalBeforeRoundOff);
+      baseRoundOff = baseTotal - totalBeforeRoundOff;
+      displayTotal = Number(baseTotal.toFixed(2));
+      displayRoundOff = Number(baseRoundOff.toFixed(2));
+    }
+
+    const displaySubtotal = Number(this.convertFromBaseAmount(subtotal).toFixed(2));
+    const displayItemDiscount = Number(this.convertFromBaseAmount(totalItemDiscount).toFixed(2));
+    const displayTransactionDiscount = Number(this.convertFromBaseAmount(transactionDiscount).toFixed(2));
+    const displayTax = Number(this.convertFromBaseAmount(totalTax).toFixed(2));
+    const displayTotalDiscount = Number(this.convertFromBaseAmount(totalDiscount).toFixed(2));
+
+    return {
+      subtotal: displaySubtotal,
+      totalDiscount: displayTotalDiscount,
+      totalItemDiscount: displayItemDiscount,
+      totalTax: displayTax,
+      roundOff: displayRoundOff,
+      total: displayTotal,
+      baseSubtotal: subtotal,
+      baseTotalDiscount: totalDiscount,
+      baseTotalItemDiscount: totalItemDiscount,
+      baseTotalTax: totalTax,
+      baseRoundOff,
+      baseTotal,
+      itemCount,
+      qtyCount,
+      transactionDiscount: displayTransactionDiscount,
+      baseTransactionDiscount: transactionDiscount,
+      transactionRule,
+      currency: this._getSelectedCurrency(),
+      baseCurrency: this._getBaseCurrency(),
+      conversionRate: this._getConversionRate(),
+    };
+  },
+
+  _renderSummary() {
+  const t = this._getCartTotals();
+  const activeRules = [];
+
+  this._cart.forEach((item) => {
+    if (
+      !item.discountRemoved &&
+      item.pricing_rule &&
+      !activeRules.find((r) => r.name === item.pricing_rule)
+    ) {
+      const discAmt =
+        item.price * item.qty * ((item.discPercent || 0) / 100);
+
+      activeRules.push({
+        name: item.pricing_rule,
+        item: item.name,
+        discount: discAmt,
+      });
+    }
+  });
+
+  const availableTransactionRule =
+    this._getAvailableTransactionRule();
+
+  if (t.transactionRule && t.transactionDiscount > 0) {
+    const trLabel =
+      t.transactionRule.title || t.transactionRule.name;
+
+    activeRules.push({
+      name: trLabel,
+      item: "Transaction",
+      discount: t.transactionDiscount,
+      isTransaction: true,
+    });
+  }
+
+  const rulesHtml =
+    activeRules.length > 0
+      ? `
+        <div class="pricing-rules-banner">
+          <div class="pricing-rules-title">Applied Offers</div>
+          ${activeRules
+            .map(
+              (r) => `
+              <div class="pricing-rule-row">
+                <span class="pricing-rule-name">
+                  ${r.isTransaction ? "★ " : ""}${escapeHtml(r.name)}
+                </span>
+
+                <span class="pricing-rule-actions">
+                  ${
+                    r.isTransaction
+                      ? `<button
+                          class="pricing-rule-remove-btn"
+                          type="button"
+                          data-remove-transaction-offer="1">
+                          Remove
+                        </button>`
+                      : ""
+                  }
+
+                  <span class="pricing-rule-saving">
+                    -${this.formatMoney(r.discount)}
+                  </span>
+                </span>
+              </div>
+            `
+            )
+            .join("")}
+        </div>
+      `
+      : "";
+
+  const removedTransactionOfferHtml =
+    this._transactionDiscountRemoved && availableTransactionRule
+      ? `
+        <div class="pricing-rules-banner pricing-rules-banner-muted">
+          <div class="pricing-rules-title">Offer Removed</div>
+          <div class="pricing-rule-removed-note">
+            ${
+              availableTransactionRule.title ||
+              availableTransactionRule.name
+            } was removed for this bill.
+          </div>
+        </div>
+      `
+      : "";
+
+  const txnDiscRow =
+    t.transactionDiscount > 0
+      ? `
+        <div class="summary-row">
+          <span class="summary-row-label">
+            Bill Discount (${
+              t.transactionRule.title || t.transactionRule.name
+            })
+          </span>
+          <span class="summary-row-value text-discount">
+            -${Fmt.currency(t.transactionDiscount, {
+              currency: t.currency,
+            })}
+          </span>
+        </div>
+      `
+      : "";
+
+  const totalDiscount = t.totalItemDiscount + t.transactionDiscount;
+  const grossSubtotal = t.subtotal + totalDiscount;
+  const discountPct =
+    grossSubtotal > 0 ? (totalDiscount / grossSubtotal) * 100 : 0;
+
+  return `
+    <div class="summary-section-title">Sales Summary</div>
+
+    ${rulesHtml}
+    ${removedTransactionOfferHtml}
+
+    <div class="summary-rows">
+      <div class="summary-row">
+        <span class="summary-row-label">
+          Sub Total
+        </span>
+        <span class="summary-row-value">
+          ${Fmt.currency(t.subtotal, { currency: t.currency })}
+        </span>
+      </div>
+
+      ${
+        totalDiscount > 0
+          ? `
+        <div class="summary-row highlight-discount">
+          <span class="summary-row-label">
+            <span class="discount-icon"></span>
+            Total Savings (${Fmt.percent(discountPct)})
+          </span>
+          <span class="summary-row-value text-discount">
+            -${Fmt.currency(totalDiscount, {
+              currency: t.currency,
+            })}
+          </span>
+        </div>
+      `
+          : ""
+      }
+
+      ${txnDiscRow}
+
+      <div class="summary-row">
+        <span class="summary-row-label">Tax</span>
+        <span class="summary-row-value">
+          ${Fmt.currency(t.totalTax, { currency: t.currency })}
+        </span>
+      </div>
+
+      ${
+        Math.abs(t.roundOff) > 0.001
+          ? `
+      <div class="summary-row">
+        <span class="summary-row-label">Round Off</span>
+        <span class="summary-row-value">
+          ${Fmt.currency(t.roundOff, { currency: t.currency })}
+        </span>
+      </div>
+      `
+          : ""
+      }
+    </div>
+  `;
+	},
+
+	  _renderTotalRow() {
+    const t = this._getCartTotals();
+    return `
+      <div class="summary-total-container">
+        <div class="summary-inline${t.qtyCount > 10 ? ' high-qty' : ''}">
+          <span class="summary-inline-cell">Items: ${t.itemCount}</span>
+          <span class="summary-inline-cell">Qty: ${t.qtyCount}</span>
+        </div>
+        <div class="summary-total-main">
+          <span class="summary-total-label">Total</span>
+          <div class="summary-total-amount">${Fmt.currency(t.total, { currency: t.currency })}</div>
+        </div>
+      </div>
+    `;
+  },
+
+    _renderPaymentButtons() {
+    const hasCart = this._cart.length > 0;
+    const isOffline = typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+    const startupMethods = typeof App !== 'undefined' && App.getPaymentMethods ? App.getPaymentMethods() : [];
+    
+    const methods = startupMethods.length ? startupMethods : [{ name: 'Cash', is_default: 1 }];
+    const canPay = hasCart;
+    const nonCashDisabled = isOffline || !hasCart;
+
+    const getBtnClass = (pm) => {
+      const isCash = /cash/i.test(pm.name);
+      if (isCash) return 'pay-btn-cash' + (canPay ? ' pay-btn-enabled' : '');
+      return 'pay-btn-secondary';
+    };
+
+    const getBtnAttr = (pm) => {
+      const isCash = /cash/i.test(pm.name);
+      if (isCash) return canPay ? '' : 'disabled';
+      return nonCashDisabled ? 'disabled' : '';
+    };
+
+    const getShortcut = (idx) => {
+      const shortcuts = ['[F1]', '[F2]', '[F3]', '[F4]', '[F5]'];
+      return shortcuts[idx] || '';
+    };
+
+    const getDisplayLabel = (name) => {
+      if (/cash/i.test(name)) return 'Cash';
+      if (/upi/i.test(name)) return 'UPI';
+      if (/card|credit/i.test(name)) return 'Card';
+      return name;
+    };
+
+    const cashMethods = methods.filter(pm => /cash/i.test(pm.name));
+    const otherMethods = methods.filter(pm => !/cash/i.test(pm.name));
+
+    return `
+      ${cashMethods.map((pm, i) => `
+        <button type="button" class="${getBtnClass(pm)}" ${getBtnAttr(pm)} data-payment="cash">
+          <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="3"/></svg>
+          ${escapeHtml(getDisplayLabel(pm.name))} <span class="pay-btn-shortcut">${getShortcut(i)}</span>
+        </button>
+      `).join('')}
+      <div class="pay-row-3">
+        ${otherMethods.slice(0, 2).map((pm, i) => {
+          const type = /upi/i.test(pm.name) ? 'upi' : (/card|credit/i.test(pm.name) ? 'card' : 'other');
+          return `
+            <button type="button" class="pay-btn-secondary" ${getBtnAttr(pm)} data-payment="${type}">
+              ${escapeHtml(getDisplayLabel(pm.name))} <span class="pay-btn-shortcut">${getShortcut(i + cashMethods.length)}</span>
+            </button>
+          `;
+        }).join('')}
+        <button type="button" class="pay-btn-secondary pay-btn-secondary-split" ${canPay ? '' : 'disabled'} data-payment="split">Split</button>
+      </div>
+    `;
+  },
+
+  _refreshNetworkStateUI() {
+    const bannerSlot = document.getElementById('pos-network-banner-slot');
+    if (bannerSlot) {
+      bannerSlot.innerHTML = this._renderOfflineBanner();
+    }
+
+    const paymentGrid = document.getElementById('payment-grid');
+    if (paymentGrid) {
+      paymentGrid.innerHTML = this._renderPaymentButtons();
+    }
+  },
+
+_refreshCart() {
+  if (!this._cart.length && typeof PaymentModal !== 'undefined' && PaymentModal.clearActiveDraftSession) {
+    PaymentModal.clearActiveDraftSession();
+    this._activeHeldCartId = null;
+  }
+
+  const cartArea = document.getElementById('cart-area');
+  if (cartArea) cartArea.innerHTML = this._renderCartContent();
+
+  const summary = document.getElementById('cart-summary');
+  if (summary) summary.innerHTML = this._renderSummary();
+
+  const totalRow = document.getElementById('cart-total-row');
+  if (totalRow) totalRow.innerHTML = this._renderTotalRow();
+
+  this._refreshNetworkStateUI();
+
+  this._refreshResumeCartButtonState();
+  EventBus.emit(Events.CART_UPDATED, this._cart);
+},
+
+  _renderItemSearchResults(results, itemDropdown, itemResultsWrap) {
+    if (!itemDropdown || !itemResultsWrap) return;
+    if (results && results.length > 0) {
+      itemDropdown.innerHTML = results.map(item => `
+        <div class="customer-search-item" data-item-id="${item.id}">
+          <div>
+            <div style="font-weight:500;">${escapeHtml(item.name)}</div>
+            <div class="item-search-meta">
+              <span>${escapeHtml(item.sku)} &middot; ${this.formatMoney(item.price)}</span>
+              <span class="item-search-stock${this._getItemStockClassNames(item)}">
+                Stock: ${Fmt.number(this._getItemAvailableQty(item))}${this._getItemStockBadge(item)}
+              </span>
+            </div>
+          </div>
+        </div>
+      `).join('');
+      itemResultsWrap.style.display = 'block';
+      return;
+    }
+
+    itemDropdown.innerHTML = '<div class="customer-search-item" style="color:var(--text-muted);">No items found</div>';
+    itemResultsWrap.style.display = 'block';
+  },
+
+  // ---- Cart operations ----
+
+  _hasSelectedCustomer() {
+    return !!(this._customer && this._customer.id);
+  },
+
+  _ensureCustomerSelectedForHold() {
+    if (this._hasSelectedCustomer()) return true;
+    Toast.warning('Please select or create a customer before holding the cart.');
+    const customerSearch = document.getElementById('customer-search');
+    const customerResults = document.getElementById('customer-results');
+    if (customerSearch) customerSearch.focus();
+    if (customerResults) customerResults.style.display = 'block';
+    return false;
+  },
+
+  _ensureCustomerSelectedForPayment() {
+    if (this._hasSelectedCustomer()) return true;
+    Toast.warning('Please select or create a customer before payment.');
+    const customerSearch = document.getElementById('customer-search');
+    const customerResults = document.getElementById('customer-results');
+    if (customerSearch) customerSearch.focus();
+    if (customerResults) customerResults.style.display = 'block';
+    return false;
+  },
+
+  _ensureTerminalPaymentReady(method) {
+    const label = method === 'upi' ? 'UPI' : 'Card';
+
+    if (!this._cart.length) {
+      Toast.warning(`Add items to the cart before starting ${label} payment.`);
+      return false;
+    }
+
+    const totals = this._getCartTotals();
+    if (!(Number(totals.total) > 0)) {
+      Toast.warning(`Cart total must be greater than zero to start a ${label} payment.`);
+      return false;
+    }
+
+    const isOffline = typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+    if (isOffline) {
+      Toast.warning(`${label} terminal payments are unavailable while offline. Please use cash.`);
+      return false;
+    }
+
+    return true;
+  },
+
+  _canUseReturns() {
+    const ctx = typeof App !== 'undefined' && App.getStartupContext ? App.getStartupContext() : null;
+    return Number(ctx?.pos_profile?.enable_return || 0) === 1;
+  },
+
+  _getReturnInvoiceLimit() {
+    const ctx = typeof App !== 'undefined' && App.getStartupContext ? App.getStartupContext() : null;
+    return Math.max(Number(ctx?.pos_profile?.return_invoice_limit || 1), 3);
+  },
+
+  _getReturnRefundModes() {
+    const startupMethods = typeof App !== 'undefined' && App.getPaymentMethods
+      ? App.getPaymentMethods()
+      : [];
+    const methods = Array.isArray(startupMethods) ? startupMethods : [];
+    const returnable = methods.filter(method => Number(method.allow_in_returns || 0) === 1);
+    const source = returnable.length ? returnable : methods;
+    return source
+      .map(method => method.name)
+      .filter(Boolean);
+  },
+
+  _ensureCartEmptyForReturn() {
+    if (this._cart.length === 0) return true;
+    Toast.warning('Clear or hold the current cart before starting a return.');
+    return false;
+  },
+
+  async addItem(item) {
+    if (!this._ensureShiftOpen('Please open shift first to add items.')) return false;
+    const existing = this._cart.find(c => c.id === item.id);
+    const cartItem = existing ? { ...existing, ...item } : item;
+    const nextQty = existing ? existing.qty + 1 : 1;
+    if (!(await this._validateItemCanBeAdded(cartItem, nextQty))) return false;
+    if (existing) {
+      existing.available_qty = cartItem.available_qty ?? cartItem.stock ?? existing.available_qty;
+      existing.stock = cartItem.stock ?? cartItem.available_qty ?? existing.stock;
+      existing.custom_low_stock_warning_qty =
+        cartItem.custom_low_stock_warning_qty ?? existing.custom_low_stock_warning_qty;
+      existing.qty += 1;
+    } else {
+      this._cart.push({
+        id: cartItem.id,
+        name: cartItem.name,
+        sku: cartItem.sku || cartItem.id,
+        barcode: cartItem.barcode,
+        price: cartItem.price,
+        tax_rate: cartItem.tax_rate ?? 0,
+        tax_inclusive: !!cartItem.tax_inclusive,
+        available_qty: cartItem.available_qty ?? cartItem.stock ?? null,
+        stock: cartItem.stock ?? cartItem.available_qty ?? null,
+        custom_low_stock_warning_qty: cartItem.custom_low_stock_warning_qty ?? 0,
+        qty: 1,
+        discPercent: cartItem.discount_percentage || 0,
+        pricing_rule: cartItem.pricing_rule || '',
+        discountRemoved: false,
+        manualDiscount: false,
+        warehouse: this._selectedWarehouse || '',
+        uom: cartItem.uom || 'Nos',
+        must_be_whole_number: cartItem.must_be_whole_number ? 1 : 0,
+      });
+    }
+    const flashItemId = existing ? existing.id : cartItem.id;
+    this._refreshCart();
+    requestAnimationFrame(() => {
+      const row = document.querySelector(`[data-item-id="${CSS.escape(String(flashItemId))}"]`);
+      if (row) {
+        row.classList.remove('cart-item-flash');
+        void row.offsetWidth;
+        row.classList.add('cart-item-flash');
+        row.addEventListener('animationend', () => row.classList.remove('cart-item-flash'), { once: true });
+      }
+    });
+    if (item.pricing_rule) {
+      Toast.success(`${item.name} added — Offer: ${item.pricing_rule}`);
+    } else {
+      Toast.success(`${item.name} added to cart`);
+    }
+    EventBus.emit(Events.ITEM_ADDED, item);
+    return true;
+  },
+
+  async updateQty(itemId, delta) {
+    if (!this._ensureShiftOpen('Please open shift first to update quantities.')) return;
+    const item = this._cart.find(c => c.id === itemId);
+    if (!item) return;
+
+    const nextQty = item.qty + delta;
+    if (delta > 0 && !(await this._validateItemCanBeAdded(item, nextQty))) {
+      return;
+    }
+
+    item.qty += delta;
+
+    if (item.qty <= 0) {
+      this._cart = this._cart.filter(c => c.id !== itemId);
+      this._refreshCart();
+      return;
+    }
+
+    this._refreshCart();
+
+    if (!item.discountRemoved) {
+      await this._syncCartItemPricing(item);
+      this._refreshCart();
+    }
+  },
+
+  async setQty(itemId, newQty) {
+    if (!this._ensureShiftOpen('Please open shift first to update quantities.')) return;
+    const item = this._cart.find(c => c.id === itemId);
+    if (!item) return;
+
+    if (newQty <= 0) {
+      this._cart = this._cart.filter(c => c.id !== itemId);
+      this._refreshCart();
+      return;
+    }
+
+    if (newQty > item.qty && !(await this._validateItemCanBeAdded(item, newQty))) return;
+
+    item.qty = newQty;
+    this._refreshCart();
+
+    if (!item.discountRemoved) {
+      await this._syncCartItemPricing(item);
+      this._refreshCart();
+    }
+  },
+
+  _startInlineQtyEdit(spanEl) {
+    if (spanEl.querySelector('input')) return;
+
+    const stepper = spanEl.closest('.qty-stepper');
+    const itemId = stepper?.querySelector('.qty-inc')?.dataset.itemId;
+    if (!itemId) return;
+
+    const currentQty = parseFloat(spanEl.textContent) || 1;
+
+    const cartItem = this._cart.find((c) => c.id === itemId);
+    const availableQty = cartItem
+      ? Number(cartItem.available_qty ?? cartItem.stock ?? NaN)
+      : NaN;
+    const hasStockInfo = Number.isFinite(availableQty) && availableQty >= 0;
+    const allowDecimal = cartItem && !cartItem.must_be_whole_number;
+
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = allowDecimal ? '0.001' : '1';
+    input.step = allowDecimal ? '0.001' : '1';
+    if (hasStockInfo) {
+      input.max = String(allowDecimal ? availableQty : Math.max(1, Math.floor(availableQty)));
+    }
+    input.value = currentQty;
+    input.className = 'qty-inline-input';
+    input.inputMode = allowDecimal ? 'decimal' : 'numeric';
+    input.autocomplete = 'off';
+    input.setAttribute('enterkeyhint', 'done');
+
+    spanEl.textContent = '';
+    spanEl.appendChild(input);
+    input.focus();
+    input.select();
+
+    const restore = () => { spanEl.textContent = currentQty; };
+
+    const commit = () => {
+      const raw = (input.value || '').trim();
+      restore();
+
+      const parsed = Number(raw);
+      if (!raw || !Number.isFinite(parsed)) {
+        Toast.warning('Enter a numeric quantity.');
+        return;
+      }
+      if (!allowDecimal && !Number.isInteger(parsed)) {
+        Toast.warning(`Quantity must be a whole number for ${cartItem?.uom || 'this item'} (you entered ${raw}).`);
+        return;
+      }
+      if (parsed <= 0) {
+        Toast.warning('Quantity must be greater than 0. Use the remove button to drop the item.');
+        return;
+      }
+      if (hasStockInfo && parsed > availableQty) {
+        Toast.warning(
+          `Only ${allowDecimal ? availableQty : Math.floor(availableQty)} in stock for ${cartItem.name || 'this item'}.`
+        );
+        return;
+      }
+
+      if (parsed !== currentQty) {
+        this.setQty(itemId, parsed);
+      }
+    };
+
+    input.addEventListener('blur', commit, { once: true });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
+      if (e.key === 'Escape') {
+        input.removeEventListener('blur', commit);
+        restore();
+      }
+    });
+  },
+
+
+  removeItem(itemId) {
+    if (!this._ensureShiftOpen('Please open shift first to edit the cart.')) return;
+    this._cart = this._cart.filter(c => c.id !== itemId);
+    this._refreshCart();
+  },
+
+  removeDiscount(itemId) {
+    if (!this._ensureShiftOpen('Please open shift first to edit item discounts.')) return;
+    const item = this._cart.find(c => c.id === itemId);
+    if (!item) return;
+    if (!item.discountRemoved && !item.pricing_rule && !(item.discPercent > 0)) return;
+    item.discPercent = 0;
+    item.pricing_rule = '';
+    item.discountRemoved = true;
+    item.manualDiscount = false;
+    this._refreshCart();
+    Toast.info(`Discount removed for ${item.name}`);
+  },
+
+  removeTransactionOffer() {
+    if (!this._ensureShiftOpen('Please open shift first to edit bill offers.')) return;
+    const totals = this._getCartTotals();
+    if (!(totals.transactionRule && totals.transactionDiscount > 0)) return;
+    this._transactionDiscountRemoved = true;
+    this._refreshCart();
+    Toast.info(`${totals.transactionRule.title || totals.transactionRule.name} removed for this bill`);
+  },
+
+  clearCart() {
+    if (!this._ensureShiftOpen('Please open shift first to clear the cart.')) return;
+    if (typeof PaymentModal !== 'undefined' && PaymentModal.clearActiveDraftSession) {
+      PaymentModal.clearActiveDraftSession();
+    }
+    this._activeHeldCartId = null;
+    this._cart = [];
+    this._customer = null;
+    this._customerLoyalty = null;
+    this._transactionDiscountRemoved = false;
+    this._refreshCart();
+    // Clear customer search
+    const custSearch = document.getElementById('customer-search');
+    if (custSearch) custSearch.value = '';
+    // Clear loyalty badge
+    const loyaltyBadge = document.getElementById('loyalty-badge');
+    if (loyaltyBadge) loyaltyBadge.style.display = 'none';
+    EventBus.emit(Events.CART_CLEARED);
+  },
+
+  loadDraftInvoice(invoice) {
+    if (!invoice || !Array.isArray(invoice.items) || !invoice.items.length) {
+      Toast.warning('Draft invoice has no items to continue.');
+      return false;
+    }
+
+    if (typeof PaymentModal !== 'undefined' && PaymentModal.clearActiveDraftSession) {
+      PaymentModal.clearActiveDraftSession();
+    }
+    this._activeHeldCartId = null;
+
+    this._cart = invoice.items.map((item) => ({
+      id: item.item_code,
+      name: item.name || item.item_code,
+      sku: item.item_code,
+      price: Number(item.base_price_list_rate || item.base_rate || ((Number(item.price_list_rate || item.rate || 0)) * Number(invoice.conversion_rate || 1)) || 0),
+      qty: Number(item.qty || 0),
+      discPercent: Number(item.discount_percentage || 0),
+      pricing_rule: item.pricing_rule || '',
+      discountRemoved: false,
+      manualDiscount: false,
+      tax_rate: 0,
+      tax_inclusive: false,
+      available_qty: null,
+      stock: null,
+      custom_low_stock_warning_qty: 0,
+    }));
+
+    this._customer = {
+      id: invoice.customer_id || invoice.customer,
+      name: invoice.customer || invoice.customer_id,
+      phone: invoice.phone || '',
+    };
+    this._setCurrencyState(invoice.currency || this._getBaseCurrency(), invoice.conversion_rate || 1);
+    this._transactionDiscountRemoved = false;
+
+    if (typeof PaymentModal !== 'undefined' && PaymentModal._setActiveDraftSession) {
+      PaymentModal._setActiveDraftSession({
+        invoiceName: invoice.id,
+        invoiceDoctype: invoice.doctype || 'POS Invoice',
+        // Resume the same draft invoice id, but start payment selection fresh.
+        // This allows a cancelled UPI/Card draft to continue with any other payment method.
+        payments: [],
+        selectedMethod: null,
+      });
+    }
+
+    this._refreshCart();
+
+    const customerSearch = document.getElementById('customer-search');
+    if (customerSearch) customerSearch.value = this._customer.name || '';
+
+    return true;
+  },
+  
+  _isOfflineMode() {
+    return typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+  },
+
+  async _applyOfflineStockSnapshotToItem(item) {
+    if (!item || typeof OfflineDbService === 'undefined') return item;
+    const itemCode = item.id || item.item_code;
+    if (!itemCode) return item;
+
+    const stockRow = await OfflineDbService.get('stock_snapshot', itemCode);
+    if (!stockRow) {
+      return { ...item };
+    }
+
+    return {
+      ...item,
+      available_qty: stockRow.available_qty ?? stockRow.stock ?? item.available_qty ?? item.stock ?? null,
+      stock: stockRow.stock ?? stockRow.available_qty ?? item.stock ?? item.available_qty ?? null,
+      custom_low_stock_warning_qty:
+        stockRow.custom_low_stock_warning_qty ?? item.custom_low_stock_warning_qty ?? 0,
+    };
+  },
+
+  async _refreshItemStockForValidation(item) {
+    if (!item) return item;
+
+    if (this._isOfflineMode()) {
+      const offlineItem = await this._applyOfflineStockSnapshotToItem(item);
+      if (offlineItem && offlineItem !== item) {
+        Object.assign(item, offlineItem);
+      }
+      return item;
+    }
+
+    try {
+      const snapshot = await ApiService.getItemStockSnapshot(item.id || item.item_code, this._getSearchWarehouse());
+      if (snapshot) {
+        item.available_qty = snapshot.available_qty ?? snapshot.stock ?? item.available_qty ?? item.stock ?? null;
+        item.stock = snapshot.stock ?? snapshot.available_qty ?? item.stock ?? item.available_qty ?? null;
+        item.custom_low_stock_warning_qty =
+          snapshot.custom_low_stock_warning_qty ?? item.custom_low_stock_warning_qty ?? 0;
+      }
+    } catch (error) {
+      console.warn('Failed to refresh live stock snapshot for item validation', error);
+    }
+
+    return item;
+  },
+
+  async _searchOfflineItems(query = '', limit = 50) {
+    const rows = await OfflineDbService.getAll('items');
+    const q = String(query || '').trim().toLowerCase();
+    const selectedWarehouse = String(this._getSearchWarehouse() || '').trim();
+    const showOutOfStock = this._shouldShowOutOfStock();
+
+    const filtered = rows.filter((item) => {
+      const itemWarehouse = String(item.warehouse || '').trim();
+      if (selectedWarehouse && !itemWarehouse) return false;
+      if (selectedWarehouse && itemWarehouse !== selectedWarehouse) {
+        return false;
+      }
+      if (!showOutOfStock && Number(item.available_qty ?? item.stock ?? 0) <= 0) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        String(item.name || '').toLowerCase().includes(q) ||
+        String(item.sku || '').toLowerCase().includes(q) ||
+        String(item.barcode || '').toLowerCase().includes(q) ||
+        String(item.item_id || item.id || '').toLowerCase().includes(q)
+      );
+    }).map((item) => this._normalizeOfflineCachedItem(item)).filter(Boolean);
+
+    return Promise.all(
+      filtered
+        .slice(0, limit)
+        .map((item) => this._applyOfflineStockSnapshotToItem(item))
+    );
+  },
+
+  _normalizeOfflineCachedItem(item) {
+    if (!item) return null;
+    return { ...item };
+  },
+
+  async _findOfflineItemByBarcode(barcode) {
+    const rows = await OfflineDbService.getAll('items');
+    const code = String(barcode || '').trim();
+    const selectedWarehouse = String(this._getSearchWarehouse() || '').trim();
+    const item = rows.find((item) => (
+      String(item.barcode || '').trim() === code
+      && (!selectedWarehouse || String(item.warehouse || '').trim() === selectedWarehouse)
+    )) || null;
+    return this._normalizeOfflineCachedItem(item);
+  },
+
+  async _searchOfflineCustomers(query = '', limit = 20) {
+    const q = String(query || '').trim().toLowerCase();
+
+    const cachedCustomers = await OfflineDbService.getAll('customers');
+    const seenCustomers = new Set();
+    const dedupedCustomers = cachedCustomers.filter((customer) => {
+      const key = [
+        String(customer.phone || '').trim().toLowerCase(),
+        String(customer.name || '').trim().toLowerCase(),
+      ].join('|');
+
+      if (seenCustomers.has(key)) return false;
+      seenCustomers.add(key);
+      return true;
+    });
+
+    const filtered = dedupedCustomers.filter((customer) => {
+
+      if (!q) return true;
+      return (
+        String(customer.name || '').toLowerCase().includes(q) ||
+        String(customer.phone || '').toLowerCase().includes(q) ||
+        String(customer.email || '').toLowerCase().includes(q) ||
+        String(customer.id || '').toLowerCase().includes(q)
+      );
+    });
+
+    return filtered.slice(0, limit);
+  },
+
+  async _cacheItems(items = []) {
+    if (!Array.isArray(items) || !items.length || typeof OfflineDbService === 'undefined') return;
+    await Promise.all(items.map((item) => OfflineDbService.put('items', {
+      id: item.id,
+      name: item.name,
+      sku: item.sku || item.id,
+      barcode: item.barcode || '',
+      price: Number(item.price || 0),
+      rate: Number(item.rate ?? item.price ?? 0),
+      price_list_rate: Number(item.price_list_rate ?? item.price ?? item.rate ?? 0),
+      available_qty: item.available_qty ?? item.stock ?? null,
+      stock: item.stock ?? item.available_qty ?? null,
+      warehouse: item.warehouse || '',
+      warehouse_name: item.warehouse_name || item.warehouse || '',
+      uom: item.uom || 'Nos',
+      must_be_whole_number: item.must_be_whole_number ? 1 : 0,
+      cached_at: new Date().toISOString(),
+    })));
+  },
+
+  async _cacheCustomers(customers = []) {
+    if (!Array.isArray(customers) || !customers.length || typeof OfflineDbService === 'undefined') return;
+    await Promise.all(customers.map((customer) => OfflineDbService.put('customers', {
+      id: customer.id,
+      name: customer.name,
+      phone: customer.phone || '',
+      email: customer.email || '',
+      credit_balance: Number(customer.credit_balance || 0),
+      is_offline_customer: !!customer.is_offline_customer,
+      offline_customer_id: customer.offline_customer_id || '',
+      cached_at: new Date().toISOString(),
+    })));
+  },
+
+  // ---- Event binding ----
+  _handlePointerActivation(event, callback) {
+  const type = event.type;
+  const target = event.currentTarget;
+
+  if (type === 'pointerdown') {
+    if (event.button != null && event.button !== 0) return;
+    if (target) {
+      target.dataset.pointerActivated = '1';
+      window.setTimeout(() => {
+        if (target.dataset.pointerActivated === '1') {
+          delete target.dataset.pointerActivated;
+        }
+      }, 400);
+    }
+    callback();
+    return;
+  }
+
+  if (type === 'click') {
+    if (target?.dataset.pointerActivated === '1') {
+      delete target.dataset.pointerActivated;
+      return;
+    }
+    callback();
+  }
+},
+
+  _bindEvents(container) {
+    // Page-lifetime subscriptions — bind once. The router re-renders POS on
+    // every navigation back to /pos, which used to stack a new EventBus
+    // subscriber and a new document keydown/click listener every visit. After
+    // a few round-trips, F1 fired _triggerPayment N times and PAYMENT_COMPLETE
+    // ran N cart syncs. Use this._container inside handlers so they always see
+    // the freshly-rendered DOM instead of a stale closure capture.
+    if (!this._globalListenersBound) {
+      this._globalListenersBound = true;
+
+      // Clear stale caches after every successful payment
+      EventBus.on(Events.PAYMENT_COMPLETE, (result) => {
+        this._itemBrowseCache = null;
+        this.loadTransactionRules();
+        this._syncHeldCartAfterPayment(result, this._container);
+      });
+
+      // Global keyboard shortcuts (must be page-lifetime — stacking these on every
+      // _bindEvents call caused F1 to fire N times after a few /pos round-trips).
+      //   F1–F5 → trigger nth visible payment method
+      //   F6    → Clear Cart
+      //   F10   → focus the item-search input
+      document.addEventListener('keydown', (e) => {
+        // Only when POS is the active route.
+        if (typeof Router !== 'undefined' && typeof Router.getCurrentRoute === 'function') {
+          const route = Router.getRouteId(Router.getCurrentRoute());
+          if (route !== 'pos') return;
+        }
+
+        const key = e.key;
+        if (key === 'F1' || key === 'F2' || key === 'F3' || key === 'F4' || key === 'F5') {
+          const idx = parseInt(key.slice(1), 10) - 1;
+          const buttons = Array.from(document.querySelectorAll('[data-payment]'))
+            .filter((b) => !b.disabled);
+          if (buttons[idx]) {
+            e.preventDefault();
+            buttons[idx].click();
+          }
+          return;
+        }
+
+        if (key === 'F6') {
+          const btn = document.querySelector('#btn-clear-cart');
+          if (btn && !btn.disabled) {
+            e.preventDefault();
+            btn.click();
+          }
+          return;
+        }
+
+        if (key === 'F7') {
+          const btn = document.querySelector('#btn-hold-cart');
+          if (btn && !btn.disabled) {
+            e.preventDefault();
+            btn.click();
+          }
+          return;
+        }
+
+        if (key === 'F10') {
+          const input = document.querySelector('#item-search');
+          if (input) {
+            e.preventDefault();
+            input.focus();
+          }
+        }
+      });
+
+      // Close item-search dropdown on outside click. Page-lifetime — uses
+      // live DOM lookup so it survives PosScreen re-renders.
+      document.addEventListener('click', (e) => {
+        if (!e.target.closest('#item-search-results') && !e.target.closest('#item-search')) {
+          const wrap = document.getElementById('item-search-results');
+          if (wrap) wrap.style.display = 'none';
+        }
+      });
+
+      EventBus.on(Events.OFFLINE_CACHE_REFRESHED, () => {
+        // Dexie just got fresh server data — drop the in-memory browse snapshot
+        // so the next search reads the new state (CACHE-018).
+        this._itemBrowseCache = null;
+      });
+
+      EventBus.on(Events.NETWORK_STATUS_CHANGED, () => {
+        this._refreshNetworkStateUI();
+      });
+    }
+
+    // Item search
+    const itemSearch = container.querySelector('#item-search');
+    const itemDropdown = container.querySelector('#item-dropdown');
+    const itemResultsWrap = container.querySelector('#item-search-results');
+    let _lastSearchResults = [];
+    // Monotonic counter — guards against out-of-order async resolutions
+    // (barcode bursts, offline/online path mismatch) overwriting fresh
+    // results with a slow earlier response. Same pattern as
+    // _openReturnSelectionDialog's `activeRequest`.
+    let _activeSearchRequest = 0;
+    const syncItemResults = (results, query = '') => {
+      _lastSearchResults = results || [];
+      if (!query) {
+        this._itemBrowseCache = _lastSearchResults.slice();
+      }
+      this._renderItemSearchResults(_lastSearchResults, itemDropdown, itemResultsWrap);
+    };
+
+      itemSearch.addEventListener('input', (e) => {
+      if (!this._isShiftOpen()) {
+        itemResultsWrap.style.display = 'none';
+        return;
+      }
+      clearTimeout(this._searchTimeout);
+      const query = e.target.value.trim();
+      this._searchTimeout = setTimeout(async () => {
+        const requestId = ++_activeSearchRequest;
+        let results = [];
+
+        if (this._isOfflineMode()) {
+          results = await this._searchOfflineItems(query, query ? 20 : 50);
+        } else {
+          results = await ApiService.searchItems(query, undefined, this._getSearchWarehouse(), query ? 20 : 50);
+          await this._cacheItems(results || []);
+        }
+
+        if (requestId !== _activeSearchRequest) return;
+        _lastSearchResults = results || [];
+        if (!query) {
+          this._itemBrowseCache = _lastSearchResults.slice();
+        }
+        this._renderItemSearchResults(_lastSearchResults, itemDropdown, itemResultsWrap);
+      }, 250);
+    });
+
+       itemSearch.addEventListener('focus', async () => {
+      if (!this._isShiftOpen()) return;
+      const query = itemSearch.value.trim();
+      const requestId = ++_activeSearchRequest;
+      if (query) {
+        let results = [];
+        if (this._isOfflineMode()) {
+          results = await this._searchOfflineItems(query, 20);
+        } else {
+          results = await ApiService.searchItems(query, undefined, this._getSearchWarehouse(), 20);
+          await this._cacheItems(results || []);
+        }
+
+        if (requestId !== _activeSearchRequest) return;
+        _lastSearchResults = results || [];
+        this._renderItemSearchResults(_lastSearchResults, itemDropdown, itemResultsWrap);
+        return;
+      }
+
+      if (Array.isArray(this._itemBrowseCache) && this._itemBrowseCache.length > 0) {
+        if (requestId !== _activeSearchRequest) return;
+        syncItemResults(this._itemBrowseCache.slice(), '');
+        return;
+      }
+
+      let results = [];
+      if (this._isOfflineMode()) {
+        results = await this._searchOfflineItems('', 50);
+      } else {
+        results = await ApiService.searchItems('', undefined, this._getSearchWarehouse(), 50);
+        await this._cacheItems(results || []);
+      }
+
+      if (requestId !== _activeSearchRequest) return;
+      _lastSearchResults = results || [];
+      this._itemBrowseCache = _lastSearchResults.slice();
+      this._renderItemSearchResults(_lastSearchResults, itemDropdown, itemResultsWrap);
+    });
+
+    // Handle Enter key on item search — try barcode match first
+        itemSearch.addEventListener('keydown', async (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (!this._ensureShiftOpen('Please open shift first to add items.')) return;
+        const query = itemSearch.value.trim();
+        if (!query) return;
+
+        const requestId = ++_activeSearchRequest;
+        let barcodeItem = null;
+        let results = [];
+
+        if (this._isOfflineMode()) {
+          barcodeItem = await this._findOfflineItemByBarcode(query);
+          if (!barcodeItem) {
+            results = await this._searchOfflineItems(query, 20);
+          }
+        } else {
+          barcodeItem = await ApiService.getItemByBarcode(query);
+          if (barcodeItem) {
+            await this._cacheItems([barcodeItem]);
+          }
+          if (!barcodeItem) {
+            results = await ApiService.searchItems(query, undefined, this._getSearchWarehouse(), 20);
+            await this._cacheItems(results || []);
+          }
+        }
+
+        if (requestId !== _activeSearchRequest) return;
+
+        if (barcodeItem) {
+          if (await this.addItem(barcodeItem)) {
+            itemSearch.value = '';
+            itemResultsWrap.style.display = 'none';
+          }
+          return;
+        }
+
+        if (results.length === 1) {
+          if (await this.addItem(results[0])) {
+            itemSearch.value = '';
+            itemResultsWrap.style.display = 'none';
+          }
+        } else if (results.length > 1) {
+          // Ambiguous — surface the dropdown so cashier picks the right item
+          // instead of silently adding results[0].
+          _lastSearchResults = results;
+          this._renderItemSearchResults(results, itemDropdown, itemResultsWrap);
+          Toast.info(`${results.length} matches — pick one`);
+        } else {
+          Toast.warning(this._isOfflineMode()
+            ? 'Item not available offline. Refresh cache when online.'
+            : 'Item not found');
+        }
+      }
+    });
+
+    // Click on search result — use cached search data instead of re-fetching
+    itemDropdown.addEventListener('click', (e) => {
+      if (!this._ensureShiftOpen('Please open shift first to add items.')) return;
+      const el = e.target.closest('[data-item-id]');
+      if (!el) return;
+      const itemId = el.dataset.itemId;
+      const item = _lastSearchResults.find(i => i.id === itemId);
+      if (!item) return;
+      (async () => {
+        if (await this.addItem(item)) {
+          itemSearch.value = '';
+          itemResultsWrap.style.display = 'none';
+        }
+      })();
+    });
+
+    // Scan button
+    const scanBottom = container.querySelector('#btn-scan-bottom');
+    if (scanBottom) scanBottom.addEventListener('click', () => {
+      if (!this._ensureShiftOpen('Please open shift first to scan items.')) return;
+      BarcodeModal.open();
+    });
+
+    // Clear cart — frappe.confirm renders the standard Frappe-styled, kiosk-safe
+    // confirmation dialog. Native window.confirm is suppressed/inconsistent in
+    // webview and kiosk shells, so we never use it for destructive actions.
+    container.querySelector('#btn-clear-cart').addEventListener('click', () => {
+      if (this._cart.length === 0) return;
+
+      frappe.confirm(
+        'Are you sure you want to clear all items from the cart?',
+        () => {
+          this.clearCart();
+          Toast.info('Cart cleared');
+        },
+        () => {
+          // No-op on cancel.
+        }
+      );
+    });
+
+    // Hold cart: save current cart snapshot to local storage.
+    container.querySelector('#btn-hold-cart').addEventListener('click', () => {
+      if (!this._ensureShiftOpen('Please open shift first to use Hold Cart.')) return;
+      if (this._cart.length === 0) return;
+      if (!this._ensureCustomerSelectedForHold()) return;
+      if (!this._ensureHeldCartStorageReady()) return;
+
+      this._upsertHeldCartForCurrentCart();
+      this._saveHeldCarts();
+      this.clearCart();
+      Toast.success('Cart held successfully.');
+    });
+
+    // Customer search
+    const customerSearch = container.querySelector('#customer-search');
+    const customerResults = container.querySelector('#customer-results');
+    const customerToggle = container.querySelector('#customer-toggle');
+    const currencySelect = container.querySelector('#pos-currency-select');
+    const salesmanPickerBtn = container.querySelector('#salesman-picker-btn');
+
+    customerToggle.addEventListener('click', () => {
+      if (!this._ensureShiftOpen('Please open shift first to select a customer.')) return;
+      const showing = customerResults.style.display !== 'none';
+      if (showing) {
+        customerResults.style.display = 'none';
+      } else {
+        customerSearch.focus();
+        this._loadCustomers('', customerResults, customerSearch);
+      }
+    });
+
+    customerSearch.addEventListener('focus', () => {
+      if (!this._isShiftOpen()) return;
+      this._loadCustomers(customerSearch.value, customerResults, customerSearch);
+    });
+
+    if (currencySelect) {
+      currencySelect.addEventListener('change', async (e) => {
+        const ok = await this.setCurrency(e.target.value);
+        if (!ok) {
+          e.target.value = this._getSelectedCurrency();
+        }
+      });
+    }
+
+    if (salesmanPickerBtn) {
+      salesmanPickerBtn.addEventListener('click', () => {
+        this._openSalesmanPickerDialog();
+      });
+    }
+
+    customerSearch.addEventListener('input', (e) => {
+      if (!this._isShiftOpen()) {
+        customerResults.style.display = 'none';
+        return;
+      }
+      clearTimeout(this._customerSearchTimeout);
+      this._customerSearchTimeout = setTimeout(() => {
+        this._loadCustomers(e.target.value, customerResults, customerSearch);
+      }, 250);
+    });
+
+    customerResults.addEventListener('click', (e) => {
+      if (!this._ensureShiftOpen('Please open shift first to select a customer.')) return;
+      const addBtn = e.target.closest('[data-action="add-customer"]');
+      if (addBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        customerResults.style.display = 'none';
+        this._openAddCustomerModal(customerSearch, customerResults, customerSearch.value || '');
+        return;
+      }
+      const el = e.target.closest('[data-customer-id]');
+      if (!el) return;
+      const custId = el.dataset.customerId;
+      const custPhone = el.dataset.customerPhone || '';
+      const custCreditBalance = Number(el.dataset.creditBalance || 0);
+      const custName = el.querySelector('[style*="font-weight"]')?.textContent || '';
+      this._selectCustomer({
+        id: custId,
+        name: custName,
+        phone: custPhone,
+        credit_balance: custCreditBalance,
+      }, customerSearch, customerResults);
+    });
+
+    // Close customer dropdown on outside click (register only once per instance)
+    if (this._customerOutsideClickHandler) {
+      document.removeEventListener('click', this._customerOutsideClickHandler);
+    }
+    this._customerOutsideClickHandler = (e) => {
+      if (!e.target.closest('.customer-search-input-wrap')) {
+        customerResults.style.display = 'none';
+      }
+      // Close the item-search dropdown when clicking outside it. The input
+      // (#item-search) and the results wrap (#item-search-results) are
+      // sibling elements with no shared parent class, so match either.
+      if (!e.target.closest('#item-search, #item-search-results')) {
+        if (itemResultsWrap) itemResultsWrap.style.display = 'none';
+      }
+      if (!e.target.closest('.bottom-warehouse-wrap')) {
+        this._closeWarehousePopover();
+      }
+      if (!e.target.closest('.quick-action-currency-row')) {
+        this._closeCurrencyPopover();
+      }
+    };
+    document.addEventListener('click', this._customerOutsideClickHandler);
+
+    // Payment buttons
+const paymentGrid = container.querySelector('#payment-grid');
+const handlePaymentActivate = (e) => {
+  const btn = e.target.closest('[data-payment]');
+  if (!btn) return;
+
+  this._handlePointerActivation(e, async () => {
+    if (!this._ensureShiftOpen('Please open shift first to continue payment.')) return;
+    if (btn.disabled) return;
+
+    const method = btn.dataset.payment;
+    if (!this._ensureCustomerSelectedForPayment()) return;
+
+    // For terminal-driven methods, validate before the modal auto-fires the Pine Labs request.
+    if (method === 'upi' || method === 'card') {
+      if (!this._ensureTerminalPaymentReady(method)) return;
+    }
+
+    await this.loadTransactionRules();
+
+    // Pass the correct method (cash, card, upi) to the modal.
+    // UPI/Card auto-initiate the Pine Labs terminal request inside PaymentModal.onRender.
+    PaymentModal.open(method, this._getCartTotals(), this._cart, this._customer);
+  });
+};
+
+paymentGrid.addEventListener('pointerdown', handlePaymentActivate);
+paymentGrid.addEventListener('click', handlePaymentActivate);
+
+    // Quick actions
+    container.querySelector('#btn-quick-actions').addEventListener('click', () => {
+      if (!this._ensureShiftOpen('Please open shift first to access quick actions.')) return;
+      const offlineToggleLabel = (
+        typeof OfflineStatusService !== 'undefined'
+        && OfflineStatusService.isOffline()
+      ) ? 'Go Online' : 'Go Offline';
+
+      Modal.open({
+        title: 'Quick actions',
+        size: 'sm',
+        body: `
+          <div class="modal-body" style="display:flex; flex-direction:column; gap:10px;">
+            ${this._renderQuickActionCurrencyControl()}
+            <button type="button" class="btn btn-primary btn-block" data-qa-action="scan">
+              Scan item (Barcode)
+            </button>
+            <button type="button" class="btn btn-outline btn-block" data-qa-action="stock">
+              Stock
+            </button>
+            <button type="button" class="btn btn-outline btn-block" data-qa-action="resume">
+              Resume Cart${this._getResumeCartCount() > 0 ? ` (${this._getResumeCartCount()})` : ''}
+            </button>
+            <button type="button" class="btn btn-outline btn-block" data-qa-action="toggle-offline-mode">
+              ${offlineToggleLabel}
+            </button>
+            <button type="button" class="btn btn-outline btn-block" data-qa-action="sync-offline">
+              Sync Offline Queue
+            </button>
+            <button type="button" class="btn btn-outline btn-block" data-qa-action="clear-cache">
+              Clear Cache
+            </button>
+          </div>
+        `,
+        footer: `<button class="btn btn-outline" id="qa-close-btn">Close</button>`,
+        onRender: (modalEl) => {
+          modalEl.classList.add('modal-quick-actions');
+          const close = () => Modal.close();
+          modalEl.querySelector('#qa-close-btn')?.addEventListener('click', close);
+          this._renderCurrencySelector();
+          const currencyTrigger = modalEl.querySelector('#quick-action-currency-trigger');
+          const currencySearch = modalEl.querySelector('#quick-action-currency-search');
+          const currencyList = modalEl.querySelector('#quick-action-currency-list');
+
+          currencyTrigger?.addEventListener('click', () => {
+            if (currencyTrigger.classList.contains('is-disabled')) return;
+            this._toggleCurrencyPopover();
+          });
+          currencyTrigger?.addEventListener('keydown', (e) => {
+            if (currencyTrigger.classList.contains('is-disabled')) return;
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              this._toggleCurrencyPopover();
+              return;
+            }
+            if (e.key === 'Escape') {
+              this._closeCurrencyPopover({ restoreFocus: true });
+            }
+          });
+
+          currencySearch?.addEventListener('input', () => {
+            this._renderCurrencySelector();
+          });
+          currencySearch?.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              this._closeCurrencyPopover({ restoreFocus: true });
+            }
+          });
+
+          currencyList?.addEventListener('click', async (e) => {
+            const option = e.target.closest('[data-currency-value]');
+            if (!option) return;
+            const ok = await this.setCurrency(option.dataset.currencyValue || '');
+            if (ok) {
+              this._closeCurrencyPopover();
+            }
+          });
+
+          modalEl.querySelectorAll('[data-qa-action]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const action = btn.getAttribute('data-qa-action');
+              if (action === 'scan') {
+                Modal.close();
+                if (typeof BarcodeModal !== 'undefined' && BarcodeModal.open) {
+                  BarcodeModal.open();
+                } else {
+                  Toast.info('Scan feature is not available.');
+                }
+                return;
+              }
+              if (action === 'stock') {
+                Modal.close();
+                this._openStockDialog();
+                return;
+              }
+              if (action === 'resume') {
+                Modal.close();
+                if (!this._ensureHeldCartStorageReady()) return;
+                const visibleHeld = this._getVisibleHeldCarts();
+                if (visibleHeld.length === 0) {
+                  Toast.info('No held carts.');
+                  return;
+                }
+                if (visibleHeld.length === 1) {
+                  this._restoreHeldCart(visibleHeld[0]);
+                  this._removeHeldCartById(visibleHeld[0].id);
+                  this._saveHeldCarts();
+                  this._refreshCart();
+                  Toast.success('Cart loaded.');
+                  return;
+                }
+                this._openHeldCartSelectionModal(visibleHeld);
+                return;
+              }
+              if (action === 'toggle-offline-mode') {
+                (async () => {
+                  if (typeof OfflineStatusService === 'undefined' || !OfflineStatusService.setForcedOffline) {
+                    Toast.warning('Offline controls are not available.');
+                    return;
+                  }
+
+                  if (!OfflineStatusService.isOffline()) {
+                    await OfflineStatusService.setForcedOffline(true);
+                    Modal.close();
+                    Toast.show('Forced offline mode enabled.', 'success');
+                    return;
+                  }
+
+                  await OfflineStatusService.setForcedOffline(false);
+                  const online = OfflineStatusService.checkNow
+                    ? await OfflineStatusService.checkNow()
+                    : !OfflineStatusService.isOffline();
+                  Modal.close();
+                  Toast.show(
+                    online ? 'Online mode restored.' : 'Forced offline cleared, but server is still unreachable.',
+                    online ? 'success' : 'warning'
+                  );
+                  if (online && typeof OfflineSyncService !== 'undefined' && OfflineSyncService.syncAll) {
+                    await OfflineSyncService.syncAll();
+                  }
+                })();
+                return;
+              }
+              if (action === 'sync-offline') {
+                (async () => {
+                  if (typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline()) {
+                    Toast.warning('Cannot sync while offline. Go online first.');
+                    return;
+                  }
+                  if (typeof OfflineSyncService === 'undefined' || !OfflineSyncService.syncAll) {
+                    Toast.warning('Offline sync service is not available.');
+                    return;
+                  }
+                  await OfflineSyncService.syncAll();
+                  Modal.close();
+                  Toast.show('Offline sync completed.', 'success');
+                })();
+                return;
+              }
+              if (action === 'clear-cache') {
+                (async () => {
+                  if (typeof OfflineDbService === 'undefined' || !OfflineDbService.clearCacheStores) {
+                    Toast.warning('Offline cache service is not available.');
+                    return;
+                  }
+                  await OfflineDbService.clearCacheStores();
+                  EventBus.emit(Events.OFFLINE_QUEUE_UPDATED);
+                  EventBus.emit(Events.OFFLINE_CACHE_REFRESHED, { at: '' });
+                  Modal.close();
+                  Toast.show('Offline cache cleared. Queued records were preserved.', 'success');
+                })();
+                return;
+              }
+            });
+          });
+        },
+      });
+    });
+
+    const overlayOpenShiftBtn = container.querySelector('#pos-open-shift-overlay-btn');
+    if (overlayOpenShiftBtn) {
+      const canOpenShift = !!App.getStartupContext()?.permissions?.can_open_shift;
+      overlayOpenShiftBtn.style.display = canOpenShift ? '' : 'none';
+      overlayOpenShiftBtn.addEventListener('click', () => {
+        if (typeof OpenShift !== 'undefined' && OpenShift.open) {
+          OpenShift.open();
+        }
+      });
+    }
+
+    // Bind cart item events with delegation so re-rendered cart rows keep working
+const cartArea = container.querySelector('#cart-area');
+if (cartArea && !cartArea.dataset.cartDelegatedBound) {
+  cartArea.dataset.cartDelegatedBound = '1';
+
+  const handleCartActivate = (e) => {
+    const actionEl = e.target.closest(
+      '.qty-inc, .qty-dec, .cart-remove-btn, .qty-stepper-value, [data-remove-discount], [data-edit-discount], [data-remove-transaction-offer]'
+    );
+    if (!actionEl) return;
+
+    if (actionEl.matches('.qty-stepper-value')) {
+      if (e.type === 'click') this._startInlineQtyEdit(actionEl);
+      return;
+    }
+
+    this._handlePointerActivation(e, () => {
+      if (actionEl.matches('.qty-inc')) {
+        this.updateQty(actionEl.dataset.itemId, 1);
+        return;
+      }
+
+      if (actionEl.matches('.qty-dec')) {
+        this.updateQty(actionEl.dataset.itemId, -1);
+        return;
+      }
+
+      if (actionEl.matches('.cart-remove-btn')) {
+        this.removeItem(actionEl.dataset.itemId);
+        return;
+      }
+
+      if (actionEl.matches('[data-remove-discount]')) {
+        this.removeDiscount(actionEl.dataset.removeDiscount);
+        return;
+      }
+
+      if (actionEl.matches('[data-edit-discount]')) {
+        this._editManualDiscount(actionEl.dataset.editDiscount);
+        return;
+      }
+
+      if (actionEl.matches('[data-remove-transaction-offer]')) {
+        this.removeTransactionOffer();
+      }
+    });
+  };
+
+  cartArea.addEventListener('pointerdown', handleCartActivate);
+  cartArea.addEventListener('click', handleCartActivate);
+}
+
+const warehouseTrigger = container.querySelector('#warehouse-popover-trigger');
+const warehouseSearch = container.querySelector('#warehouse-popover-search');
+const warehouseList = container.querySelector('#warehouse-popover-list');
+if (warehouseTrigger && !warehouseTrigger.dataset.boundWarehousePopover) {
+  warehouseTrigger.dataset.boundWarehousePopover = '1';
+  warehouseTrigger.addEventListener('click', () => {
+    if (warehouseTrigger.classList.contains('is-disabled')) return;
+    this._toggleWarehousePopover();
+  });
+  warehouseTrigger.addEventListener('keydown', (e) => {
+    if (warehouseTrigger.classList.contains('is-disabled')) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      this._toggleWarehousePopover();
+      return;
+    }
+    if (e.key === 'Escape') {
+      this._closeWarehousePopover({ restoreFocus: true });
+    }
+  });
+}
+
+if (warehouseSearch && !warehouseSearch.dataset.boundWarehouseSearch) {
+  warehouseSearch.dataset.boundWarehouseSearch = '1';
+  warehouseSearch.addEventListener('input', (e) => {
+    this._refreshWarehousePopover(e.target.value);
+  });
+  warehouseSearch.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      this._closeWarehousePopover({ restoreFocus: true });
+    }
+  });
+}
+
+if (warehouseList && !warehouseList.dataset.boundWarehouseList) {
+  warehouseList.dataset.boundWarehouseList = '1';
+  warehouseList.addEventListener('click', (e) => {
+    const option = e.target.closest('[data-warehouse-value]');
+    if (!option) return;
+    this._selectWarehouse(option.dataset.warehouseValue || '');
+  });
+}
+
+  },
+
+  async _triggerPayment(method) {
+    if (!this._ensureShiftOpen('Please open shift first to continue payment.')) return;
+    if (this._cart.length === 0) return;
+    if (!this._ensureCustomerSelectedForPayment()) return;
+    if (method === 'credits' || method === 'credit') {
+      await this._refreshSelectedCustomerCreditBalance();
+    }
+    if ((method === 'credits' || method === 'credit') && Number(this._customer?.credit_balance || 0) <= 0) {
+      Toast.warning('Customer credit is not available for this customer.');
+      return;
+    }
+    await PaymentModal.open(method, this._getCartTotals(), this._cart, this._customer);
+  },
+
+  _openHeldCartSelectionModal(visibleHeld) {
+    if (!visibleHeld?.length) return;
+
+    const formatHeldCartSummary = (held) => {
+      const date = new Date(held.created_at);
+      const time = date.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false });
+      const dateStr = date.toLocaleDateString('en-IN', { day: '2-digit', month: '2-digit' });
+      const customerName = held.customer?.name || 'No Customer';
+      const itemCount = held.totals?.itemCount || 0;
+      const total = held.totals?.total || 0;
+      const currency = held.totals?.currency || this._getBaseCurrency();
+      return {
+        time,
+        dateStr,
+        customerName,
+        itemCount,
+        total: Fmt.currency(total, { currency }),
+      };
+    };
+
+    Modal.open({
+      title: 'Resume Cart',
+      size: 'sm',
+      body: `
+        <div style="display:flex; flex-direction:column; gap:10px;">
+          ${visibleHeld.map((held, idx) => {
+            const { time, dateStr, customerName, itemCount, total } = formatHeldCartSummary(held);
+            return `
+              <button type="button" class="btn btn-outline btn-block" data-held-cart-index="${idx}" style="display:flex; justify-content:space-between; align-items:center;">
+                <span style="text-align:left;">
+                  <div style="font-weight:600;">${escapeHtml(customerName)}</div>
+                  <div style="font-size:12px; color:var(--text-muted);">${itemCount} item${itemCount !== 1 ? 's' : ''} • ${dateStr} ${time}</div>
+                </span>
+                <span style="font-weight:600;">${total}</span>
+              </button>
+            `;
+          }).join('')}
+        </div>
+      `,
+      footer: `<button class="btn btn-outline" id="held-cart-close-btn">Close</button>`,
+      onRender: (modalEl) => {
+        const close = () => Modal.close();
+        modalEl.querySelector('#held-cart-close-btn')?.addEventListener('click', close);
+        modalEl.querySelectorAll('[data-held-cart-index]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const idx = parseInt(btn.getAttribute('data-held-cart-index'), 10);
+            const held = visibleHeld[idx];
+            if (held) {
+              if (!this._ensureHeldCartStorageReady()) return;
+              this._restoreHeldCart(held);
+              this._removeHeldCartById(held.id);
+              this._saveHeldCarts();
+              this._refreshCart();
+              Toast.success('Cart resumed.');
+              close();
+            }
+          });
+        });
+      },
+    });
+  },
+
+  _openStockDialog() {
+    let searchTimer = null;
+
+    Modal.open({
+      title: 'Stock',
+      subtitle: 'Items and quantities from Bin for the current POS Profile warehouse.',
+      size: 'lg',
+      body: `
+        <div style="display:flex; flex-direction:column; gap:12px;">
+          <input
+            type="text"
+            id="stock-search-input"
+            class="input"
+            placeholder="Search item name or code"
+            autocomplete="off"
+          >
+          <div id="stock-warehouse-label" style="font-size:12px; color:var(--text-muted);"></div>
+          <div id="stock-list" style="display:flex; flex-direction:column; gap:8px; max-height:420px; overflow:auto;"></div>
+        </div>
+      `,
+      footer: `<button class="btn btn-outline" id="stock-close-btn">Close</button>`,
+      onRender: async (modalEl) => {
+        const searchInput = modalEl.querySelector('#stock-search-input');
+        const stockList = modalEl.querySelector('#stock-list');
+        const warehouseLabel = modalEl.querySelector('#stock-warehouse-label');
+        const closeBtn = modalEl.querySelector('#stock-close-btn');
+
+        const renderItems = (payload) => {
+          const items = Array.isArray(payload?.items) ? payload.items : [];
+          if (warehouseLabel) {
+            warehouseLabel.textContent = `Warehouse: ${payload?.warehouse || '-'} | POS Profile: ${payload?.pos_profile || '-'}`;
+          }
+
+          if (!items.length) {
+            stockList.innerHTML = `
+              <div class="module-table-card" style="padding:14px; color:var(--text-muted);">
+                No stock items found for this POS Profile.
+              </div>
+            `;
+            return;
+          }
+
+          stockList.innerHTML = items.map((item) => `
+            <div class="module-table-card" style="padding:12px 14px; display:flex; align-items:center; justify-content:space-between; gap:12px;">
+              <div style="min-width:0;">
+                <div style="font-weight:600; color:var(--text-primary);">${escapeHtml(item.item_name || item.item_code)}</div>
+                <div style="font-size:12px; color:var(--text-muted);">${escapeHtml(item.item_code)}${item.item_group ? ` | ${escapeHtml(item.item_group)}` : ''}</div>
+              </div>
+              <div style="text-align:right; flex-shrink:0;">
+                <div style="font-weight:700; color:var(--text-primary);">${Fmt.number(item.actual_qty || 0)}</div>
+                <div style="font-size:12px; color:var(--text-muted);">${escapeHtml(item.stock_uom || 'Nos')}</div>
+              </div>
+            </div>
+          `).join('');
+        };
+
+        const loadStock = async (query = '') => {
+          stockList.innerHTML = `
+            <div class="module-table-card" style="padding:14px; color:var(--text-muted);">
+              Loading stock...
+            </div>
+          `;
+          try {
+            const result = await ApiService.getProfileStock(query, 100, 0, this._selectedWarehouse || '');
+            renderItems(result);
+          } catch (error) {
+            console.error('Failed to load profile stock', error);
+            stockList.innerHTML = `
+              <div class="module-table-card" style="padding:14px; color:var(--color-danger);">
+                Failed to load stock for this POS Profile.
+              </div>
+            `;
+          }
+        };
+
+        closeBtn?.addEventListener('click', () => Modal.close());
+        searchInput?.addEventListener('input', () => {
+          clearTimeout(searchTimer);
+          searchTimer = setTimeout(() => loadStock(searchInput.value || ''), 250);
+        });
+
+        await loadStock('');
+      },
+    });
+  },
+
+  async _triggerReturnFlow() {
+    if (!this._ensureShiftOpen('Please open shift first to process returns.')) return;
+    if (!this._canUseReturns()) {
+      Toast.warning('Returns are disabled for this POS Profile.');
+      return;
+    }
+    if (!this._ensureCartEmptyForReturn()) return;
+    if (typeof PaymentModal !== 'undefined' && PaymentModal.clearActiveDraftSession) {
+      PaymentModal.clearActiveDraftSession();
+    }
+    await this._openReturnSelectionDialog();
+  },
+
+  async _openReturnSelectionDialog() {
+    const selectedCustomerId = this._customer?.id || '';
+    const limit = this._getReturnInvoiceLimit();
+
+    Modal.open({
+      title: 'Return Invoice',
+      subtitle: 'Select a recent POS invoice from this POS Profile to create a return.',
+      size: 'md',
+      body: `
+        <div style="display:flex; flex-direction:column; gap:12px;">
+          <input
+            type="text"
+            id="return-invoice-search"
+            class="input"
+            placeholder="Search invoice or customer"
+            autocomplete="off"
+          >
+          ${selectedCustomerId ? `
+            <div style="font-size:12px; color:var(--text-muted);">
+              Filtering by selected customer: <strong>${escapeHtml(this._customer?.name || selectedCustomerId)}</strong>
+            </div>
+          ` : `
+            <div style="font-size:12px; color:var(--text-muted);">
+              Showing up to ${limit} recent POS invoices from the current POS Profile, with a minimum of 3.
+            </div>
+          `}
+          <div id="return-invoice-results" style="display:flex; flex-direction:column; gap:10px;"></div>
+        </div>
+      `,
+      footer: `<button class="btn btn-outline" id="return-invoice-close">Close</button>`,
+      onRender: (modalEl) => {
+        const searchInput = modalEl.querySelector('#return-invoice-search');
+        const resultsEl = modalEl.querySelector('#return-invoice-results');
+        const closeBtn = modalEl.querySelector('#return-invoice-close');
+        let searchTimer = null;
+        let activeRequest = 0;
+
+        const renderInvoices = (payload) => {
+          const invoices = Array.isArray(payload?.invoices) ? payload.invoices : [];
+          if (!invoices.length) {
+            resultsEl.innerHTML = `
+              <div class="module-table-card" style="padding:14px; color:var(--text-muted);">
+                No returnable invoices found for this POS Profile.
+              </div>
+            `;
+            return;
+          }
+
+          resultsEl.innerHTML = invoices.map((invoice) => {
+            const paymentText = Array.isArray(invoice.payments) && invoice.payments.length
+              ? invoice.payments.map(payment => escapeHtml(payment.mode_of_payment)).join(', ')
+              : 'No payment rows';
+            return `
+              <button
+                type="button"
+                class="module-table-card"
+                data-return-invoice="${escapeHtml(invoice.name)}"
+                style="padding:14px; text-align:left; display:flex; flex-direction:column; gap:8px;"
+              >
+                <div style="display:flex; justify-content:space-between; gap:12px; align-items:flex-start;">
+                  <div>
+                    <div style="font-weight:700; color:var(--text-primary);">${escapeHtml(invoice.name)}</div>
+                    <div style="font-size:12px; color:var(--text-muted);">
+                      ${escapeHtml(invoice.customer_display || invoice.customer || 'Walk-in Customer')}
+                    </div>
+                  </div>
+                  <div style="font-weight:700;">${Fmt.currency(invoice.grand_total || 0, { currency: invoice.currency || this._getBaseCurrency() })}</div>
+                </div>
+                <div style="font-size:12px; color:var(--text-muted); display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+                  <span>${escapeHtml(invoice.posting_date || '')} ${escapeHtml(invoice.posting_time || '')}</span>
+                  <span>${paymentText}</span>
+                  ${invoice.consolidated_invoice ? `<span>Sales Invoice: ${escapeHtml(invoice.consolidated_invoice)}</span>` : ''}
+                </div>
+              </button>
+            `;
+          }).join('');
+        };
+
+        const loadInvoices = async (searchText = '') => {
+          const requestId = ++activeRequest;
+          resultsEl.innerHTML = `
+            <div class="module-table-card" style="padding:14px; color:var(--text-muted);">
+              Loading invoices...
+            </div>
+          `;
+          try {
+            const payload = await ApiService.getReturnableInvoices({
+              search: searchText || undefined,
+              customer: selectedCustomerId || undefined,
+              limit,
+            });
+            if (requestId !== activeRequest) return;
+            renderInvoices(payload);
+          } catch (err) {
+            if (requestId !== activeRequest) return;
+            resultsEl.innerHTML = `
+              <div class="module-table-card" style="padding:14px; color:var(--color-danger);">
+                ${err.message || 'Failed to load invoices.'}
+              </div>
+            `;
+          }
+        };
+
+        closeBtn?.addEventListener('click', () => Modal.close());
+        searchInput?.addEventListener('input', () => {
+          window.clearTimeout(searchTimer);
+          searchTimer = window.setTimeout(() => loadInvoices(searchInput.value.trim()), 250);
+        });
+
+        resultsEl.addEventListener('click', async (event) => {
+          const button = event.target.closest('[data-return-invoice]');
+          if (!button) return;
+          const invoiceName = button.getAttribute('data-return-invoice');
+          if (!invoiceName) return;
+          await this._openReturnPreviewDialog(invoiceName);
+        });
+
+        loadInvoices();
+        window.setTimeout(() => searchInput?.focus(), 50);
+      },
+    });
+  },
+
+  async _openReturnPreviewDialog(invoiceName) {
+    const currentCustomer = this._customer ? { ...this._customer } : null;
+    Modal.open({
+      title: `Return ${invoiceName}`,
+      subtitle: 'Review the original invoice and confirm the refund mode.',
+      size: 'lg',
+      body: `
+        <div id="return-preview-body" style="display:flex; flex-direction:column; gap:12px;">
+          <div class="module-table-card" style="padding:14px; color:var(--text-muted);">
+            Loading invoice preview...
+          </div>
+        </div>
+      `,
+      footer: `
+        <button class="btn btn-outline" id="return-preview-cancel">Close</button>
+        <button class="btn btn-primary" id="return-preview-submit" disabled>Create Return</button>
+      `,
+      onRender: async (modalEl) => {
+        const bodyEl = modalEl.querySelector('#return-preview-body');
+        const cancelBtn = modalEl.querySelector('#return-preview-cancel');
+        const submitBtn = modalEl.querySelector('#return-preview-submit');
+        cancelBtn?.addEventListener('click', () => Modal.close());
+
+        try {
+          const preview = await ApiService.getReturnInvoicePreview(invoiceName);
+          const refundModes = Array.isArray(preview?.refund_modes) && preview.refund_modes.length
+            ? preview.refund_modes
+            : this._getReturnRefundModes();
+          const defaultRefundMode = preview?.default_refund_mode || refundModes[0] || '';
+
+          bodyEl.innerHTML = `
+            <div class="payment-summary-grid">
+              <div class="payment-metric-card">
+                <div class="payment-metric-label">Customer</div>
+                <div class="payment-metric-value">${escapeHtml(preview.customer || '')}</div>
+              </div>
+              <div class="payment-metric-card">
+                <div class="payment-metric-label">Original Total</div>
+                <div class="payment-metric-value">${Fmt.currency(preview.grand_total || 0, { currency: preview.currency || this._getBaseCurrency() })}</div>
+              </div>
+              <div class="payment-metric-card">
+                <div class="payment-metric-label">Date & Time</div>
+                <div class="payment-metric-value">${escapeHtml(preview.posting_date || '')} ${escapeHtml(preview.posting_time || '')}</div>
+              </div>
+              <div class="payment-metric-card">
+                <div class="payment-metric-label">Refund Amount</div>
+                <div class="payment-metric-value">${Fmt.currency(-Math.abs(preview.grand_total || 0), { currency: preview.currency || this._getBaseCurrency() })}</div>
+              </div>
+            </div>
+            <div class="module-table-card" style="padding:14px;">
+              <div style="font-weight:700; margin-bottom:10px;">Items</div>
+              <div style="display:flex; flex-direction:column; gap:8px;">
+                ${(preview.items || []).map((item) => `
+                  <div style="display:flex; justify-content:space-between; gap:12px; font-size:13px;">
+                    <div>
+                      <div style="font-weight:600;">${escapeHtml(item.item_name || item.item_code)}</div>
+                      <div style="color:var(--text-muted);">Qty ${item.qty} @ ${Fmt.currency(item.rate || 0, { currency: preview.currency || this._getBaseCurrency() })}</div>
+                    </div>
+                    <div style="font-weight:600;">${Fmt.currency(item.amount || 0, { currency: preview.currency || this._getBaseCurrency() })}</div>
+                  </div>
+                `).join('') || '<div style="color:var(--text-muted);">No items found.</div>'}
+              </div>
+            </div>
+            <div class="module-table-card" style="padding:14px;">
+              <div style="font-weight:700; margin-bottom:10px;">Original Payments</div>
+              <div style="display:flex; flex-direction:column; gap:8px;">
+                ${(preview.payments || []).map((payment) => `
+                  <div style="display:flex; justify-content:space-between; gap:12px; font-size:13px;">
+                    <span>${escapeHtml(payment.mode_of_payment)}</span>
+                    <strong>${Fmt.currency(payment.amount || 0, { currency: preview.currency || this._getBaseCurrency() })}</strong>
+                  </div>
+                `).join('') || '<div style="color:var(--text-muted);">No payment rows found.</div>'}
+              </div>
+            </div>
+            ${FormField.select({
+              id: 'return-refund-mode',
+              label: 'Refund Mode of Payment',
+              options: refundModes,
+              value: defaultRefundMode,
+            })}
+          `;
+
+          submitBtn.disabled = false;
+          submitBtn.addEventListener('click', async () => {
+            submitBtn.disabled = true;
+            cancelBtn.disabled = true;
+            try {
+              const refundMode = modalEl.querySelector('#return-refund-mode')?.value || undefined;
+              const result = await ApiService.createReturnInvoice({
+                source_invoice: invoiceName,
+                refund_mode_of_payment: refundMode,
+              });
+              Modal.close();
+              this._cart = [];
+              this._customer = currentCustomer;
+              this._transactionDiscountRemoved = false;
+              this._refreshCart();
+              Toast.success(`Return completed: ${result.id}`);
+              EventBus.emit(Events.PAYMENT_COMPLETE, result);
+            } catch (err) {
+              submitBtn.disabled = false;
+              cancelBtn.disabled = false;
+              Toast.error(err.message || 'Failed to create return invoice.');
+            }
+          });
+        } catch (err) {
+          bodyEl.innerHTML = `
+            <div class="module-table-card" style="padding:14px; color:var(--color-danger);">
+              ${err.message || 'Failed to load return preview.'}
+            </div>
+          `;
+        }
+      },
+    });
+  },
+
+_bindCartEvents() {
+  // Cart actions are handled by delegated listeners in _bindEvents().
+},
+
+  _refreshCartForWarehouse() {
+    // Clear cart when warehouse changes and refresh UI
+    this._cart = [];
+    this._itemBrowseCache = null;
+    const cartArea = document.getElementById('cart-area');
+    if (cartArea) cartArea.innerHTML = this._renderCartContent();
+    const itemSearch = document.getElementById('item-search');
+    const itemResultsWrap = document.getElementById('item-search-results');
+    // Was the item grid open? If so, re-browse against the new warehouse so the
+    // listing and stock refresh in place (real-time warehouse switching).
+    const wasBrowsing = !!(itemResultsWrap && itemResultsWrap.style.display === 'block');
+    if (itemSearch) itemSearch.value = '';
+    if (itemResultsWrap) itemResultsWrap.style.display = 'none';
+    this._refreshCart();
+    if (wasBrowsing) {
+      this._refreshItemBrowse();
+    }
+    // Cart button clicks are handled by delegated listener in _bindEvents().
+  },
+
+
+  _getAvailableTransactionRule() {
+    this._refreshTransactionRulesIfStale();
+    if (!(this._transactionRules && this._transactionRules.length > 0)) return null;
+    const breakdown = this._cart.map(item => {
+      const itemDiscountPct = item.discountRemoved ? 0 : (item.discPercent || 0);
+      const rate = item.price - (item.price * itemDiscountPct / 100);
+      const lineAmount = rate * item.qty;
+      const hasItemDiscount = !!(item.discountRemoved || item.pricing_rule || itemDiscountPct);
+      return { lineAmount, hasItemDiscount };
+    });
+
+    const preTotal = breakdown.reduce((sum, line) => sum + line.lineAmount, 0);
+    const nonDiscountedTotal = breakdown.reduce(
+      (sum, line) => sum + (line.hasItemDiscount ? 0 : line.lineAmount),
+      0
+    );
+    if (nonDiscountedTotal <= 0) return null;
+
+    for (const rule of this._transactionRules) {
+      const minAmt = parseFloat(rule.min_amt) || 0;
+      const maxAmt = parseFloat(rule.max_amt) || 0;
+      if (preTotal >= minAmt && (maxAmt === 0 || preTotal <= maxAmt)) {
+        return rule;
+      }
+    }
+    return null;
+  },
+
+  _bindShiftState(container) {
+    if (this._shiftStatusOff) this._shiftStatusOff();
+    this._shiftStatusOff = EventBus.on(Events.SHIFT_STATUS_CHANGED, (shiftState) => {
+      this._applyShiftLock(container, shiftState);
+      this._refreshAuxiliarySelectors();
+      // Drop in-memory item browse cache — pricing/availability may have
+      // changed across the shift boundary (CACHE-018).
+      this._itemBrowseCache = null;
+      if (shiftState) {
+        this.loadTransactionRules();
+      }
+    });
+  },
+
+_applyShiftLock(container, shiftState) {
+  const locked = !(typeof App !== 'undefined' && App.isShiftOpen && App.isShiftOpen());
+  container.classList.toggle('pos-disabled', locked);
+  const overlay = container.querySelector('#pos-shift-overlay');
+  if (overlay) overlay.hidden = !locked;
+  if (locked && document.activeElement && container.contains(document.activeElement)) {
+    document.activeElement.blur();
+  }
+},
+
+  _isShiftOpen() {
+    return !!(typeof App !== 'undefined' && App.isShiftOpen && App.isShiftOpen());
+  },
+
+  _getSearchWarehouse() {
+    const ctx = typeof App !== 'undefined' && App.getStartupContext ? App.getStartupContext() : null;
+    return this._selectedWarehouse || ctx?.warehouse || ctx?.pos_profile?.warehouse || undefined;
+  },
+
+  _shouldShowOutOfStock() {
+    const ctx = typeof App !== 'undefined' && App.getStartupContext ? App.getStartupContext() : null;
+    return !!(ctx && ctx.show_out_of_stock_items);
+  },
+
+  async _refreshItemBrowse() {
+    // Re-fetch the browse grid for the current warehouse (real-time warehouse switching).
+    const itemDropdown = document.getElementById('item-dropdown');
+    const itemResultsWrap = document.getElementById('item-search-results');
+    if (!itemDropdown || !itemResultsWrap || !this._isShiftOpen()) return;
+
+    let results = [];
+    if (this._isOfflineMode()) {
+      results = await this._searchOfflineItems('', 50);
+    } else {
+      results = await ApiService.searchItems('', undefined, this._getSearchWarehouse(), 50);
+      await this._cacheItems(results || []);
+    }
+    this._itemBrowseCache = (results || []).slice();
+    this._renderItemSearchResults(results || [], itemDropdown, itemResultsWrap);
+  },
+
+  _hasValidItemRate(item) {
+    const rawRate = item && item.rate != null ? item.rate : item && item.price != null ? item.price : 0;
+    return Number(rawRate) > 0;
+  },
+
+  _getItemAvailableQty(item) {
+    if (!item) return 0;
+    return Number(item.available_qty ?? item.stock ?? 0);
+  },
+
+  _getLowStockWarningQty(item) {
+    if (!item) return 0;
+    return Number(item.custom_low_stock_warning_qty || 0);
+  },
+
+  _isLowStock(item) {
+    const warningQty = this._getLowStockWarningQty(item);
+    const availableQty = this._getItemAvailableQty(item);
+    return warningQty > 0 && availableQty > 0 && availableQty <= warningQty;
+  },
+
+  _isOutOfStock(item) {
+    return this._getItemAvailableQty(item) <= 0;
+  },
+
+  _getItemStockClassNames(item) {
+    const classNames = [];
+    if (this._isLowStock(item)) classNames.push('low-stock');
+    if (this._isOutOfStock(item)) classNames.push('out-of-stock');
+    return classNames.length ? ` ${classNames.join(' ')}` : '';
+  },
+
+  _getItemStockBadge(item) {
+    if (this._isOutOfStock(item)) return ' • Out';
+    if (this._isLowStock(item)) return ' • Low';
+    return '';
+  },
+
+  _hasAvailableStock(item) {
+    if (!item) return false;
+    const hasStockInfo = item.available_qty != null || item.stock != null;
+    if (!hasStockInfo) return true;
+    const stockValue = this._getItemAvailableQty(item);
+    if (stockValue == null || stockValue === '') return true;
+    return Number(stockValue) > 0;
+  },
+
+  _hasSufficientStockForQty(item, desiredQty = 1) {
+    if (!item) return false;
+    const stockValue = item.available_qty ?? item.stock;
+    if (stockValue == null || stockValue === '') return true;
+    return Number(stockValue) >= Number(desiredQty || 0);
+  },
+
+  _showZeroPriceMessage(item) {
+    const itemName = item && (item.item_name || item.name || item.item_code || item.id) || 'This item';
+    const message = `Item ${itemName} has zero price. Cannot add to cart.`;
+    if (typeof frappe !== 'undefined' && typeof frappe.msgprint === 'function') {
+      frappe.msgprint({
+        title: 'Invalid Price',
+        message,
+        indicator: 'red',
+      });
+      return;
+    }
+    if (typeof Toast !== 'undefined' && Toast.error) {
+      Toast.error(message);
+    }
+  },
+
+  _showOutOfStockMessage(item, desiredQty = null) {
+    const itemName = item && (item.item_name || item.name || item.item_code || item.id) || 'This item';
+    const availableQty = this._getItemAvailableQty(item);
+    const message = desiredQty != null && availableQty > 0
+      ? `Only ${availableQty} qty available for item ${itemName}.`
+      : `Item ${itemName} is out of stock. Cannot add to cart.`;
+    if (typeof frappe !== 'undefined' && typeof frappe.msgprint === 'function') {
+      frappe.msgprint({
+        title: availableQty > 0 ? 'Insufficient Stock' : 'Out of Stock',
+        message,
+        indicator: 'red',
+      });
+      return;
+    }
+    if (typeof Toast !== 'undefined' && Toast.error) {
+      Toast.error(message);
+    }
+  },
+
+  async _validateItemCanBeAdded(item, desiredQty = 1) {
+    // Validate: reject undefined/invalid items
+    if (!item || !item.id || !item.name || item.price == null || isNaN(item.price)) {
+      Toast.error('Cannot add invalid item to cart');
+      return false;
+    }
+    const isOffline = typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+    await this._refreshItemStockForValidation(item);
+    const hasStockInfo = item.available_qty != null || item.stock != null;
+
+    if (!this._hasAvailableStock(item) || (hasStockInfo && this._getItemAvailableQty(item) < desiredQty)) {
+      this._showOutOfStockMessage(item, desiredQty);
+      return false;
+    }
+    if (!this._hasSufficientStockForQty(item, desiredQty)) {
+      this._showOutOfStockMessage(item, desiredQty);
+      return false;
+    }
+
+    if (!this._hasValidItemRate(item)) {
+      this._showZeroPriceMessage(item);
+      return false;
+    }
+
+    if (!isOffline) {
+      try {
+        const validation = await ApiService.validateItemForCart(item.id, this._getSearchWarehouse());
+        if (validation && validation.allowed === false) {
+          if (validation.reason === 'expired') {
+            this._showExpiredItemMessage(item, validation.message);
+          } else if (validation.message) {
+            Toast.error(validation.message);
+          }
+          return false;
+        }
+      } catch (e) {
+        console.error('Failed to validate item for cart', e);
+        Toast.error('Unable to validate item expiry. Please try again.');
+        return false;
+      }
+    }
+
+    return true;
+  },
+
+   async _syncCartItemPricing(item) {
+    if (!item || !item.id) return;
+    if (item.manualDiscount) return;
+
+    const isOffline = typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+    if (isOffline) {
+      return;
+    }
+    try {
+      const pricing = await ApiService.getItemPricing(item.id, item.price, item.qty);
+      if (!pricing) return;
+      item.discPercent = Number(pricing.discount_percentage || 0);
+      item.pricing_rule = pricing.pricing_rule || '';
+    } catch (e) {
+      console.error('Failed to sync cart item pricing', e);
+      Toast.error('Unable to refresh pricing for the updated quantity.');
+    }
+  },
+
+
+  _showExpiredItemMessage(item, message) {
+    const itemName = item && (item.item_name || item.name || item.item_code || item.id) || 'This item';
+    const expiryMessage = message || `Item ${itemName} has expired and cannot be added to cart.`;
+    if (typeof frappe !== 'undefined' && typeof frappe.msgprint === 'function') {
+      frappe.msgprint({
+        title: 'Expired Item',
+        message: expiryMessage,
+        indicator: 'red',
+      });
+      return;
+    }
+    if (typeof Toast !== 'undefined' && Toast.error) {
+      Toast.error(expiryMessage);
+    }
+  },
+
+  _ensureShiftOpen(message) {
+    if (this._isShiftOpen()) return true;
+    const text = message || 'Please open shift first.';
+    if (typeof frappe !== 'undefined' && typeof frappe.throw === 'function') {
+      try {
+        frappe.throw(text);
+      } catch (error) {
+        // frappe.throw already shows the message; swallow to avoid noisy console errors from UI handlers.
+      }
+    } else if (typeof Toast !== 'undefined' && Toast.warning) {
+      Toast.warning(text);
+    }
+    return false;
+  },
+
+  _isMobileCustomerSearch(query) {
+    return /^[0-9]{5,}$/.test(String(query || '').trim());
+  },
+
+  _isNumericCustomerSearch(query) {
+    return /^[0-9]+$/.test(String(query || '').trim());
+  },
+
+  async _refreshSelectedCustomerCreditBalance({ rerender = false, customer = null } = {}) {
+    const selectedCustomer = customer || this._customer;
+    if (!selectedCustomer?.id || selectedCustomer.is_offline_customer) {
+      return Number(selectedCustomer?.credit_balance || 0);
+    }
+
+    const isOffline = typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+    if (isOffline || typeof ApiService === 'undefined' || !ApiService.getCustomerCreditBalance) {
+      return Number(selectedCustomer.credit_balance || 0);
+    }
+
+    try {
+      const credit = await ApiService.getCustomerCreditBalance(selectedCustomer.id);
+      const refreshedBalance = Number(credit?.balance || 0);
+      const isSameSelectedCustomer = this._customer?.id === selectedCustomer.id;
+      if (!isSameSelectedCustomer) {
+        return refreshedBalance;
+      }
+      if (Number(this._customer?.credit_balance || 0) === refreshedBalance) {
+        return refreshedBalance;
+      }
+      this._customer = {
+        ...this._customer,
+        credit_balance: refreshedBalance,
+      };
+      if (rerender) {
+        this._refreshCart();
+      }
+      return refreshedBalance;
+    } catch (error) {
+      console.warn('Failed to refresh customer credit balance', error);
+      return Number(this._customer?.credit_balance || selectedCustomer.credit_balance || 0);
+    }
+  },
+
+  _selectCustomer(customer, customerSearchEl, customerResultsEl) {
+    if (!customer) return;
+
+    if (this._customerSearchTimeout) {
+      clearTimeout(this._customerSearchTimeout);
+      this._customerSearchTimeout = null;
+    }
+
+    const cust = {
+      id: customer.id,
+      name: customer.name || customer.customer_name || customer.id,
+      phone: customer.phone || customer.mobile_no || '',
+      credit_balance: Number(customer.credit_balance || 0),
+      is_offline_customer: !!customer.is_offline_customer,
+      offline_customer_id: customer.offline_customer_id || '',
+    };
+
+    this._customer = cust;
+
+    if (customerSearchEl) customerSearchEl.value = cust.name;
+
+    if (customerResultsEl) {
+      customerResultsEl.innerHTML = '';
+      customerResultsEl.style.display = 'none';
+    }
+
+    EventBus.emit(Events.CUSTOMER_CHANGED, cust);
+    this._refreshCart();
+
+    const isOffline = typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+    if (!isOffline) {
+      void this._refreshSelectedCustomerCreditBalance({ rerender: true, customer: cust });
+      this._fetchAndShowLoyalty(cust.id);
+    }
+  },
+
+  async _fetchAndShowLoyalty(customerId) {
+    const badge = document.getElementById('loyalty-badge');
+    if (!badge) return;
+
+    if (!customerId || customerId === 'Walk-in Customer') {
+      badge.style.display = 'none';
+      this._customerLoyalty = null;
+      return;
+    }
+
+    try {
+      const loyalty = await ApiService.getCustomerLoyalty(customerId);
+      this._customerLoyalty = loyalty;
+
+      if (loyalty && loyalty.enrolled) {
+        const tierLabel = loyalty.tier_name ? `<span class="loyalty-tier">${escapeHtml(loyalty.tier_name)}</span>` : '';
+        badge.innerHTML = `
+          <svg class="loyalty-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
+          </svg>
+          ${tierLabel}
+          <span class="loyalty-points">${Fmt.number(loyalty.loyalty_points, 0)} pts</span>
+          <span class="loyalty-factor">(1 pt = ${this.formatMoney(loyalty.conversion_factor, this._getBaseCurrency())})</span>
+        `;
+        badge.style.display = 'flex';
+      } else {
+        badge.innerHTML = `
+          <button class="loyalty-enroll-btn" id="loyalty-enroll-btn">
+            <svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 5v14m-7-7h14"/></svg>
+            Enroll in Loyalty Program
+          </button>
+        `;
+        badge.style.display = 'flex';
+        this._bindEnrollButton();
+      }
+    } catch (e) {
+      badge.style.display = 'none';
+      this._customerLoyalty = null;
+    }
+  },
+
+  async _bindEnrollButton() {
+    const btn = document.getElementById('loyalty-enroll-btn');
+    if (!btn) return;
+
+    btn.addEventListener('click', async () => {
+      if (!this._customer?.id) return;
+
+      try {
+        const programs = await ApiService.getAvailableLoyaltyPrograms();
+        if (!programs || programs.length === 0) {
+          Toast.show('No loyalty programs available', 'warning');
+          return;
+        }
+
+        if (programs.length === 1) {
+          const result = await ApiService.enrollCustomer(this._customer.id, programs[0].name);
+          this._customerLoyalty = result;
+          Toast.show('Customer enrolled in ' + programs[0].loyalty_program_name, 'success');
+          this._fetchAndShowLoyalty(this._customer.id);
+          return;
+        }
+
+        const programList = programs.map(p => `
+          <div class="loyalty-program-option" data-program="${escapeHtml(p.name)}" style="cursor:pointer; padding:10px; border:1px solid var(--border-color); border-radius:6px; margin-bottom:8px;">
+            <div style="font-weight:600;">${escapeHtml(p.loyalty_program_name || p.name)}</div>
+            <div style="font-size:11px; color:var(--text-muted);">1 pt = ${this.formatMoney(p.conversion_factor, this._getBaseCurrency())}</div>
+          </div>
+        `).join('');
+
+        Modal.open({
+          title: 'Select Loyalty Program',
+          body: `<div class="loyalty-program-list">${programList}</div>`,
+          size: 'sm',
+        });
+
+        setTimeout(() => {
+          document.querySelectorAll('.loyalty-program-option').forEach(opt => {
+            opt.addEventListener('click', async () => {
+              const programName = opt.dataset.program;
+              try {
+                const result = await ApiService.enrollCustomer(this._customer.id, programName);
+                this._customerLoyalty = result;
+                Modal.close();
+                Toast.show('Customer enrolled successfully', 'success');
+                this._fetchAndShowLoyalty(this._customer.id);
+              } catch (err) {
+                Toast.show(err.message || 'Enrollment failed', 'error');
+              }
+            });
+          });
+        }, 100);
+      } catch (err) {
+        Toast.show(err.message || 'Failed to load loyalty programs', 'error');
+      }
+    });
+  },
+
+  async _loadCustomers(query, resultsEl, customerSearchEl) {
+    const searchText = String(query || '').trim();
+    const requestedValue = customerSearchEl ? customerSearchEl.value : searchText;
+    const isMobileSearch = this._isMobileCustomerSearch(searchText);
+    let customers = [];
+
+
+    if (typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline()) {
+      const cachedCustomers = await OfflineDbService.getAll('customers');
+      const seenCustomers = new Set();
+      const dedupedCustomers = cachedCustomers.filter((customer) => {
+        const key = [
+          String(customer.phone || '').trim().toLowerCase(),
+          String(customer.name || '').trim().toLowerCase(),
+        ].join('|');
+
+        if (seenCustomers.has(key)) return false;
+        seenCustomers.add(key);
+        return true;
+      });
+
+      const q = searchText.toLowerCase();
+
+      customers = dedupedCustomers.filter((customer) => {
+
+        if (!q) return true;
+        return (
+          String(customer.name || '').toLowerCase().includes(q) ||
+          String(customer.phone || '').toLowerCase().includes(q) ||
+          String(customer.email || '').toLowerCase().includes(q) ||
+          String(customer.id || '').toLowerCase().includes(q)
+        );
+      }).slice(0, 20);
+    } else {
+      customers = await ApiService.searchCustomers(searchText);
+
+      if (typeof OfflineDbService !== 'undefined' && Array.isArray(customers)) {
+        await this._cacheCustomers(customers);
+      }
+    }
+
+    if (isMobileSearch && customers.length === 1 && String(customers[0].phone || '').trim() === searchText) {
+      this._selectCustomer(customers[0], customerSearchEl, resultsEl);
+      return;
+    }
+
+    const addRowLabel = searchText.length >= 1
+      ? `Add new customer "${escapeHtml(searchText)}"`
+      : 'Add new customer';
+    const addRow = `
+      <div class="customer-add-row" data-action="add-customer">
+        <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" style="flex-shrink:0;"><path d="M12 5v14m-7-7h14"/></svg>
+        ${addRowLabel}
+      </div>
+    `;
+
+    if (customerSearchEl && customerSearchEl.value !== requestedValue) {
+      return;
+    }
+
+    if (customers.length > 0) {
+      resultsEl.innerHTML = addRow + customers.map(c => `
+        <div class="customer-search-item" data-customer-id="${c.id}" data-customer-phone="${escapeHtml(c.phone || '')}" data-credit-balance="${Number(c.credit_balance || 0)}">
+          <div>
+            <div style="font-weight:500;">${escapeHtml(c.name)}</div>
+            <div style="font-size:11px;color:var(--text-muted);">
+              ${escapeHtml(c.phone)}${Number(c.credit_balance || 0) > 0 ? ` · Credit ${Fmt.currency(Number(c.credit_balance || 0))}` : ''}
+            </div>
+          </div>
+        </div>
+      `).join('');
+      resultsEl.style.display = 'block';
+    } else {
+      resultsEl.innerHTML = addRow + '<div class="customer-search-item" style="color:var(--text-muted);">No customers found</div>';
+      resultsEl.style.display = 'block';
+    }
+  },
+
+  _openAddCustomerModal(customerSearchEl, customerResultsEl, initialSearchText = '') {
+    const self = this;
+    const essentialIds = ['ac-customer-name', 'ac-mobile', 'ac-email'];
+    const moreIds = ['ac-address', 'ac-city', 'ac-country', 'ac-customer-group', 'ac-territory'];
+    const searchText = String(initialSearchText || '').trim();
+    const isNumericSearch = this._isNumericCustomerSearch(searchText);
+    const prefillName = isNumericSearch ? '' : searchText;
+    const prefillMobile = isNumericSearch ? searchText.replace(/\D/g, '').slice(0, 10) : '';
+
+    Modal.open({
+      title: 'Create Customer',
+      size: 'sm',
+      body: `
+        <div class="modal-body" style="display:flex; flex-direction:column; gap:var(--space-4);">
+          ${FormField.input({ id: 'ac-customer-name', label: 'Customer Name', placeholder: 'Full name (optional)', value: prefillName })}
+          ${FormField.input({ id: 'ac-mobile', label: 'Mobile No', placeholder: 'Phone number', required: true, value: prefillMobile })}
+          <div class="form-error" id="ac-mobile-error" style="display:none;">Enter valid 10-digit mobile number</div>
+          ${FormField.input({ id: 'ac-email', label: 'Email Id', placeholder: 'Email address' })}
+          <div id="ac-show-more-wrap" style="display:none;">
+            ${FormField.input({ id: 'ac-address', label: 'Address Line 1', placeholder: 'Street address' })}
+            ${FormField.input({ id: 'ac-city', label: 'City', placeholder: 'City' })}
+            ${FormField.select({ id: 'ac-country', label: 'Country', options: ['India', 'United States', 'United Kingdom', 'Other'], value: 'India' })}
+            ${FormField.select({ id: 'ac-customer-group', label: 'Customer Group', options: ['Individual'], value: 'Individual' })}
+            ${FormField.select({ id: 'ac-territory', label: 'Territory', options: ['India'], value: 'India' })}
+          </div>
+          <button type="button" class="btn btn-outline btn-sm" id="ac-toggle-more">Show more fields</button>
+        </div>
+      `,
+      footer: `
+        <button class="btn btn-outline" id="ac-cancel">Close</button>
+        <button class="btn btn-primary" id="ac-submit">Create Customer</button>
+      `,
+      onRender: (modalEl) => {
+        const nameInput = modalEl.querySelector('#ac-customer-name');
+        const mobileInput = modalEl.querySelector('#ac-mobile');
+        const mobileError = modalEl.querySelector('#ac-mobile-error');
+        const toggleBtn = modalEl.querySelector('#ac-toggle-more');
+        const moreWrap = modalEl.querySelector('#ac-show-more-wrap');
+        const validateMobile = () => {
+          let value = String(mobileInput.value || '').replace(/\D/g, '');
+          if (value.length > 10) value = value.slice(0, 10);
+          mobileInput.value = value;
+
+          const isValid = /^[6-9][0-9]{9}$/.test(value);
+          const shouldShowError = value.length > 0 && !isValid;
+          mobileInput.classList.toggle('input-error', shouldShowError);
+          if (mobileError) mobileError.style.display = shouldShowError ? 'block' : 'none';
+          return isValid;
+        };
+
+        if (mobileInput) {
+          mobileInput.addEventListener('input', validateMobile);
+          validateMobile();
+        }
+
+        toggleBtn.addEventListener('click', () => {
+          const show = moreWrap.style.display !== 'none';
+          moreWrap.style.display = show ? 'none' : 'block';
+          toggleBtn.textContent = show ? 'Show more fields' : 'Hide extra fields';
+        });
+
+        setTimeout(() => {
+          if (prefillMobile && nameInput) {
+            nameInput.focus();
+          } else if (mobileInput) {
+            mobileInput.focus();
+          }
+        }, 50);
+
+        modalEl.querySelector('#ac-cancel').addEventListener('click', () => Modal.close());
+
+        modalEl.querySelector('#ac-submit').addEventListener('click', async () => {
+          const submitBtn = modalEl.querySelector('#ac-submit');
+          const originalSubmitLabel = submitBtn ? submitBtn.textContent : 'Create Customer';
+          const body = modalEl.querySelector('.modal-body');
+          const errors = FormField.validate(body);
+          if (errors.length > 0) {
+            Toast.error(`Please fill: ${errors.join(', ')}`);
+            return;
+          }
+
+          if (!validateMobile()) {
+            if (typeof frappe !== 'undefined' && typeof frappe.msgprint === 'function') {
+              frappe.msgprint('Enter valid 10-digit mobile number');
+            } else {
+              Toast.error('Enter valid 10-digit mobile number');
+            }
+            return;
+          }
+
+          const ids = essentialIds.concat(moreIds);
+          const values = FormField.getValues(modalEl, ids);
+          const payload = {
+            customer_name: values['ac-customer-name'],
+            mobile_no: values['ac-mobile'] || undefined,
+            email_id: values['ac-email'] || undefined,
+            address_line1: values['ac-address'] || undefined,
+            city: values['ac-city'] || undefined,
+            country: values['ac-country'] || undefined,
+            customer_group: values['ac-customer-group'] || undefined,
+            territory: values['ac-territory'] || undefined
+          };
+
+          try {
+            if (submitBtn) {
+              submitBtn.disabled = true;
+              submitBtn.textContent = 'Creating...';
+            }
+
+            const isOffline = typeof OfflineStatusService !== 'undefined' && OfflineStatusService.isOffline();
+
+            if (isOffline) {
+              const offlinePolicy = typeof App !== 'undefined' && App.getOfflinePolicy ? App.getOfflinePolicy() : {};
+              if (!Number(offlinePolicy.allow_offline_customer_creation || 0)) {
+                Toast.error('Offline customer creation is disabled in POS Fin Settings.');
+                return;
+              }
+
+              const localCustomer = await OfflineDbService.saveOfflineCustomer(payload);
+              Modal.close();
+              self._selectCustomer({
+                id: localCustomer.local_id,
+                name: localCustomer.customer_name || localCustomer.mobile_no || localCustomer.local_ref,
+                phone: localCustomer.mobile_no || '',
+                email: localCustomer.email_id || '',
+                is_offline_customer: true,
+                offline_customer_id: localCustomer.local_id,
+              }, customerSearchEl, customerResultsEl);
+              EventBus.emit(Events.OFFLINE_QUEUE_UPDATED);
+              Toast.success(`Offline customer saved: ${localCustomer.local_ref}`);
+              return;
+            }
+
+            const res = await ApiService.createCustomer(payload);
+
+            if (typeof OfflineDbService !== 'undefined' && res) {
+              await this._cacheCustomers([res]);
+            }
+
+            Modal.close();
+            self._selectCustomer(res, customerSearchEl, customerResultsEl);
+            Toast.success(`Customer created: ${res?.name || res?.id || values['ac-mobile']}`);
+
+          } catch (err) {
+            Toast.error(err.message || 'Failed to create customer');
+          } finally {
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.textContent = originalSubmitLabel;
+            }
+          }
+        });
+      }
+    });
+  }
+};

@@ -1,0 +1,19 @@
+assets.js:77 localStorage cleared
+offlineDbService.js?v=1777524119388:1 FIN POS: offlineDbService.js starting...
+fin_pos_page.js:348 FIN POS: Attempting to boot App...
+fin_pos_page.js:352 FIN POS: App init called successfully
+paymentModal.js?v=1777524119388:510 --- Terminal Payment Initiation ---
+paymentModal.js?v=1777524119388:511 Invoice: ACC-PSINV-2026-00214 Amount: 11 Method: upi AutoSubmit: true
+paymentModal.js?v=1777524119388:515 Calling UPI payment API...
+apiService.js?v=1777524119388:521 ApiService.initiateUpiPayment called with: Object
+apiService.js?v=1777524119388:529 ApiService.initiateUpiPayment result: Object
+paymentModal.js?v=1777524119388:524 Payment initiation result: Object
+paymentModal.js?v=1777524119388:551 Payment initiation failed: Object
+_initiateTerminalPayment @ paymentModal.js?v=1777524119388:551
+paymentModal.js?v=1777524119388:556 Terminal error Error: Document has no payable amount.
+    at Object._initiateTerminalPayment (paymentModal.js?v=1777524119388:553:15)
+_initiateTerminalPayment @ paymentModal.js?v=1777524119388:556
+paymentModal.js?v=1777524119388:585 User can now retry payment or switch to alternative payment method
+erpnext.bundle.4SCHH6XP.css:1  GET http://127.0.0.1:8011/assets/erpnext/dist/css/erpnext.bundle.4SCHH6XP.css net::ERR_ABORTED 404 (NOT FOUND)
+desk.bundle.YX5PT3CP.css:1  GET http://127.0.0.1:8011/assets/frappe/dist/css/desk.bundle.YX5PT3CP.css net::ERR_ABORTED 404 (NOT FOUND)
+report.bundle.ZSI23EW3.css:1  GET http://127.0.0.1:8011/assets/frappe/dist/css/report.bundle.ZSI23EW3.css net::ERR_ABORTED 404 (NOT FOUND)

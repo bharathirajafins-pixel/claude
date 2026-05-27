@@ -1,0 +1,169 @@
+import requests
+from datetime import datetime
+import os
+
+class PineLabsConnector:
+    def __init__(self, simulator_url="http://localhost:5000",
+                 merchant_id="MID20241001", terminal_id="TID00700007"):
+        """
+        Initialize the Pine Labs connector.
+
+        Args:
+            simulator_url (str): URL of the Pine Labs simulator or real machine
+            merchant_id (str): Merchant ID for transactions
+            terminal_id (str): Terminal ID for transactions
+        """
+        self.simulator_url = simulator_url.rstrip('/')
+        self.merchant_id = merchant_id
+        self.terminal_id = terminal_id
+        self.security_token = "SIM_TOKEN_DEMO"  # As per spec
+
+    def process_payment(self, amount_paise, payment_mode, reference_number,
+                        transaction_type="SALE", card_type="VISA", upi_vpa=None):
+        """
+        Process a payment through the Pine Labs simulator/machine.
+
+        Args:
+            amount_paise (int): Amount in paise (₹1 = 100 paise)
+            payment_mode (str): Payment mode - "CARD" or "UPI"
+            reference_number (str): Merchant reference number for the transaction
+            transaction_type (str): Transaction type - default "SALE"
+            card_type (str): Card type - default "VISA" (used for CARD mode)
+            upi_vpa (str): UPI VPA - required for UPI mode
+
+        Returns:
+            dict: Response from the Pine Labs machine/simulator
+        """
+        # Build the Pine Labs request payload
+        payload = {
+            "RequestType": "UploadBilledTransaction",
+            "MerchantID": self.merchant_id,
+            "SecurityToken": self.security_token,
+            "TerminalID": self.terminal_id,
+            "TransactionType": transaction_type,
+            "Amount": amount_paise,
+            "CurrencyCode": "356",  # INR
+            "PaymentMode": payment_mode,
+            "MerchantReferenceNumber": reference_number,
+            "MerchantName": "Demo Store - ERPNext POS",
+            "Timestamp": datetime.utcnow().isoformat() + 'Z'
+        }
+
+        # Add CardType if payment_mode is CARD
+        if payment_mode == "CARD":
+            payload["CardType"] = card_type
+
+        # Add UPIVpa if payment_mode is UPI
+        if payment_mode == "UPI":
+            if not upi_vpa:
+                raise ValueError("UPI VPA is required for UPI payment mode")
+            payload["UPIVpa"] = upi_vpa
+
+        try:
+            # POST to the simulator/machine
+            response = requests.post(
+                f"{self.simulator_url}/api/payment",
+                json=payload,
+                timeout=35  # Set timeout to 35 seconds to catch real timeout scenarios
+            )
+
+            # If we got a successful HTTP response, return the JSON
+            if response.status_code == 200:
+                return response.json()
+            else:
+                # If the HTTP request failed, return an error dict
+                return {
+                    "ResponseCode": "01",
+                    "Status": "ERROR",
+                    "Message": f"HTTP {response.status_code}: {response.text}",
+                    "ErrorCode": "ERR_HTTP_ERROR"
+                }
+
+        except requests.exceptions.Timeout:
+            # Handle timeout specifically
+            return {
+                "ResponseCode": "91",
+                "Status": "TIMEOUT",
+                "Message": "Host Unreachable — No Response Received",
+                "ErrorCode": "ERR_GATEWAY_TIMEOUT",
+                "RetryAllowed": True,
+                "AuthorizationCode": None,
+                "RRN": None,
+                "Timestamp": datetime.utcnow().isoformat() + 'Z'
+            }
+        except requests.exceptions.ConnectionError:
+            # Handle connection errors
+            return {
+                "ResponseCode": "01",
+                "Status": "ERROR",
+                "Message": "Failed to connect to Pine Labs machine",
+                "ErrorCode": "ERR_CONNECTION_FAILED"
+            }
+        except Exception as e:
+            # Handle any other exceptions
+            return {
+                "ResponseCode": "01",
+                "Status": "ERROR",
+                "Message": f"Unexpected error: {str(e)}",
+                "ErrorCode": "ERR_UNEXPECTED"
+            }
+
+    def is_approved(self, response):
+        """
+        Check if the payment was approved.
+
+        Args:
+            response (dict): Response from process_payment
+
+        Returns:
+            bool: True if approved (ResponseCode == "00"), False otherwise
+        """
+        return response.get("ResponseCode") == "00"
+
+    def is_declined(self, response):
+        """
+        Check if the payment was declined.
+
+        Args:
+            response (dict): Response from process_payment
+
+        Returns:
+            bool: True if declined (ResponseCode is 51,05,14,61 etc), False otherwise
+        """
+        response_code = response.get("ResponseCode")
+        # Declined codes: 51 (insufficient funds), 05 (do not honour), 14 (invalid card), 61 (exceeds limit)
+        declined_codes = ["51", "05", "14", "61"]
+        return response_code in declined_codes
+
+    def is_timeout(self, response):
+        """
+        Check if the payment timed out.
+
+        Args:
+            response (dict): Response from process_payment
+
+        Returns:
+            bool: True if timed out (ResponseCode == "91" or Status == "TIMEOUT"), False otherwise
+        """
+        response_code = response.get("ResponseCode")
+        status = response.get("Status")
+        return response_code == "91" or status == "TIMEOUT"
+
+
+def get_connector(use_simulator=True):
+    """
+    Factory function to get a PineLabsConnector instance.
+
+    Args:
+        use_simulator (bool): If True, connects to localhost:5000 (simulator)
+                            If False, connects to real machine IP from env var
+
+    Returns:
+        PineLabsConnector: Configured connector instance
+    """
+    if use_simulator:
+        return PineLabsConnector(simulator_url="http://localhost:5000")
+    else:
+        # Get real machine IP from environment variable, default to 192.168.1.100
+        machine_ip = os.environ.get("PINELAB_MACHINE_IP", "192.168.1.100")
+        return PineLabsConnector(simulator_url=f"http://{machine_ip}:5000")

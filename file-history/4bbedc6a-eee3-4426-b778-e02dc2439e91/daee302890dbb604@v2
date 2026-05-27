@@ -1,0 +1,96 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Common development commands
+
+- **Install backend dependencies**
+  ```bash
+  cd server
+  pip install -r requirements.txt
+  ```
+- **Run the simulator**
+  ```bash
+  python app.py
+  ```
+  The Flask server listens on `http://localhost:5000`.
+- **Run the integration tests**
+  ```bash
+  cd frappe_integration
+  python test_integration.py
+  ```
+- **Run a single test (pytest style)**
+  ```bash
+  python -m pytest frappe_integration/test_integration.py::test_successful_payment
+  ```
+  (Replace the test name as needed.)
+- **Start the UI**
+  Open `ui/index.html` in a browser; no build step is required.
+- **Update simulator configuration**
+  ```bash
+  curl -X POST http://localhost:5000/api/config -H "Content-Type: application/json" -d '{"OUTCOME_MODE": "card_rules"}'
+  ```
+- **Reset simulator state**
+  ```bash
+  curl -X POST http://localhost:5000/api/reset
+  ```
+
+## High‑level architecture
+
+```
++-------------------+      HTTP/JSON      +----------------------+   
+|   ERPNext POS     |◄──────────────────►| Pine Labs Simulator  |
+| (connector)       |   POST /api/...    | (Flask backend)      |
++-------------------+                    +----------------------+
+                                                |
+                                                ▼
+                                         +--------------+
+                                         |  UI Terminal |
+                                         | (static HTML |
+                                         |   + JS)      |
+                                         +--------------+
+```
+
+- **`server/`** – Flask application that mimics a Pine Labs POS device.
+  - `app.py` wires the endpoints, holds a global `OutcomeEngine` and `ResponseBuilder`.
+  - `outcome_engine.py` encapsulates the three outcome modes (`manual`, `card_rules`, `random`) and delay logic.
+  - `response_builder.py` formats JSON responses to match Pine Labs specifications.
+  - `config.py` defines default ports, mode, delays, and mock IDs; it can be overridden at runtime via `POST /api/config`.
+- **`ui/`** – Stand‑alone HTML/JS terminal that visualises the simulated terminal state. No build step; just open the file.
+- **`frappe_integration/`** – Thin wrapper used by ERPNext/Frappe projects.
+  - `pinelab_connector.py` exposes `get_connector(use_simulator=True)` which returns a client that talks to the Flask server.
+  - Includes a self‑test script (`test_integration.py`) that validates end‑to‑end flows.
+- **`ERP_INTEGRATION_GUIDE.md`** – High‑level guide for connecting ERPNext to the simulator (already covered in README).
+
+## Configuration surface
+
+- **Outcome mode** – `OUTCOME_MODE` in `server/config.py` (`manual`, `card_rules`, `random`).
+- **Delays** – `SUCCESS_DELAY_MIN/MAX`, `DECLINE_DELAY_MIN/MAX`, `TIMEOUT_DELAY`.
+- **Random weights** – `RANDOM_WEIGHTS` dict controls probability of each outcome.
+- **Identifiers** – `MERCHANT_ID`, `STORE_ID`, `CLIENT_ID`, `TERMINAL_ID`, `DEVICE_NUMBER` can be overridden via the `/api/config` endpoint.
+- **Log limits** – `MAX_TRANSACTION_LOG` caps the in‑memory transaction history.
+
+## Important endpoints (see `README.md` for full list)
+
+- `POST /api/payment` – Legacy single‑shot payment flow (uses `MANUAL_OUTCOME` when mode is `manual`).
+- `POST /API/CloudBasedIntegration/V1/UploadBilledTransaction` – Creates a cloud transaction and returns a PTRN.
+- `POST /API/CloudBasedIntegration/V1/GetCloudBasedTxnStatus` – Polls status of a PTRN; stays pending in `manual` mode until resolved via UI.
+- `POST /API/CloudBasedIntegration/V1/CancelTransaction` – Cancels an open PTRN.
+- `POST /api/config` – Change mode, delays, weights, IDs at runtime.
+- `GET /api/status`, `GET /api/transactions`, `POST /api/reset` – Introspection and reset utilities.
+
+## Testing notes
+
+- Tests are located in `frappe_integration/test_integration.py` and cover:
+  - Card‑number based outcomes (cards ending 0001‑0008).
+  - UPI VPA handling.
+  - Random distribution sanity check.
+  - Connector class behavior.
+- The backend must be running before executing the test script.
+
+## Tips for future Claude Code instances
+
+- When adding new API routes, update the **Endpoints** section above.
+- If you introduce a new outcome mode, expose its configurable knobs in `config.py` and document them here.
+- The UI state is represented by the `terminal_state` dict in `app.py`; any changes to the UI flow should keep that schema stable.
+- Remember to keep `README.md` and this `CLAUDE.md` in sync for high‑level workflow changes.

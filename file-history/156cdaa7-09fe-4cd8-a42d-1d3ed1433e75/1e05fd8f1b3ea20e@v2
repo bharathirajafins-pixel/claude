@@ -1,0 +1,223 @@
+# -*- coding: utf-8 -*-
+import frappe
+import unittest
+import json
+import hmac
+import hashlib
+from unittest.mock import patch
+from pinelabs_fin.api.payment_link import generate_payment_link, handle_webhook
+from pinelabs_fin.api.netbanking import initiate_netbanking_payment
+
+class TestPaymentLink(unittest.TestCase):
+	def setUp(self):
+		# Create Mode of Payment and Account
+		mop_name = "PineLabs - Card"
+		if not frappe.db.exists("Mode of Payment", mop_name):
+			mop = frappe.get_doc({
+				"doctype": "Mode of Payment",
+				"mode_of_payment": mop_name,
+				"enabled": 1,
+				"accounts": [{
+					"company": "_Test Company",
+					"default_account": "Cash - _TC"
+				}]
+			}).insert(ignore_permissions=True)
+		else:
+			mop = frappe.get_doc("Mode of Payment", mop_name)
+			if not any(a.company == "_Test Company" for a in mop.accounts):
+				mop.append("accounts", {
+					"company": "_Test Company",
+					"default_account": "Cash - _TC"
+				})
+				mop.save(ignore_permissions=True)
+
+		# Setup Pinelabs Settings
+		settings = frappe.get_single("Pinelabs Settings")
+		settings.enabled = 1
+		if not settings.payment_modes:
+			settings.append("payment_modes", {
+				"mode_of_payment": "PineLabs - Card",
+				"label": "Card",
+				"allowed_payment_mode": 1
+			})
+		settings.flags.ignore_mandatory = True
+		settings.save(ignore_permissions=True)
+
+		# Create a test Sales Invoice
+		self.invoice = frappe.get_doc({
+			"doctype": "Sales Invoice",
+			"customer": "_Test Customer",
+			"company": "_Test Company",
+			"debit_to": "_Test Receivable - _TC",
+			"items": [{
+				"item_code": "_Test Item",
+				"qty": 1,
+				"rate": 100
+			}],
+			"due_date": frappe.utils.nowdate()
+		})
+		self.invoice.insert()
+		self.invoice.submit()
+
+	def tearDown(self):
+		frappe.db.rollback()
+
+	def test_signature_validation(self):
+		# Set a test secret
+		frappe.conf.pine_webhook_secret = "test_secret"
+		
+		payload = {
+			"event_type": "ORDER_PROCESSED",
+			"data": {
+				"merchant_order_reference": self.invoice.name,
+				"status": "PROCESSED",
+				"order_id": "v1-pl-123",
+				"payment_mode": "Card"
+			}
+		}
+		raw_data_str = json.dumps(payload, separators=(',', ':'))
+		raw_data_bytes = raw_data_str.encode("utf-8")
+		
+		sig = hmac.new(b"test_secret", raw_data_bytes, hashlib.sha256).hexdigest()
+		
+		# Mock frappe.request
+		class MockRequest:
+			method = "POST"
+			headers = {"X-Verify": sig}
+			def get_json(self): return payload
+			def get_data(self, as_text=False): 
+				return raw_data_str if as_text else raw_data_bytes
+		
+		frappe.request = MockRequest()
+		
+		# This should not throw if signature is valid
+		try:
+			# We need to mock the log check too or create a log
+			frappe.get_doc({
+				"doctype": "Pinelabs Payment Link Log",
+				"merchant_ref": self.invoice.name,
+				"pine_order_id": "v1-pl-123",
+				"payment_link": "http://link",
+				"amount": 100,
+				"status": "Pending",
+				"source_doctype": "Sales Invoice",
+				"source_docname": self.invoice.name,
+				"expiry_time": frappe.utils.now_datetime()
+			}).insert()
+			
+			result = handle_webhook()
+			self.assertTrue(result.get("success"), msg=f"Webhook failed: {result.get('message')}")
+			
+			# Verify invoice status
+			self.invoice.reload()
+			self.assertEqual(self.invoice.pinelabs_payment_status, "Paid")
+			
+			# Verify Payment Entry creation (since invoice was submitted)
+			pe = frappe.db.get_value("Payment Entry", {"reference_no": "v1-pl-123"}, "name")
+			self.assertTrue(pe)
+			
+		except Exception as e:
+			import traceback
+			self.fail(f"handle_webhook raised {type(e).__name__} unexpectedly: {e}\n{traceback.format_exc()}")
+		finally:
+			# Clean up mock
+			frappe.request = None
+			if hasattr(frappe.conf, "pine_webhook_secret"):
+				del frappe.conf.pine_webhook_secret
+
+
+class TestNetbanking(unittest.TestCase):
+	def setUp(self):
+		# Settings + Sales Invoice (mirrors TestPaymentLink.setUp).
+		settings = frappe.get_single("Pinelabs Settings")
+		settings.enabled = 1
+		settings.flags.ignore_mandatory = True
+		settings.save(ignore_permissions=True)
+
+		# Ensure the doctype config row allows direct netbanking.
+		row = next(
+			(r for r in (settings.payable_doctypes or []) if r.doctype_name == "Sales Invoice"),
+			None,
+		)
+		if not row:
+			settings.append("payable_doctypes", {
+				"doctype_name": "Sales Invoice",
+				"is_enabled": 1,
+				"amount_field": "outstanding_amount",
+				"allow_direct_netbanking": 1,
+			})
+		else:
+			row.is_enabled = 1
+			row.allow_direct_netbanking = 1
+		settings.flags.ignore_mandatory = True
+		settings.save(ignore_permissions=True)
+
+		# Seed a bank if the patch hasn't already.
+		if not frappe.db.exists("Pinelabs Bank", "NB1007"):
+			frappe.get_doc({
+				"doctype": "Pinelabs Bank",
+				"bank_code": "NB1007",
+				"bank_name": "HDFC Bank Ltd.",
+				"category": "Retail",
+				"is_active": 1,
+			}).insert(ignore_permissions=True)
+
+		self.invoice = frappe.get_doc({
+			"doctype": "Sales Invoice",
+			"customer": "_Test Customer",
+			"company": "_Test Company",
+			"debit_to": "_Test Receivable - _TC",
+			"items": [{"item_code": "_Test Item", "qty": 1, "rate": 100}],
+			"due_date": frappe.utils.nowdate(),
+		})
+		self.invoice.insert()
+		self.invoice.submit()
+
+	def tearDown(self):
+		frappe.db.rollback()
+
+	def test_initiate_returns_redirect_url(self):
+		"""Happy path: client returns a redirect URL → log row + state on doc."""
+		fake_response = {
+			"success": True,
+			"redirect_url": "https://uat.pinepg.in/pinepg/v2/process/payment?token=abc",
+			"transaction_id": "TXN-FAKE-001",
+			"status": "INITIATED",
+		}
+
+		with patch(
+			"pinelabs_fin.api.pinelabs_client.PineLabsClient.create_netbanking_payment",
+			return_value=fake_response,
+		):
+			result = initiate_netbanking_payment(
+				doctype="Sales Invoice",
+				docname=self.invoice.name,
+				bank_code="NB1007",
+			)
+
+		self.assertTrue(result.get("success"), msg=f"Initiate failed: {result.get('error')}")
+		self.assertEqual(result["redirect_url"], fake_response["redirect_url"])
+		self.assertEqual(result["transaction_id"], fake_response["transaction_id"])
+
+		# Log row was created with Pending status.
+		log_name = frappe.db.get_value(
+			"Pinelabs Netbanking Log", {"merchant_ref": self.invoice.name}, "name"
+		)
+		self.assertTrue(log_name, "Netbanking log not created")
+		log = frappe.get_doc("Pinelabs Netbanking Log", log_name)
+		self.assertEqual(log.status, "Pending")
+		self.assertEqual(log.bank_code, "NB1007")
+		self.assertEqual(log.pine_transaction_id, "TXN-FAKE-001")
+
+	def test_initiate_rejects_inactive_bank(self):
+		"""Backend should refuse a bank that exists but is not active."""
+		if frappe.db.exists("Pinelabs Bank", "NB1007"):
+			frappe.db.set_value("Pinelabs Bank", "NB1007", "is_active", 0)
+
+		result = initiate_netbanking_payment(
+			doctype="Sales Invoice",
+			docname=self.invoice.name,
+			bank_code="NB1007",
+		)
+		self.assertFalse(result.get("success"))
+		self.assertIn("inactive", (result.get("error") or "").lower())

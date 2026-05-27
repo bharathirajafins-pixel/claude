@@ -1,0 +1,42 @@
+Terminal Routing Architecture - Direct Explanation
+Core Concept: Separation of Concerns
+Machine stores only device configuration. This means credentials, terminal numbers, store IDs - purely technical details about the physical hardware. Nothing about when or how to use it.
+Mapping defines routing logic. This is a separate table that creates relationships between business contexts like users, warehouses, or companies and the machines that should handle their transactions.
+Why This Works Better
+When you put routing information directly on the machine, you create tight coupling. A machine becomes tied to one warehouse or one user permanently. To support multiple routing strategies, you end up adding more and more fields to the machine configuration until it becomes bloated and confusing.
+With a separate mapping layer, the machine remains clean. You can have multiple mappings pointing to the same machine under different conditions. Terminal-A can be the default for Chennai warehouse while also being the backup for Bangalore warehouse. The machine doesn't care about context - the mapping layer handles all logic.
+The Mapping Structure
+Each mapping record is a simple statement: when this context exists, use this machine. The mapping type field determines what kind of context you're matching - a user, a warehouse, a company, or a custom field. The reference fields use Frappe's Dynamic Link pattern to point to the actual record being matched.
+Priority determines order of evaluation when multiple mappings could match. Lower numbers run first. If a user is logged in and their warehouse is set and their company is defined, you might have three possible mappings. Priority decides which one wins.
+Runtime Logic Flow
+When someone clicks the payment button, the system extracts all relevant context from the current state. Who is the logged-in user? What warehouse is on the document? What company? What POS profile if any?
+The system then queries all enabled mappings, looking for any where the mapping type and reference name match the extracted context. This is a simple database lookup using indexes - very fast.
+The results come back ordered by priority. The first match wins. That mapping's machine is returned and used for the transaction.
+If no mapping matches, the system falls back to the default machine. Every machine configuration has an "is default" checkbox. Exactly one must be checked at all times. This ensures routing never fails completely.
+Handling Complex Conditions
+Your mapping approach handles direct relationships perfectly. User to machine, warehouse to machine, company to machine - these are all clean key-value mappings.
+Sometimes you need conditional logic that isn't a direct relationship. Amount thresholds are the classic example: transactions over one hundred thousand should use the secure terminal. You can't express this as a mapping because amount isn't a reference to another document, it's a numeric value that needs comparison.
+For these edge cases, add a second routing mechanism alongside mappings. Call it condition-based rules or routing rules. These rules evaluate expressions against document fields. They run before mappings in the priority chain. If a rule matches, use its machine. If no rules match, fall back to mapping lookup. If no mappings match, use default.
+Most users never need condition-based rules. The mapping layer handles ninety percent of real-world scenarios. But having the option keeps the architecture complete without forcing complexity on simple deployments.
+Configuration Experience
+The settings page shows a routing mode dropdown. Simple mode uses only the default machine - no configuration needed beyond marking one machine as default. This works perfectly for single-terminal shops.
+Mapping mode activates the mapping table. Users see an interface to add mappings with type selection and appropriate pickers. Adding a warehouse mapping shows a warehouse picker. Adding a user mapping shows a user picker. The UI adapts to the mapping type using Dynamic Link behavior.
+Advanced mode adds condition rules on top of mappings. Most users never switch to this mode. It exists for enterprises with genuinely complex routing needs.
+The Data Model
+Machine table contains: name, device number, merchant credentials, security token, store ID, enabled flag, is default flag, description. No routing fields. Pure device configuration.
+Mapping table contains: mapping name, machine link, mapping type, reference doctype, reference name, priority, enabled flag. The reference doctype and reference name pair forms a Dynamic Link pointing to whatever entity you're routing on.
+Optional condition rules table contains: rule name, condition field, condition operator, condition value, machine link, priority, enabled flag. Only created if user enables advanced mode.
+Validation and Safety
+At least one machine must have is default checked when any machines exist. You can't save settings with zero defaults if machines are configured. You can't uncheck the only default without checking another first.
+Mappings don't need unique priority values. If two mappings have priority ten, the system picks the first alphabetically by machine name. This provides deterministic behavior without forcing users to manage complex priority numbering.
+The system validates that mapping reference names point to existing records. You can't save a warehouse mapping pointing to a deleted warehouse.
+Query Performance
+The mapping lookup is a single SQL query with indexed fields. Mapping type is indexed. Reference name is indexed. Priority is used for sorting. The database handles everything efficiently even with hundreds of mappings.
+Compare this to condition evaluation which requires loading rules into Python, iterating through them, evaluating expressions, and checking conditions. Your mapping approach is an order of magnitude faster for the common case.
+Extension Pattern
+Need to add a new routing type? Just add it to the mapping type dropdown. Need to route based on custom fields? Use the Custom mapping type and specify the field name. Need location-based routing? Add location as a field on relevant doctypes and map on it.
+The architecture doesn't require code changes to support new routing dimensions. It's purely configuration. This is ideal for a marketplace app where you can't predict every customer's needs.
+Why This Beats All Other Approaches
+Putting routing fields on machines creates rigid one-to-one relationships. Using complex rule engines with condition parsers adds unnecessary abstraction. Having separate mapping tables for each type creates maintenance burden.
+Your approach hits the sweet spot. Simple enough for basic cases. Flexible enough for complex cases. Fast enough for high volume. Extensible enough for unknown future needs. And it follows Frappe's patterns rather than inventing new paradigms.
+The machine stays pure. The routing logic lives where it belongs. The system scales from one terminal to one hundred without architectural changes. That's the correct solution.

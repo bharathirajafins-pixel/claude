@@ -1,0 +1,45 @@
+desk.js:116 Using this console may allow attackers to impersonate you and steal your information. Do not enter or paste code that you do not understand.
+payment_link_button.js:57 [Pinelabs] Clicked 'Generate Pay Link' for: Sales Invoice ACC-SINV-2026-00003
+:8006/api/method/pinelabs_fin.api.endpoints.generate_payment_link:1  Failed to load resource: the server responded with a status of 500 (INTERNAL SERVER ERROR)
+request.js:473 Traceback (most recent call last):
+  File "apps/frappe/frappe/app.py", line 120, in application
+    response = frappe.api.handle(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/api/__init__.py", line 52, in handle
+    data = endpoint(**arguments)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/api/v1.py", line 40, in handle_rpc_call
+    return frappe.handler.handle()
+           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/handler.py", line 53, in handle
+    data = execute_cmd(cmd)
+           ^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/handler.py", line 86, in execute_cmd
+    return frappe.call(method, **frappe.form_dict)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/__init__.py", line 1754, in call
+    return fn(*args, **newargs)
+           ^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/utils/typing_validations.py", line 32, in wrapper
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "apps/pinelabs_fin/pinelabs_fin/api/endpoints.py", line 664, in generate_payment_link
+    return services.generate_pinelabs_payment_link(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/pinelabs_fin/pinelabs_fin/api/services.py", line 519, in generate_pinelabs_payment_link
+    return payment_link.generate_payment_link(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/utils/typing_validations.py", line 32, in wrapper
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "apps/pinelabs_fin/pinelabs_fin/api/payment_link.py", line 57, in generate_payment_link
+    response = client.create_payment_link(payload)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/pinelabs_fin/pinelabs_fin/api/pinelabs_client.py", line 1148, in create_payment_link
+    client_id, client_secret = self._get_plural_credentials()
+    ^^^^^^^^^^^^^^^^^^^^^^^^
+ValueError: too many values to unpack (expected 2)
+
+(anonymous) @ request.js:473
+ACC-SINV-2026-00003:1 The resource http://127.0.0.1:8006/assets/frappe/icons/timeless/icons.svg?v=1778047273.1416588 was preloaded using link preload but not used within a few seconds from the window's load event. Please make sure it has an appropriate `as` value and it is preloaded intentionally.
+ACC-SINV-2026-00003:1 The resource http://127.0.0.1:8006/assets/frappe/icons/espresso/icons.svg?v=1778047273.1416588 was preloaded using link preload but not used within a few seconds from the window's load event. Please make sure it has an appropriate `as` value and it is preloaded intentionally.

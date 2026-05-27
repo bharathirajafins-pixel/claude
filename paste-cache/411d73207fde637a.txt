@@ -1,0 +1,8 @@
+47:57 web.1         | 127.0.0.1 - - [09/May/2026 15:47:57] "GET /api/method/frappe.desk.reportview.get_list?fields=["name","filter_name","for_user","filters"]&filters={"reference_doctype":"Pinelabs%20Transaction"}&or_filters=[["for_user","%3D","Administrator"],["for_user","%3D",""]]&order_by=filter_name%20asc&doctype=List%20Filter&limit=20&_=1778321873076 HTTP/1.1" 200 -
+15:47:57 web.1         | 127.0.0.1 - - [09/May/2026 15:47:57] "GET /assets/frappe/images/ui-states/list-empty-state.svg HTTP/1.1" 200 -
+15:47:57 web.1         | 127.0.0.1 - - [09/May/2026 15:47:57] "POST /api/method/frappe.desk.reportview.get_count HTTP/1.1" 200 -
+15:48:07 web.1         | 127.0.0.1 - - [09/May/2026 15:48:07] "POST /api/method/frappe.desk.doctype.route_history.route_history.deferred_insert HTTP/1.1" 200 -
+15:48:17 watch.1       | Watching for changes...
+15:48:41 web.1         | 127.0.0.1 - - [09/May/2026 15:48:41] "GET /api/method/frappe.desk.form.load.getdoc?doctype=Pinelabs%20Transaction&name=PLT-2026-00070&_=1778321873077 HTTP/1.1" 200 -
+15:48:41 web.1         | 127.0.0.1 - - [09/May/2026 15:48:41] "GET /api/method/frappe.realtime.can_subscribe_doc?sid=13159c17add97b77fd46d2b6a175d591de7da5924261ff30d699d156&doctype=Pinelabs%20Transaction&docname=PLT-2026-00070 HTTP/1.1" 200 -
+15:48:41 web.1         | 127.0.0.1 - - [09/May/2026 15:48:41] "GET /api/method/frappe.realtime.can_subscribe_doc?sid=13159c17add97b77fd46d2b6a175d591de7da5924261ff30d699d156&doctype=Pinelabs%20Transaction&docname=PLT-2026-00070 HTTP/1.1" 200 -

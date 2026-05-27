@@ -1,0 +1,37 @@
+# Summary
+
+- [Home](../README.md)
+
+## Getting started
+
+- [Introduction](introduction.md) — what this app is, the business problem, before/after
+- [Installation](installation.md) — bench commands, requirements, post-install verification
+- [Configuration](configuration.md) — six-step setup of machines, Plural API, and Payable Documents
+
+## Using the app
+
+- [Terminal payments](terminal-payments.md) — Pay on Machine end-to-end
+- [Payment links](payment-links.md) — Send Payment Link via Plural
+- [Quick Net Banking](quick-netbanking.md) — direct bank redirect (back-end reference)
+- [Machine routing](machine-routing.md) — Single Machine vs. Mapping modes
+
+## Internals & operations
+
+- [Transaction lifecycle](transaction-lifecycle.md) — state machine, idempotency, concurrency
+- [Webhooks](webhooks.md) — endpoint contract, HMAC validation, retry behaviour
+- [Scheduler](scheduler.md) — the per-minute reconcile cron
+
+## For developers
+
+- [Developer guide](developer-guide.md) — file structure, modules, simulator, testing
+- [API reference](api-reference.md) — all whitelisted endpoints
+- [Custom button integration](custom-button-integration.md) — call the same APIs from your own buttons / hooks / external systems
+
+## For marketplace reviewers
+
+- [Security](security.md) — HMAC, OAuth, secret rotation, audit
+- [Marketplace readiness](marketplace-readiness.md) — compliance checklist & known gaps
+
+## Help
+
+- [Troubleshooting](troubleshooting.md) — symptom → cause → resolution

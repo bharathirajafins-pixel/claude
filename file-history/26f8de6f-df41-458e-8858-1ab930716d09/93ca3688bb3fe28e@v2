@@ -1,0 +1,179 @@
+// Capture static Pinelabs screenshots from a local Frappe site.
+//
+// Authentication: uses an Administrator API key + secret to log in via
+// /api/method/login (Frappe sets the sid cookie on success), then the
+// subsequent navigations reuse that cookie.
+
+const puppeteer = require("puppeteer");
+const path = require("path");
+const fs = require("fs");
+
+const BASE = "http://127.0.0.1:8006";
+const API_KEY = "787a62a370dba4f";
+const API_SECRET = "cf3f5e0ca234cee";
+const OUT_DIR = "/home/finstein-emp/bench-bulb/apps/pinelabs_fin/docs/assets/screenshots";
+
+// What to capture. Each entry navigates, optionally waits for a selector,
+// optionally scrolls, then captures the whole page (full-page) or viewport.
+const SHOTS = [
+	{
+		filename: "01-pinelabs-settings-fresh.png",
+		url: "/app/pinelabs-settings",
+		wait: ".form-page .section-body, .section-head",
+	},
+	{
+		filename: "10-test-payment-page-form.png",
+		url: "/app/pinelabs-test-payment",
+		wait: ".pinelabs-test-payment .form-card",
+	},
+];
+
+// 08, 09, 12 — these need a specific record. We'll discover the latest
+// Pinelabs Transaction and Test Payment ids at runtime and tack those on.
+
+async function login(page) {
+	// Use the form-login endpoint with API key+secret in Authorization
+	// header. Frappe accepts it and issues a sid cookie.
+	const resp = await page.goto(
+		`${BASE}/api/method/frappe.auth.get_logged_user`,
+		{
+			waitUntil: "networkidle2",
+		},
+	);
+	// If we landed on /login or got 403, retry with explicit header method.
+	const body = await resp.text();
+	if (body.includes("login") || resp.status() !== 200) {
+		// Use fetch via page context with the Authorization header
+		await page.evaluate(
+			async (base, key, secret) => {
+				const r = await fetch(`${base}/api/method/frappe.auth.get_logged_user`, {
+					headers: { Authorization: `token ${key}:${secret}` },
+					credentials: "include",
+				});
+				return r.status;
+			},
+			BASE, API_KEY, API_SECRET,
+		);
+	}
+}
+
+async function getLatest(page, doctype, filters = {}) {
+	const filterStr = encodeURIComponent(JSON.stringify(filters));
+	const resp = await page.goto(
+		`${BASE}/api/method/frappe.client.get_list?doctype=${encodeURIComponent(
+			doctype,
+		)}&fields=["name"]&filters=${filterStr}&order_by=creation desc&limit_page_length=1`,
+		{ waitUntil: "networkidle2" },
+	);
+	const text = await resp.text();
+	try {
+		const json = JSON.parse(text);
+		const row = (json.message || [])[0];
+		return row ? row.name : null;
+	} catch {
+		return null;
+	}
+}
+
+async function capture(page, url, outPath, opts = {}) {
+	const wait = opts.wait;
+	const fullPage = opts.fullPage !== false;
+	console.log(`  → ${url}`);
+	await page.goto(`${BASE}${url}`, { waitUntil: "networkidle2" });
+	// Give Frappe forms a beat to render the dynamic parts.
+	if (wait) {
+		try {
+			await page.waitForSelector(wait, { timeout: 8000 });
+		} catch {
+			console.log(`    (selector "${wait}" did not appear; capturing anyway)`);
+		}
+	}
+	await new Promise((r) => setTimeout(r, 1200));
+	await page.screenshot({ path: outPath, fullPage });
+	console.log(`    saved ${outPath}`);
+}
+
+(async () => {
+	if (!fs.existsSync(OUT_DIR)) {
+		fs.mkdirSync(OUT_DIR, { recursive: true });
+	}
+
+	const browser = await puppeteer.launch({
+		headless: "new",
+		args: [
+			"--no-sandbox",
+			"--disable-setuid-sandbox",
+			"--window-size=1400,900",
+		],
+		defaultViewport: { width: 1400, height: 900 },
+	});
+	const page = await browser.newPage();
+
+	// Apply the Authorization header to every request so Frappe accepts us
+	// as Administrator without going through the password login form.
+	await page.setExtraHTTPHeaders({
+		Authorization: `token ${API_KEY}:${API_SECRET}`,
+	});
+
+	console.log("Logging in...");
+	await login(page);
+
+	console.log("Capturing fixed pages...");
+	for (const shot of SHOTS) {
+		const outPath = path.join(OUT_DIR, shot.filename);
+		await capture(page, shot.url, outPath, { wait: shot.wait });
+	}
+
+	console.log("Discovering record ids...");
+	const txnName = await getLatest(page, "Pinelabs Transaction", { status: "SUCCESS" })
+		|| await getLatest(page, "Pinelabs Transaction");
+	const testPayName = await getLatest(page, "Test Payment");
+	console.log(`  Pinelabs Transaction (latest SUCCESS or any): ${txnName}`);
+	console.log(`  Test Payment (latest): ${testPayName}`);
+
+	if (txnName) {
+		await capture(
+			page,
+			`/app/pinelabs-transaction/${encodeURIComponent(txnName)}`,
+			path.join(OUT_DIR, "08-pinelabs-transaction-record.png"),
+			{ wait: ".layout-main-section .section-body" },
+		);
+	} else {
+		console.log("  (no Pinelabs Transaction record found; skipping 08 and 12)");
+	}
+
+	if (testPayName) {
+		await capture(
+			page,
+			`/app/test-payment/${encodeURIComponent(testPayName)}`,
+			path.join(OUT_DIR, "10-test-payment-page-form.png"),  // overwrite if better
+			{ wait: ".layout-main-section .section-body" },
+		);
+	}
+
+	// 09 — the Payable Documents row config. Reuse the Pinelabs Settings page,
+	// but try to focus / scroll to that section. The static settings page
+	// already captures the full form; for now we duplicate as 09 and let the
+	// user crop if needed.
+	await capture(
+		page,
+		"/app/pinelabs-settings",
+		path.join(OUT_DIR, "09-payable-documents-config.png"),
+		{ wait: ".form-page" },
+	);
+
+	// 12 — Pinelabs Transaction with payloads section visible. We re-capture
+	// the same record but as a full-page screenshot (which includes the
+	// collapsed payloads section near the bottom).
+	if (txnName) {
+		await capture(
+			page,
+			`/app/pinelabs-transaction/${encodeURIComponent(txnName)}`,
+			path.join(OUT_DIR, "12-pinelabs-transaction-payloads.png"),
+			{ wait: ".layout-main-section .section-body", fullPage: true },
+		);
+	}
+
+	await browser.close();
+	console.log("Done.");
+})();

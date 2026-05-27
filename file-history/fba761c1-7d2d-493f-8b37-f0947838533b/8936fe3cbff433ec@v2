@@ -1,0 +1,527 @@
+import requests
+from datetime import datetime
+import os
+
+class PineLabsConnector:
+    def __init__(self, simulator_url="http://localhost:5000",
+                 merchant_id="MID20241001", terminal_id="TID00700007"):
+        """
+        Initialize the Pine Labs connector.
+
+        Args:
+            simulator_url (str): URL of the Pine Labs simulator or real machine
+            merchant_id (str): Merchant ID for transactions
+            terminal_id (str): Terminal ID for transactions
+        """
+        self.simulator_url = simulator_url.rstrip('/')
+        self.merchant_id = merchant_id
+        self.terminal_id = terminal_id
+        self.security_token = "SIM_TOKEN_DEMO"  # As per spec
+
+    def process_payment(self, amount_paise, payment_mode, reference_number,
+                        transaction_type="SALE", card_type="VISA", upi_vpa=None):
+        """
+        Process a payment through the Pine Labs simulator/machine.
+
+        Args:
+            amount_paise (int): Amount in paise (₹1 = 100 paise)
+            payment_mode (str): Payment mode - "CARD" or "UPI"
+            reference_number (str): Merchant reference number for the transaction
+            transaction_type (str): Transaction type - default "SALE"
+            card_type (str): Card type - default "VISA" (used for CARD mode)
+            upi_vpa (str): UPI VPA - required for UPI mode
+
+        Returns:
+            dict: Response from the Pine Labs machine/simulator
+        """
+        # Build the Pine Labs request payload
+        payload = {
+            "RequestType": "UploadBilledTransaction",
+            "MerchantID": self.merchant_id,
+            "SecurityToken": self.security_token,
+            "TerminalID": self.terminal_id,
+            "TransactionType": transaction_type,
+            "Amount": amount_paise,
+            "CurrencyCode": "356",  # INR
+            "PaymentMode": payment_mode,
+            "MerchantReferenceNumber": reference_number,
+            "MerchantName": "Demo Store - ERPNext POS",
+            "Timestamp": datetime.utcnow().isoformat() + 'Z'
+        }
+
+        # Add CardType if payment_mode is CARD
+        if payment_mode == "CARD":
+            payload["CardType"] = card_type
+
+        # Add UPIVpa if payment_mode is UPI
+        if payment_mode == "UPI":
+            if not upi_vpa:
+                raise ValueError("UPI VPA is required for UPI payment mode")
+            payload["UPIVpa"] = upi_vpa
+
+        try:
+            # POST to the simulator/machine
+            response = requests.post(
+                f"{self.simulator_url}/api/payment",
+                json=payload,
+                timeout=35  # Set timeout to 35 seconds to catch real timeout scenarios
+            )
+
+            # If we got a successful HTTP response, return the JSON
+            if response.status_code == 200:
+                return response.json()
+            else:
+                # If the HTTP request failed, return an error dict
+                return {
+                    "ResponseCode": "01",
+                    "Status": "ERROR",
+                    "Message": f"HTTP {response.status_code}: {response.text}",
+                    "ErrorCode": "ERR_HTTP_ERROR"
+                }
+
+        except requests.exceptions.Timeout:
+            # Handle timeout specifically
+            return {
+                "ResponseCode": "91",
+                "Status": "TIMEOUT",
+                "Message": "Host Unreachable — No Response Received",
+                "ErrorCode": "ERR_GATEWAY_TIMEOUT",
+                "RetryAllowed": True,
+                "AuthorizationCode": None,
+                "RRN": None,
+                "Timestamp": datetime.utcnow().isoformat() + 'Z'
+            }
+        except requests.exceptions.ConnectionError:
+            # Handle connection errors
+            return {
+                "ResponseCode": "01",
+                "Status": "ERROR",
+                "Message": "Failed to connect to Pine Labs machine",
+                "ErrorCode": "ERR_CONNECTION_FAILED"
+            }
+        except Exception as e:
+            # Handle any other exceptions
+            return {
+                "ResponseCode": "01",
+                "Status": "ERROR",
+                "Message": f"Unexpected error: {str(e)}",
+                "ErrorCode": "ERR_UNEXPECTED"
+            }
+
+    def is_approved(self, response):
+        """
+        Check if the payment was approved.
+
+        Args:
+            response (dict): Response from process_payment
+
+        Returns:
+            bool: True if approved (ResponseCode == "00"), False otherwise
+        """
+        return response.get("ResponseCode") == "00"
+
+    def is_declined(self, response):
+        """
+        Check if the payment was declined.
+
+        Args:
+            response (dict): Response from process_payment
+
+        Returns:
+            bool: True if declined (ResponseCode is 51,05,14,61 etc), False otherwise
+        """
+        response_code = response.get("ResponseCode")
+        # Declined codes: 51 (insufficient funds), 05 (do not honour), 14 (invalid card), 61 (exceeds limit)
+        declined_codes = ["51", "05", "14", "61"]
+        return response_code in declined_codes
+
+    def is_timeout(self, response):
+        """
+        Check if the payment timed out.
+
+        Args:
+            response (dict): Response from process_payment
+
+        Returns:
+            bool: True if timed out (ResponseCode == "91" or Status == "TIMEOUT"), False otherwise
+        """
+        response_code = response.get("ResponseCode")
+        status = response.get("Status")
+        return response_code == "91" or status == "TIMEOUT"
+
+    # Plural API methods
+    def initiate_netbanking(self, order_id, amount_paise, bank_code):
+        """
+        Initiate a netbanking payment.
+
+        Args:
+            order_id (str): Merchant order ID
+            amount_paise (int): Amount in paise
+            bank_code (str): Bank code (e.g., HDFC, ICICI)
+
+        Returns:
+            dict: Response from the simulator
+        """
+        payload = {
+            "payment_method": "NETBANKING",
+            "payment_amount": {"value": amount_paise, "currency": "INR"},
+            "payment_option": {
+                "netbanking_details": {"bank_code": bank_code}
+            },
+            "merchant_payment_reference": order_id
+        }
+        try:
+            response = requests.post(
+                f"{self.simulator_url}/api/pay/v1/orders/{order_id}/payments",
+                json=payload,
+                timeout=35
+            )
+            if response.status_code == 200:
+                return response.json()
+            else:
+                return {
+                    "error": True,
+                    "status_code": response.status_code,
+                    "message": response.text
+                }
+        except Exception as e:
+            return {
+                "error": True,
+                "message": str(e)
+            }
+
+    def initiate_wallet(self, order_id, amount_paise, wallet_type):
+        """
+        Initiate a wallet payment.
+
+        Args:
+            order_id (str): Merchant order ID
+            amount_paise (int): Amount in paise
+            wallet_type (str): Wallet type (e.g., PAYTM, PHONEPE)
+
+        Returns:
+            dict: Response from the simulator
+        """
+        payload = {
+            "payment_method": "WALLET",
+            "payment_amount": {"value": amount_paise, "currency": "INR"},
+            "payment_option": {
+                "wallet_details": {"wallet_type": wallet_type}
+            },
+            "merchant_payment_reference": order_id
+        }
+        try:
+            response = requests.post(
+                f"{self.simulator_url}/api/pay/v1/orders/{order_id}/payments",
+                json=payload,
+                timeout=35
+            )
+            if response.status_code == 200:
+                return response.json()
+            else:
+                return {
+                    "error": True,
+                    "status_code": response.status_code,
+                    "message": response.text
+                }
+        except Exception as e:
+            return {
+                "error": True,
+                "message": str(e)
+            }
+
+    def initiate_cc_emi(self, order_id, amount_paise, card_bin, bank_code, tenure):
+        """
+        Initiate a credit card EMI payment.
+
+        Args:
+            order_id (str): Merchant order ID
+            amount_paise (int): Amount in paise
+            card_bin (str): First 6 digits of card number
+            bank_code (str): Bank code for EMI
+            tenure (int): Tenure in months
+
+        Returns:
+            dict: Response from the simulator
+        """
+        payload = {
+            "payment_method": "CARD",
+            "payment_amount": {"value": amount_paise, "currency": "INR"},
+            "payment_option": {
+                "card_details": {"card_type": "CREDIT"},
+                "emi_details": {
+                    "bank_code": bank_code,
+                    "tenure": tenure,
+                    "emi_type": "BANK_EMI"
+                }
+            },
+            "merchant_payment_reference": order_id
+        }
+        # Add card number for bin detection
+        if card_bin:
+            # Create a test card number with the given bin
+            payload["CardNumber"] = card_bin + "0000000000"
+            payload["CardType"] = "CREDIT"
+        try:
+            response = requests.post(
+                f"{self.simulator_url}/api/pay/v1/orders/{order_id}/payments",
+                json=payload,
+                timeout=35
+            )
+            if response.status_code == 200:
+                return response.json()
+            else:
+                return {
+                    "error": True,
+                    "status_code": response.status_code,
+                    "message": response.text
+                }
+        except Exception as e:
+            return {
+                "error": True,
+                "message": str(e)
+            }
+
+    def initiate_cardless_emi(self, order_id, amount_paise, provider, mobile):
+        """
+        Initiate a cardless EMI payment.
+
+        Args:
+            order_id (str): Merchant order ID
+            amount_paise (int): Amount in paise
+            provider (str): EMI provider (e.g., BAJAJ)
+            mobile (str): Customer mobile number
+
+        Returns:
+            dict: Response from the simulator
+        """
+        payload = {
+            "payment_method": "CARDLESS_EMI",
+            "payment_amount": {"value": amount_paise, "currency": "INR"},
+            "payment_option": {
+                "cardless_emi_details": {
+                    "provider": provider,
+                    "customer_mobile": mobile
+                }
+            },
+            "merchant_payment_reference": order_id
+        }
+        try:
+            response = requests.post(
+                f"{self.simulator_url}/api/pay/v1/orders/{order_id}/payments",
+                json=payload,
+                timeout=35
+            )
+            if response.status_code == 200:
+                return response.json()
+            else:
+                return {
+                    "error": True,
+                    "status_code": response.status_code,
+                    "message": response.text
+                }
+        except Exception as e:
+            return {
+                "error": True,
+                "message": str(e)
+            }
+
+    def initiate_bnpl(self, order_id, amount_paise, provider, mobile):
+        """
+        Initiate a BNPL payment.
+
+        Args:
+            order_id (str): Merchant order ID
+            amount_paise (int): Amount in paise
+            provider (str): BNPL provider (e.g., LAZYPAY)
+            mobile (str): Customer mobile number
+
+        Returns:
+            dict: Response from the simulator
+        """
+        payload = {
+            "payment_method": "BNPL",
+            "payment_amount": {"value": amount_paise, "currency": "INR"},
+            "payment_option": {
+                "bnpl_details": {
+                    "provider": provider,
+                    "customer_mobile": mobile
+                }
+            },
+            "merchant_payment_reference": order_id
+        }
+        try:
+            response = requests.post(
+                f"{self.simulator_url}/api/pay/v1/orders/{order_id}/payments",
+                json=payload,
+                timeout=35
+            )
+            if response.status_code == 200:
+                return response.json()
+            else:
+                return {
+                    "error": True,
+                    "status_code": response.status_code,
+                    "message": response.text
+                }
+        except Exception as e:
+            return {
+                "error": True,
+                "message": str(e)
+            }
+
+    def create_payment_link(self, merchant_ref, amount_paise, mobile, email, expiry_mins=1440):
+        """
+        Create a payment link.
+
+        Args:
+            merchant_ref (str): Merchant payment reference
+            amount_paise (int): Amount in paise
+            mobile (str): Customer mobile number
+            email (str): Customer email address
+            expiry_mins (int): Link expiry in minutes (default 1440 = 24 hours)
+
+        Returns:
+            dict: Response from the simulator
+        """
+        payload = {
+            "merchant_payment_reference": merchant_ref,
+            "amount": {"value": amount_paise, "currency": "INR"},
+            "expiry_in_minutes": expiry_mins,
+            "description": f"Payment for {merchant_ref}",
+            "customer": {
+                "mobile": mobile,
+                "email": email
+            }
+        }
+        try:
+            response = requests.post(
+                f"{self.simulator_url}/api/pay/v1/payment-links",
+                json=payload,
+                timeout=35
+            )
+            if response.status_code == 200:
+                return response.json()
+            else:
+                return {
+                    "error": True,
+                    "status_code": response.status_code,
+                    "message": response.text
+                }
+        except Exception as e:
+            return {
+                "error": True,
+                "message": str(e)
+            }
+
+    def get_payment_link_status(self, link_id):
+        """
+        Get the status of a payment link.
+
+        Args:
+            link_id (str): Payment link ID
+
+        Returns:
+            dict: Response from the simulator
+        """
+        try:
+            response = requests.get(
+                f"{self.simulator_url}/api/pay/v1/payment-links/{link_id}",
+                timeout=35
+            )
+            if response.status_code == 200:
+                return response.json()
+            else:
+                return {
+                    "error": True,
+                    "status_code": response.status_code,
+                    "message": response.text
+                }
+        except Exception as e:
+            return {
+                "error": True,
+                "message": str(e)
+            }
+
+    def get_emi_plans(self, card_bin, amount_paise=None):
+        """
+        Get EMI plans for a given card BIN.
+
+        Args:
+            card_bin (str): First 6 digits of card number
+            amount_paise (int, optional): Amount in paise to calculate instalments
+
+        Returns:
+            dict: Response from the simulator
+        """
+        params = {"card_bin": card_bin}
+        if amount_paise:
+            params["amount"] = amount_paise
+        try:
+            response = requests.get(
+                f"{self.simulator_url}/api/pay/v1/emi-plans",
+                params=params,
+                timeout=35
+            )
+            if response.status_code == 200:
+                return response.json()
+            else:
+                return {
+                    "error": True,
+                    "status_code": response.status_code,
+                    "message": response.text
+                }
+        except Exception as e:
+            return {
+                "error": True,
+                "message": str(e)
+            }
+
+    def get_payment_status(self, order_id, payment_id):
+        """
+        Get the status of a payment.
+
+        Args:
+            order_id (str): Merchant order ID
+            payment_id (str): Payment ID
+
+        Returns:
+            dict: Response from the simulator
+        """
+        try:
+            response = requests.get(
+                f"{self.simulator_url}/api/pay/v1/orders/{order_id}/payments/{payment_id}",
+                timeout=35
+            )
+            if response.status_code == 200:
+                return response.json()
+            else:
+                return {
+                    "error": True,
+                    "status_code": response.status_code,
+                    "message": response.text
+                }
+        except Exception as e:
+            return {
+                "error": True,
+                "message": str(e)
+            }
+
+
+def get_connector(use_simulator=True):
+    """
+    Factory function to get a PineLabsConnector instance.
+
+    Args:
+        use_simulator (bool): If True, connects to localhost:5000 (simulator)
+                            If False, connects to real machine IP from env var
+
+    Returns:
+        PineLabsConnector: Configured connector instance
+    """
+    if use_simulator:
+        return PineLabsConnector(simulator_url="http://localhost:5000")
+    else:
+        # Get real machine IP from environment variable, default to 192.168.1.100
+        machine_ip = os.environ.get("PINELAB_MACHINE_IP", "192.168.1.100")
+        return PineLabsConnector(simulator_url=f"http://{machine_ip}:5000")

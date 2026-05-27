@@ -1,0 +1,68 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2024, Your Company and contributors
+# For license information, please see license.txt
+
+from __future__ import unicode_literals
+import frappe
+from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+
+def execute():
+	"""
+	Add custom fields for Pine Labs Payment Link integration
+	"""
+	custom_fields = {
+		"Sales Invoice": [
+			{
+				"fieldname": "pinelabs_payment_link_url",
+				"fieldtype": "Data",
+				"label": "Pine Labs Payment Link URL",
+				"read_only": 1,
+				"insert_after": "outstanding_amount",
+				"depends_on": "eval:doc.docstatus==1"
+			},
+			{
+				"fieldname": "pinelabs_order_id",
+				"fieldtype": "Data",
+				"label": "Pine Labs Order ID",
+				"read_only": 1,
+				"insert_after": "pinelabs_payment_link_url"
+			},
+			{
+				"fieldname": "pinelabs_payment_status",
+				"fieldtype": "Select",
+				"label": "Pine Labs Payment Status",
+				"options": "Pending\nPaid\nFailed",
+				"read_only": 1,
+				"insert_after": "pinelabs_order_id",
+				"default": "Pending"
+			},
+			{
+				"fieldname": "pinelabs_link_expiry",
+				"fieldtype": "Datetime",
+				"label": "Pine Labs Link Expiry",
+				"read_only": 1,
+				"insert_after": "pinelabs_payment_status"
+			}
+		],
+		"Payment Request": [
+			{
+				"fieldname": "pinelabs_payment_link_url",
+				"fieldtype": "Data",
+				"label": "Pine Labs Payment Link URL",
+				"read_only": 1,
+				"insert_after": "payment_amount"
+			},
+			{
+				"fieldname": "pinelabs_order_id",
+				"fieldtype": "Data",
+				"label": "Pine Labs Order ID",
+				"read_only": 1,
+				"insert_after": "pinelabs_payment_link_url"
+			}
+		]
+	}
+
+	create_custom_fields(custom_fields, update=True)
+	frappe.db.commit()
+	frappe.msgprint("Pine Labs Payment Link custom fields added successfully")

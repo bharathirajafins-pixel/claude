@@ -1,0 +1,312 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2024, Your Company and contributors
+# For license information, please see license.txt
+
+from __future__ import unicode_literals
+import frappe
+import json
+from frappe import _
+from frappe.utils import get_datetime, add_to_date, get_url, flt
+from pinelabs_fin.api.pinelabs_client import get_pinelabs_client
+
+
+@frappe.whitelist()
+def generate_payment_link(doctype, docname, expiry_minutes=1440):
+	"""
+	Generate a Pine Labs payment link for a document
+
+	Args:
+		doctype: Source document type (e.g., "Sales Invoice")
+		docname: Source document name
+		expiry_minutes: Link expiry time in minutes (default: 1440 = 24 hours)
+
+	Returns:
+		Dictionary with payment link details
+	"""
+	# Validate document exists
+	if not frappe.db.exists(doctype, docname):
+		return {"success": False, "error": _("Document not found")}
+
+	doc = frappe.get_doc(doctype, docname)
+
+	# Get payable amount
+	amount = _get_payable_amount(doc)
+	if amount <= 0:
+		return {"success": False, "error": _("Document has no payable amount")}
+
+	# Get customer details
+	customer_details = _get_customer_details(doc)
+
+	# Build API payload
+	payload = _build_payment_link_payload(
+		docname=docname,
+		amount=amount,
+		expiry_minutes=expiry_minutes,
+		customer_details=customer_details
+	)
+
+	# Call Pine Labs Payment Link API
+	client = get_pinelabs_client()
+	response = client.create_payment_link(payload)
+
+	if response.get("success"):
+		# Save payment link to document
+		_save_payment_link_to_doc(doc, response)
+
+		# Create payment link log
+		_create_payment_link_log(doc, response, amount, expiry_minutes)
+
+		# Send link to customer
+		_send_payment_link_to_customer(doc, response, customer_details)
+
+		return {
+			"success": True,
+			"payment_link": response.get("payment_link_url"),
+			"order_id": response.get("order_id"),
+			"expiry_time": response.get("expiry_time"),
+			"message": _("Payment link generated and sent to customer")
+		}
+	else:
+		return {
+			"success": False,
+			"error": response.get("error", _("Failed to generate payment link"))
+		}
+
+
+def _get_payable_amount(doc):
+	"""Get payable amount from document"""
+	if doc.doctype in ("Sales Invoice", "POS Invoice"):
+		if doc.docstatus == 1:
+			return max(flt(doc.outstanding_amount), 0)
+		return max(flt(doc.grand_total) - flt(doc.paid_amount), 0)
+	elif doc.doctype == "Payment Request":
+		return flt(doc.payment_amount)
+	return 0
+
+
+def _get_customer_details(doc):
+	"""Extract customer details from document"""
+	mobile = None
+	email = None
+	name = None
+
+	if doc.doctype == "Sales Invoice":
+		mobile = doc.contact_mobile
+		email = doc.contact_email
+		name = doc.customer_name
+	elif doc.doctype == "Payment Request":
+		mobile = doc.contact_mobile
+		email = doc.contact_email
+		name = doc.party_name
+
+	return {
+		"mobile": mobile,
+		"email": email,
+		"name": name
+	}
+
+
+def _build_payment_link_payload(docname, amount, expiry_minutes, customer_details):
+	"""Build Pine Labs Payment Link API payload"""
+	# Convert amount to paise (multiply by 100)
+	amount_in_paisa = int(float(amount) * 100)
+
+	# Get webhook URL
+	webhook_url = get_url("/api/method/pinelabs_fin.api.payment_link.handle_webhook")
+
+	return {
+		"merchant_payment_reference": docname,
+		"amount": {
+			"value": amount_in_paisa,
+			"currency": "INR"
+		},
+		"expiry_in_minutes": expiry_minutes,
+		"description": f"Payment for {docname}",
+		"customer": {
+			"mobile": customer_details.get("mobile"),
+			"email": customer_details.get("email"),
+			"name": customer_details.get("name")
+		},
+		"callback_url": webhook_url
+	}
+
+
+def _save_payment_link_to_doc(doc, response):
+	"""Save payment link details to document"""
+	if hasattr(doc, "pinelabs_payment_link_url"):
+		doc.db_set("pinelabs_payment_link_url", response.get("payment_link_url"))
+	if hasattr(doc, "pinelabs_order_id"):
+		doc.db_set("pinelabs_order_id", response.get("order_id"))
+	if hasattr(doc, "pinelabs_link_expiry"):
+		doc.db_set("pinelabs_link_expiry", response.get("expiry_time"))
+	if hasattr(doc, "pinelabs_payment_status"):
+		doc.db_set("pinelabs_payment_status", "Pending")
+
+
+def _create_payment_link_log(doc, response, amount, expiry_minutes):
+	"""Create payment link log entry"""
+	log = frappe.get_doc({
+		"doctype": "Pine Labs Payment Link Log",
+		"merchant_ref": doc.name,
+		"pine_order_id": response.get("order_id"),
+		"payment_link": response.get("payment_link_url"),
+		"amount": amount,
+		"status": "Pending",
+		"expiry_time": response.get("expiry_time"),
+		"customer_mobile": doc.contact_mobile if hasattr(doc, "contact_mobile") else None,
+		"customer_email": doc.contact_email if hasattr(doc, "contact_email") else None,
+		"source_doctype": doc.doctype,
+		"source_docname": doc.name,
+		"created_at": get_datetime()
+	})
+	log.insert(ignore_permissions=True)
+	frappe.db.commit()
+
+
+def _send_payment_link_to_customer(doc, response, customer_details):
+	"""Send payment link to customer via email/SMS"""
+	# Email
+	if customer_details.get("email"):
+		frappe.sendmail(
+			recipients=[customer_details.get("email")],
+			subject=_("Payment Link for {0}").format(doc.name),
+			message=_(
+				"Please complete your payment using this link: {0}<br><br>"
+				"Amount: ₹{1}<br>"
+				"Expires: {2}"
+			).format(
+				response.get("payment_link_url"),
+				doc.grand_total if hasattr(doc, "grand_total") else "",
+				response.get("expiry_time")
+			)
+		)
+
+	# SMS (if SMS gateway is configured)
+	if customer_details.get("mobile"):
+		# Add SMS integration here if needed
+		pass
+
+
+@frappe.whitelist(allow_guest=True)
+def handle_webhook():
+	"""
+	Handle Pine Labs payment link webhook callbacks
+
+	Webhook URL: /api/method/pinelabs_fin.api.payment_link.handle_webhook
+	"""
+	try:
+		# Validate request
+		if frappe.request.method != "POST":
+			frappe.throw(_("Only POST requests are allowed"))
+
+		data = frappe.request.get_json()
+		if not data:
+			frappe.throw(_("No data received in webhook"))
+
+		frappe.logger().info(f"Payment link webhook received: {json.dumps(data, indent=2)}")
+
+		# Validate signature (if Pine Labs provides one)
+		# _validate_webhook_signature(data)
+
+		# Extract payment details
+		merchant_ref = data.get("merchant_payment_reference")
+		status = data.get("payment_status")
+		order_id = data.get("order_id")
+
+		if not merchant_ref:
+			return {"success": False, "error": _("Missing merchant_payment_reference")}
+
+		# Find payment link log
+		log = frappe.db.get_value(
+			"Pine Labs Payment Link Log",
+			{"pine_order_id": order_id},
+			"name"
+		)
+
+		if not log:
+			frappe.logger().error(f"Payment link log not found for order_id: {order_id}")
+			return {"success": False, "error": _("Payment link log not found")}
+
+		log_doc = frappe.get_doc("Pine Labs Payment Link Log", log)
+
+		# Update log status
+		if status == "SUCCESS":
+			log_doc.status = "Paid"
+			log_doc.payment_mode = data.get("payment_mode", "")
+			log_doc.completed_at = get_datetime()
+		elif status == "FAILURE":
+			log_doc.status = "Failed"
+			log_doc.completed_at = get_datetime()
+		elif status == "EXPIRED":
+			log_doc.status = "Expired"
+
+		log_doc.webhook_payload = json.dumps(data, indent=2)
+		log_doc.save(ignore_permissions=True)
+		frappe.db.commit()
+
+		# Update source document
+		_update_source_document(merchant_ref, status, data)
+
+		# Auto-submit document if payment successful
+		if status == "SUCCESS":
+			_auto_submit_document(merchant_ref)
+
+		return {"success": True, "status": "ok"}
+
+	except Exception as e:
+		frappe.logger().error(f"Payment link webhook error: {str(e)}")
+		frappe.log_error(frappe.get_traceback(), "Pine Labs Payment Link Webhook Error")
+		return {"success": False, "error": str(e)}
+
+
+def _update_source_document(merchant_ref, status, webhook_data):
+	"""Update source document with payment status"""
+	# Determine doctype from reference
+	doctype = _get_doctype_from_ref(merchant_ref)
+
+	if not doctype:
+		return
+
+	if not frappe.db.exists(doctype, merchant_ref):
+		return
+
+	doc = frappe.get_doc(doctype, merchant_ref)
+
+	# Update payment status field
+	if hasattr(doc, "pinelabs_payment_status"):
+		if status == "SUCCESS":
+			doc.db_set("pinelabs_payment_status", "Paid")
+		elif status == "FAILURE":
+			doc.db_set("pinelabs_payment_status", "Failed")
+
+
+def _auto_submit_document(merchant_ref):
+	"""Auto-submit document after successful payment"""
+	doctype = _get_doctype_from_ref(merchant_ref)
+
+	if not doctype:
+		return
+
+	if not frappe.db.exists(doctype, merchant_ref):
+		return
+
+	doc = frappe.get_doc(doctype, merchant_ref)
+
+	# Only submit if not already submitted
+	if doc.docstatus == 0:
+		try:
+			doc.submit()
+			frappe.logger().info(f"Auto-submitted {doctype} {merchant_ref} after payment link payment")
+		except Exception as e:
+			frappe.logger().error(f"Failed to auto-submit {doctype} {merchant_ref}: {str(e)}")
+
+
+def _get_doctype_from_ref(ref):
+	"""Determine DocType from document name prefix"""
+	if ref.startswith("SINV"):
+		return "Sales Invoice"
+	elif ref.startswith("POS"):
+		return "POS Invoice"
+	elif ref.startswith("PAY-REQ"):
+		return "Payment Request"
+	return None

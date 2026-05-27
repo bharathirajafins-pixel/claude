@@ -1,0 +1,8 @@
+{
+  "id": "3",
+  "subject": "Create notifications service",
+  "description": "Create services/notifications.py with all core functions: get_next_approver, update_state_log_assignment, create_email_log, update_email_log, send_workflow_email, enqueue_email, process_email_queue, and handle_workflow_notification.",
+  "status": "pending",
+  "blocks": [],
+  "blockedBy": []
+}

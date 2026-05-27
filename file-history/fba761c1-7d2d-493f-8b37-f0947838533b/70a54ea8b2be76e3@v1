@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""
+Integration test for the Pine Labs simulator.
+
+This validates both:
+1. Legacy single-shot /api/payment flow used by the demo UI
+2. Cloud-style UploadBilledTransaction -> GetCloudBasedTxnStatus -> CancelTransaction
+"""
+
+import sys
+import time
+
+import requests
+
+
+BASE_URL = "http://127.0.0.1:5000"
+UPLOAD_URL = f"{BASE_URL}/API/CloudBasedIntegration/V1/UploadBilledTransaction"
+STATUS_URL = f"{BASE_URL}/API/CloudBasedIntegration/V1/GetCloudBasedTxnStatus"
+CANCEL_URL = f"{BASE_URL}/API/CloudBasedIntegration/V1/CancelTransaction"
+
+
+def print_header(title):
+    print("\n" + "=" * 60)
+    print(title)
+    print("=" * 60)
+
+
+def require_simulator():
+    print("Checking simulator status...")
+    response = requests.get(f"{BASE_URL}/api/status", timeout=5)
+    response.raise_for_status()
+    data = response.json()
+    print(f"  Simulator: {data.get('simulator')}")
+    print(f"  Outcome mode: {data.get('outcome_mode')}")
+    return True
+
+
+def reset_simulator():
+    requests.post(f"{BASE_URL}/api/reset", timeout=5)
+
+
+def update_config(**kwargs):
+    response = requests.post(f"{BASE_URL}/api/config", json=kwargs, timeout=5)
+    response.raise_for_status()
+
+
+def wait_for_final_status(ptrn, timeout_seconds=10):
+    deadline = time.time() + timeout_seconds
+    payload = {"PlutusTransactionReferenceID": ptrn}
+
+    while time.time() < deadline:
+        response = requests.post(STATUS_URL, json=payload, timeout=5)
+        response.raise_for_status()
+        data = response.json()
+        if data.get("ResponseCode") not in {1001, "1001"}:
+            return data
+        time.sleep(0.5)
+
+    raise TimeoutError(f"Timed out waiting for transaction {ptrn}")
+
+
+def test_legacy_payment():
+    print("Testing legacy /api/payment...")
+    update_config(outcome_mode="manual", manual_outcome="success")
+
+    payload = {
+        "Amount": 150000,
+        "MerchantID": "MID20241001",
+        "TerminalID": "TID00700007",
+        "TransactionType": "SALE",
+        "PaymentMode": "CARD",
+        "MerchantReferenceNumber": "LEGACY-SUCCESS-001",
+        "CardNumber": "4111111111110001",
+        "CardType": "VISA",
+    }
+
+    response = requests.post(f"{BASE_URL}/api/payment", json=payload, timeout=10)
+    response.raise_for_status()
+    data = response.json()
+
+    approved = data.get("ResponseCode") == "00" and data.get("Status") == "APPROVED"
+    print(f"  Legacy response: {data.get('Status')} ({data.get('ResponseCode')})")
+    return approved
+
+
+def test_cloud_success_flow():
+    print("Testing cloud upload/status success flow...")
+    update_config(outcome_mode="card_rules", manual_outcome="success")
+
+    upload_payload = {
+        "TransactionNumber": "FRAPPE-SUCCESS-001",
+        "SequenceNumber": 1,
+        "PaymentMode": "CARD",
+        "Amount": 250000,
+        "MerchantID": "MID20241001",
+        "SecurityToken": "SIM_TOKEN_DEMO",
+        "ClientId": "307639",
+        "StoreId": "1221255000",
+        "MerchantStorePosCode": "TID00700007",
+        "CardNumber": "4111111111110001",
+        "CardType": "VISA",
+    }
+
+    upload_response = requests.post(UPLOAD_URL, json=upload_payload, timeout=5)
+    upload_response.raise_for_status()
+    upload_data = upload_response.json()
+    ptrn = upload_data.get("PlutusTransactionReferenceID")
+    print(f"  Upload PTRN: {ptrn}")
+
+    if not ptrn:
+        return False
+
+    status_data = wait_for_final_status(ptrn)
+    print(f"  Final status: {status_data.get('ResponseMessage')}")
+    return status_data.get("ResponseCode") == 0 and status_data.get("ResponseMessage") == "TXN APPROVED"
+
+
+def test_cloud_decline_flow():
+    print("Testing cloud decline flow with UPI rules...")
+    update_config(outcome_mode="card_rules", manual_outcome="success")
+
+    upload_payload = {
+        "TransactionNumber": "FRAPPE-DECLINE-001",
+        "SequenceNumber": 1,
+        "PaymentMode": "UPI",
+        "Amount": 250000,
+        "MerchantID": "MID20241001",
+        "SecurityToken": "SIM_TOKEN_DEMO",
+        "ClientId": "307639",
+        "StoreId": "1221255000",
+        "MerchantStorePosCode": "TID00700007",
+        "UPIVpa": "fail@upi",
+    }
+
+    upload_data = requests.post(UPLOAD_URL, json=upload_payload, timeout=5).json()
+    ptrn = upload_data["PlutusTransactionReferenceID"]
+    status_data = wait_for_final_status(ptrn)
+    print(f"  Final status: {status_data.get('ResponseMessage')}")
+    return status_data.get("ResponseCode") == 1 and status_data.get("ResponseMessage") == "UPI COLLECT REJECTED"
+
+
+def test_cloud_cancel_flow():
+    print("Testing cloud cancel flow...")
+    # In manual mode, cloud transactions remain pending until they are resolved or cancelled.
+    update_config(outcome_mode="manual", manual_outcome="success")
+
+    upload_payload = {
+        "TransactionNumber": "FRAPPE-CANCEL-001",
+        "SequenceNumber": 1,
+        "AllowedPaymentMode": "1",
+        "Amount": 250000,
+        "MerchantID": "MID20241001",
+        "SecurityToken": "SIM_TOKEN_DEMO",
+        "ClientId": "307639",
+        "StoreId": "1221255000",
+        "MerchantStorePosCode": "TID00700007",
+    }
+
+    upload_data = requests.post(UPLOAD_URL, json=upload_payload, timeout=5).json()
+    ptrn = upload_data["PlutusTransactionReferenceID"]
+
+    cancel_response = requests.post(
+        CANCEL_URL,
+        json={"PlutusTransactionReferenceID": ptrn},
+        timeout=5,
+    )
+    cancel_response.raise_for_status()
+    cancel_data = cancel_response.json()
+    print(f"  Cancel response: {cancel_data.get('ResponseMessage')}")
+
+    status_data = requests.post(
+        STATUS_URL,
+        json={"PlutusTransactionReferenceID": ptrn},
+        timeout=5,
+    ).json()
+    print(f"  Cancelled status: {status_data.get('ResponseMessage')}")
+
+    return cancel_data.get("ResponseCode") == 0 and status_data.get("ResponseMessage") == "TXN VOIDED"
+
+
+def main():
+    print_header("Pine Labs Simulator Integration Test")
+
+    try:
+        require_simulator()
+    except Exception as exc:
+        print(f"Simulator is not accessible: {exc}")
+        print("Start it with: python server/app.py")
+        sys.exit(1)
+
+    reset_simulator()
+
+    results = {
+        "Legacy payment": test_legacy_payment(),
+        "Cloud success flow": test_cloud_success_flow(),
+        "Cloud decline flow": test_cloud_decline_flow(),
+        "Cloud cancel flow": test_cloud_cancel_flow(),
+    }
+
+    print_header("Test Summary")
+    for label, passed in results.items():
+        print(f"{label}: {'PASS' if passed else 'FAIL'}")
+
+    all_passed = all(results.values())
+    print(f"\nOverall: {'ALL TESTS PASSED' if all_passed else 'SOME TESTS FAILED'}")
+    sys.exit(0 if all_passed else 1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,8 @@
+{
+  "id": "1",
+  "subject": "Add EmailNotificationError exception class",
+  "description": "Add EmailNotificationError exception class to utils/exceptions.py for handling email notification errors.",
+  "status": "completed",
+  "blocks": [],
+  "blockedBy": []
+}

@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>ERPNext / Frappe Installation Guide</title>
+<style>
+  @page {
+    size: A4;
+    margin: 18mm 14mm 18mm 14mm;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+    color: #1f2937;
+    font-size: 11pt;
+    line-height: 1.55;
+    margin: 0;
+    padding: 0;
+    background: #ffffff;
+  }
+  .cover {
+    text-align: center;
+    padding: 70px 30px 50px 30px;
+    background: linear-gradient(135deg, #0ea5e9 0%, #6366f1 60%, #8b5cf6 100%);
+    color: #ffffff;
+    border-radius: 14px;
+    margin-bottom: 28px;
+  }
+  .cover h1 {
+    font-size: 30pt;
+    margin: 0 0 10px 0;
+    letter-spacing: 0.5px;
+    font-weight: 700;
+  }
+  .cover .subtitle {
+    font-size: 13pt;
+    opacity: 0.95;
+    margin-top: 4px;
+    font-weight: 300;
+  }
+  .cover .meta {
+    margin-top: 22px;
+    font-size: 10pt;
+    opacity: 0.9;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+  }
+  h2.section {
+    font-size: 16pt;
+    color: #ffffff;
+    background: linear-gradient(90deg, #1e40af, #3b82f6);
+    padding: 10px 16px;
+    border-radius: 8px;
+    margin: 28px 0 14px 0;
+    border-left: 6px solid #fbbf24;
+    page-break-after: avoid;
+  }
+  h3.step {
+    color: #1e3a8a;
+    font-size: 12pt;
+    margin: 18px 0 8px 0;
+    padding-bottom: 4px;
+    border-bottom: 2px solid #dbeafe;
+    page-break-after: avoid;
+  }
+  p.note {
+    margin: 6px 0;
+    padding: 8px 12px;
+    background: #fefce8;
+    border-left: 4px solid #facc15;
+    border-radius: 4px;
+    font-size: 10pt;
+    color: #713f12;
+  }
+  p.warn {
+    margin: 6px 0;
+    padding: 8px 12px;
+    background: #fef2f2;
+    border-left: 4px solid #ef4444;
+    border-radius: 4px;
+    font-size: 10pt;
+    color: #7f1d1d;
+  }
+  p.info {
+    margin: 6px 0;
+    padding: 8px 12px;
+    background: #eff6ff;
+    border-left: 4px solid #3b82f6;
+    border-radius: 4px;
+    font-size: 10pt;
+    color: #1e3a8a;
+  }
+  pre {
+    background: #0f172a;
+    color: #e2e8f0;
+    padding: 12px 14px;
+    border-radius: 8px;
+    font-family: 'Courier New', Consolas, monospace;
+    font-size: 9.5pt;
+    line-height: 1.5;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    margin: 8px 0 14px 0;
+    border-left: 4px solid #22c55e;
+    page-break-inside: avoid;
+  }
+  pre .cmt { color: #94a3b8; font-style: italic; }
+  pre .kw  { color: #fbbf24; }
+  pre .str { color: #86efac; }
+  pre .arg { color: #93c5fd; }
+  code.inline {
+    background: #f1f5f9;
+    color: #be185d;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-family: 'Courier New', monospace;
+    font-size: 9.5pt;
+  }
+  .toc {
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    padding: 16px 22px;
+    margin-bottom: 26px;
+  }
+  .toc h2 {
+    margin: 0 0 10px 0;
+    color: #1e3a8a;
+    font-size: 14pt;
+    border-bottom: 2px solid #3b82f6;
+    padding-bottom: 6px;
+  }
+  .toc ol {
+    margin: 6px 0 0 18px;
+    padding: 0;
+    column-count: 2;
+    column-gap: 24px;
+    font-size: 10pt;
+    color: #334155;
+  }
+  .toc li { margin-bottom: 4px; }
+  .verify {
+    background: #ecfdf5;
+    border-left: 4px solid #10b981;
+    padding: 8px 12px;
+    border-radius: 4px;
+    margin: 6px 0 12px 0;
+    font-size: 9.5pt;
+    color: #064e3b;
+  }
+  .verify b { color: #047857; }
+  .footer-note {
+    text-align: center;
+    color: #94a3b8;
+    font-size: 9pt;
+    margin-top: 30px;
+    border-top: 1px solid #e2e8f0;
+    padding-top: 12px;
+  }
+  .section-wrap { page-break-inside: avoid; }
+</style>
+</head>
+<body>
+
+<div class="cover">
+  <h1>ERPNext &amp; Frappe</h1>
+  <div class="subtitle">Complete Installation &amp; Production Setup Guide</div>
+  <div class="subtitle" style="margin-top:6px;">Version 15 &middot; Ubuntu 22.04 (Jammy)</div>
+  <div class="meta">Reference Manual &middot; Step-by-Step Commands</div>
+</div>
+
+<div class="toc">
+  <h2>Table of Contents</h2>
+  <ol>
+    <li>System Update &amp; User Setup</li>
+    <li>Core Dependencies</li>
+    <li>Python 3.11 Installation</li>
+    <li>Redis Server</li>
+    <li>wkhtmltopdf Installation</li>
+    <li>MariaDB Database</li>
+    <li>Node.js &amp; Yarn</li>
+    <li>Frappe Bench Installation</li>
+    <li>Bench Initialization</li>
+    <li>Site Creation</li>
+    <li>Installing Apps</li>
+    <li>Production Setup</li>
+    <li>Supervisor Configuration</li>
+    <li>Nginx Configuration</li>
+    <li>Firewall (UFW)</li>
+    <li>Domain Mapping</li>
+    <li>SSL Certificate (Let's Encrypt)</li>
+  </ol>
+</div>
+
+<!-- 1 -->
+<h2 class="section">1. System Update &amp; User Setup</h2>
+<h3 class="step">Update the system</h3>
+<pre><span class="kw">sudo</span> apt-get update -y &amp;&amp; <span class="kw">sudo</span> apt-get upgrade -y</pre>
+
+<h3 class="step">Create a new user for Frappe</h3>
+<pre><span class="kw">sudo</span> adduser [frappe-user]
+<span class="kw">sudo</span> usermod -aG sudo [frappe-user]</pre>
+
+<div class="verify"><b>Verify:</b> <code class="inline">groups frappe</code> &rarr; Expected output: <code class="inline">frappe : frappe sudo users</code></div>
+
+<h3 class="step">Switch to the new user</h3>
+<pre><span class="kw">su</span> [frappe-user]
+<span class="kw">cd</span> /home/[frappe-user]</pre>
+
+<!-- 2 -->
+<h2 class="section">2. Core Dependencies</h2>
+<h3 class="step">Install Git</h3>
+<pre><span class="kw">sudo</span> apt-get install git</pre>
+
+<h3 class="step">Install Python development packages</h3>
+<pre><span class="kw">sudo</span> apt-get install python3-dev python3.10-dev python3-setuptools python3-pip python3-distutils
+<span class="kw">sudo</span> apt install python3-dev python3-setuptools python3-pip python3-venv
+<span class="kw">sudo</span> apt update
+<span class="kw">sudo</span> apt install software-properties-common -y</pre>
+
+<h3 class="step">Add required repositories</h3>
+<pre><span class="kw">sudo</span> add-apt-repository universe -y
+<span class="kw">sudo</span> add-apt-repository multiverse -y</pre>
+
+<!-- 3 -->
+<h2 class="section">3. Python 3.11 Installation</h2>
+<p class="note"><b>Note:</b> Add the deadsnakes PPA if Python 3.11 is not available in default repos.</p>
+<pre><span class="kw">sudo</span> add-apt-repository ppa:deadsnakes/ppa -y
+<span class="kw">sudo</span> apt update
+<span class="kw">sudo</span> apt install python3.11 python3.11-dev python3.11-venv -y
+<span class="kw">sudo</span> apt-get install python3.11-venv</pre>
+
+<!-- 4 -->
+<h2 class="section">4. Redis Server</h2>
+<pre><span class="kw">sudo</span> apt-get install redis-server
+<span class="kw">sudo</span> apt-get update</pre>
+
+<!-- 5 -->
+<h2 class="section">5. wkhtmltopdf Installation</h2>
+<h3 class="step">Install required libraries</h3>
+<pre><span class="kw">sudo</span> apt-get install xvfb libfontconfig1 wkhtmltopdf libmysqlclient-dev -y</pre>
+
+<p class="warn"><b>If you get this error on Ubuntu 22:</b><br>
+<code class="inline">E: Package 'wkhtmltopdf' has no installation candidate</code></p>
+
+<h3 class="step">Manual installation workaround</h3>
+<pre>lsb_release -cs
+<span class="kw">cd</span> /tmp
+wget https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6.1-2/wkhtmltox_0.12.6.1-2.jammy_amd64.deb
+<span class="kw">sudo</span> apt install ./wkhtmltox_0.12.6.1-2.jammy_amd64.deb -y
+wkhtmltopdf --version</pre>
+
+<!-- 6 -->
+<h2 class="section">6. MariaDB Database</h2>
+<pre><span class="kw">sudo</span> apt install mariadb-server -y
+<span class="kw">sudo</span> mysql_secure_installation
+<span class="kw">sudo</span> service mysql restart</pre>
+
+<!-- 7 -->
+<h2 class="section">7. Node.js &amp; Yarn</h2>
+<h3 class="step">Install curl and NVM</h3>
+<pre><span class="kw">sudo</span> apt install curl
+curl https://raw.githubusercontent.com/creationix/nvm/master/install.sh | bash
+source ~/.profile
+nvm --version</pre>
+
+<h3 class="step">Install Node 18</h3>
+<pre>nvm install 18
+nvm use 18
+nvm alias default 18
+node -v
+npm -v</pre>
+
+<h3 class="step">Install npm &amp; Yarn globally</h3>
+<pre><span class="kw">sudo</span> apt-get install npm
+<span class="kw">sudo</span> npm install -g yarn</pre>
+
+<!-- 8 -->
+<h2 class="section">8. Frappe Bench Installation</h2>
+<h3 class="step">Option A: Using pipx (Recommended)</h3>
+<pre><span class="kw">sudo</span> apt install -y pipx
+pipx ensurepath
+source ~/.bashrc
+pipx install frappe-bench
+bench --version</pre>
+
+<h3 class="step">Option B: Using pip3</h3>
+<pre><span class="kw">sudo</span> pip3 install frappe-bench</pre>
+
+<p class="info"><b>If any issues occur, retry with:</b></p>
+<pre><span class="kw">sudo</span> apt update
+<span class="kw">sudo</span> apt install pipx -y
+pipx ensurepath
+source ~/.bashrc
+pipx install frappe-bench
+bench --version</pre>
+
+<!-- 9 -->
+<h2 class="section">9. Bench Initialization</h2>
+<pre>bench init --frappe-branch version-15 frappe-bench</pre>
+
+<p class="warn"><b>If an error occurs, install uv first:</b></p>
+<pre>curl -Ls https://astral.sh/uv/install.sh | sh
+source ~/.bashrc
+uv --version</pre>
+
+<h3 class="step">Set permissions &amp; install Nginx</h3>
+<pre>chmod -R o+rx /home/[frappe-user]
+<span class="kw">sudo</span> apt update
+<span class="kw">sudo</span> apt install nginx -y</pre>
+
+<!-- 10 -->
+<h2 class="section">10. Site Creation</h2>
+<pre>bench new-site erpnext.kaynessemicon.com \
+  --db-host test.csxtfrauaxaz.ap-south-1.rds.amazonaws.com \
+  --db-port 3306 \
+  --db-name kaynessemicon \
+  --db-root-username admin \
+  --db-root-password admin</pre>
+
+<!-- 11 -->
+<h2 class="section">11. Installing Apps</h2>
+<pre>bench get-app erpnext --branch version-15
+bench get-app hrms --branch version-15
+bench get-app india_compliance --branch version-15 https://github.com/resilient-tech/india-compliance.git
+bench get-app payments --branch version-15
+bench get-app lending --branch version-15
+bench get-app https://github.com/earthians/marley.git --branch version-15
+
+bench --site site-name enable-scheduler</pre>
+
+<!-- 12 -->
+<h2 class="section">12. Production Setup</h2>
+<h3 class="step">Symlink bench &amp; setup production</h3>
+<pre><span class="kw">sudo</span> ln -s /home/frappe/.local/bin/bench /usr/local/bin/bench
+which bench
+<span class="kw">sudo</span> bench setup production frappe</pre>
+
+<h3 class="step">Install Ansible</h3>
+<pre><span class="kw">sudo</span> apt update
+<span class="kw">sudo</span> apt install ansible -y
+ansible --version</pre>
+
+<h3 class="step">Run production setup again</h3>
+<pre><span class="kw">sudo</span> bench setup production frappe
+<span class="kw">sudo</span> bench setup role fail2ban</pre>
+
+<!-- 13 -->
+<h2 class="section">13. Supervisor Configuration</h2>
+<pre><span class="kw">sudo</span> apt install supervisor -y
+<span class="kw">sudo</span> apt install nginx -y
+
+bench setup supervisor
+<span class="kw">sudo</span> cp config/supervisor.conf /etc/supervisor/conf.d/frappe.conf
+
+<span class="kw">sudo</span> supervisorctl reread
+<span class="kw">sudo</span> supervisorctl update
+<span class="kw">sudo</span> supervisorctl start all
+<span class="kw">sudo</span> supervisorctl status</pre>
+
+<!-- 14 -->
+<h2 class="section">14. Nginx Configuration</h2>
+<pre>bench setup nginx
+<span class="kw">sudo</span> cp config/nginx.conf /etc/nginx/conf.d/frappe.conf
+<span class="kw">sudo</span> nginx -t
+<span class="kw">sudo</span> systemctl reload nginx
+<span class="kw">sudo</span> systemctl start nginx</pre>
+
+<p class="warn"><b>If failed, clean up old configs:</b></p>
+<pre>ls /etc/nginx/conf.d/
+ls /etc/nginx/sites-enabled/
+
+<span class="kw">sudo</span> rm /etc/nginx/conf.d/frappe.conf
+<span class="kw">sudo</span> nginx -t
+<span class="kw">sudo</span> systemctl restart nginx
+
+<span class="kw">sudo</span> rm /etc/nginx/conf.d/frappe-bench.conf
+<span class="kw">sudo</span> nginx -t
+<span class="kw">sudo</span> systemctl restart nginx</pre>
+
+<!-- 15 -->
+<h2 class="section">15. Firewall (UFW)</h2>
+<p class="info"><b>Note:</b> Before enabling, add inbound rules in your hosting console for the server IP.</p>
+<pre><span class="kw">sudo</span> ufw allow 22
+<span class="kw">sudo</span> ufw allow 80
+<span class="kw">sudo</span> ufw allow 443
+<span class="kw">sudo</span> ufw allow 8000
+
+<span class="kw">sudo</span> ufw enable
+<span class="kw">sudo</span> ufw status</pre>
+
+<h3 class="step">Clean up old bench configs &amp; restart</h3>
+<pre>ls -l /etc/nginx/sites-enabled/
+grep -r "upstream frappe-bench-frappe" /etc/nginx/
+<span class="kw">sudo</span> rm /etc/nginx/sites-enabled/frappe-bench
+<span class="kw">sudo</span> rm /etc/nginx/sites-available/frappe-bench
+ls /etc/nginx/sites-enabled/
+
+<span class="kw">sudo</span> bench setup production frappe
+<span class="kw">sudo</span> nginx -t
+
+<span class="kw">sudo</span> service nginx restart
+<span class="kw">sudo</span> supervisorctl restart all
+ss -tulnp | grep -E "80|8000"
+
+bench use semicon
+<span class="kw">sudo</span> supervisorctl restart all
+<span class="kw">sudo</span> service nginx restart</pre>
+
+<!-- 16 -->
+<h2 class="section">16. Domain Mapping</h2>
+<h3 class="step">Verify DNS</h3>
+<pre>ping semicon.aizzentec.ai
+dig semicon.aizzentec.ai +short
+<span class="cmt"># Example output: 3.6.51.123</span>
+curl -I http://semicon.aizzentec.ai
+<span class="cmt"># Expected: HTTP/1.1 200 OK</span></pre>
+
+<h3 class="step">Configure multi-tenant DNS &amp; add domain</h3>
+<pre>bench use semicon
+bench config dns_multitenant on
+bench set-config -g host_name https://semicon.aizzentec.ai
+bench setup add-domain semicon.aizzentec.ai
+<span class="cmt"># Site: semicon</span>
+
+bench setup nginx
+<span class="cmt"># nginx.conf already exists and this will overwrite it. Continue? [y/N]: y</span>
+<span class="cmt"># Site semicon assigned port: 80</span>
+
+<span class="kw">sudo</span> nginx -t</pre>
+
+<p class="warn"><b>If you see this error:</b><br>
+<code class="inline">[emerg] unknown log format "main" in /etc/nginx/conf.d/frappe-bench.conf:101</code></p>
+
+<h3 class="step">Add log_format to nginx.conf</h3>
+<pre><span class="kw">sudo</span> nano /etc/nginx/nginx.conf</pre>
+
+<p class="info">Update the <b>Logging Settings</b> section to include:</p>
+<pre>log_format main '$remote_addr - $remote_user [$time_local] "$request" '
+                '$status $body_bytes_sent "$http_referer" '
+                '"$http_user_agent" "$http_x_forwarded_for"';
+
+<span class="cmt"># Then replace:</span>
+access_log /var/log/nginx/access.log;
+<span class="cmt"># With:</span>
+access_log /var/log/nginx/access.log main;</pre>
+
+<h3 class="step">Reload nginx &amp; verify</h3>
+<pre><span class="kw">sudo</span> nginx -t
+<span class="kw">sudo</span> systemctl restart nginx
+curl -I http://semicon.aizzentec.ai
+
+bench config dns_multitenant on
+bench setup nginx
+<span class="kw">sudo</span> nginx -t
+<span class="kw">sudo</span> systemctl reload nginx
+
+bench --site semicon show-config | grep domain
+bench setup add-domain semicon.aizzentec.ai
+curl -I http://semicon.aizzentec.ai</pre>
+
+<!-- 17 -->
+<h2 class="section">17. SSL Certificate (Let's Encrypt)</h2>
+<h3 class="step">Install Certbot (if not installed)</h3>
+<pre><span class="kw">sudo</span> apt update
+<span class="kw">sudo</span> apt install snapd -y
+
+<span class="kw">sudo</span> snap install core
+<span class="kw">sudo</span> snap refresh core
+
+<span class="kw">sudo</span> snap install --classic certbot
+<span class="kw">sudo</span> ln -s /snap/bin/certbot /usr/bin/certbot
+certbot --version</pre>
+
+<h3 class="step">Generate SSL certificate via ERPNext</h3>
+<pre><span class="kw">sudo</span> bench setup lets-encrypt erpnext.kaynesmechatronics.com</pre>
+
+<div class="verify"><b>Verify domain points to your server IP:</b><br>
+<code class="inline">dig +short semicon.aizzentec.ai</code></div>
+
+<h3 class="step">Or generate certificate manually with certbot</h3>
+<pre><span class="kw">sudo</span> certbot certonly --nginx -d semicon.aizzentec.ai
+
+<span class="cmt"># Verify SSL certificate files exist</span>
+<span class="kw">sudo</span> ls -l /etc/letsencrypt/live/semicon.aizzentec.ai</pre>
+
+<h3 class="step">Attach SSL certificate to bench site</h3>
+<pre><span class="kw">cd</span> ~/frappe-bench
+bench set-ssl-certificate semicon /etc/letsencrypt/live/semicon.aizzentec.ai/fullchain.pem
+bench set-ssl-key semicon /etc/letsencrypt/live/semicon.aizzentec.ai/privkey.pem
+
+bench setup nginx
+<span class="kw">sudo</span> nginx -t
+<span class="kw">sudo</span> systemctl reload nginx
+
+curl -I https://semicon.aizzentec.ai
+<span class="cmt"># Expected: HTTP/2 200</span></pre>
+
+<h3 class="step">Force HTTPS</h3>
+<pre>bench set-config -g force_https true
+<span class="kw">sudo</span> systemctl reload nginx</pre>
+
+<div class="footer-note">
+  ERPNext / Frappe v15 Installation Guide &middot; Ubuntu 22.04 LTS &middot; Step-by-step Reference
+</div>
+
+</body>
+</html>

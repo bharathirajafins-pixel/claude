@@ -1,0 +1,127 @@
+import frappe
+from frappe import _
+
+
+TERMINAL_PAYMENT_HANDLER_HOOK = "fin_pos_terminal_payment_handlers"
+
+
+def _iter_terminal_handlers():
+	handlers = frappe.get_hooks(TERMINAL_PAYMENT_HANDLER_HOOK, default=[])
+	frappe.logger().warning(f"FIN POS registered terminal handlers: {handlers}")
+	for path in handlers:
+		try:
+			handler_cls = frappe.get_attr(path)
+			yield handler_cls()
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), f"FIN POS Terminal Handler Load Failed: {path}")
+
+
+def _get_handler_for_mode(mode_of_payment):
+	for handler in _iter_terminal_handlers():
+		try:
+			if handler.supports_mode(mode_of_payment):
+				return handler
+		except Exception:
+			frappe.log_error(
+				frappe.get_traceback(),
+				f"FIN POS Terminal Handler supports_mode Failed: {handler.__class__.__name__}",
+			)
+	return None
+
+
+def _get_handler_for_transaction(transaction_reference):
+	for handler in _iter_terminal_handlers():
+		try:
+			if handler.has_transaction(transaction_reference):
+				return handler
+		except Exception:
+			frappe.log_error(
+				frappe.get_traceback(),
+				f"FIN POS Terminal Handler has_transaction Failed: {handler.__class__.__name__}",
+			)
+	return None
+
+
+def _throw_no_handler(mode_of_payment=None):
+	if mode_of_payment:
+		frappe.throw(
+			_("No terminal payment plugin is configured for Mode of Payment {0}.").format(
+				frappe.bold(mode_of_payment)
+			)
+	)
+	frappe.throw(_("No terminal payment plugin is configured."))
+
+
+@frappe.whitelist()
+def get_terminal_payment_config(mode_of_payment=None):
+	handler = (
+		_get_handler_for_mode(mode_of_payment) if mode_of_payment else next(_iter_terminal_handlers(), None)
+	)
+	if not handler:
+		return {"enabled": False, "available": False}
+	return handler.get_config(mode_of_payment=mode_of_payment)
+
+
+@frappe.whitelist()
+def initiate_terminal_payment(
+	invoice_name,
+	amount,
+	mode_of_payment,
+	source_system=None,
+	source_doctype=None,
+	source_docname=None,
+):
+	frappe.logger().warning(
+		f"FIN POS initiate_terminal_payment: mode_of_payment={mode_of_payment}, amount={amount}"
+	)
+	handler = _get_handler_for_mode(mode_of_payment)
+	frappe.logger().warning(f"FIN POS handler found: {handler}")
+	if not handler:
+		_throw_no_handler(mode_of_payment)
+
+	return handler.initiate_payment(
+		invoice_name=invoice_name,
+		amount=amount,
+		mode_of_payment=mode_of_payment,
+		metadata={
+			"source_system": source_system,
+			"source_doctype": source_doctype,
+			"source_docname": source_docname,
+		},
+	)
+
+
+@frappe.whitelist()
+def get_terminal_payment_status(transaction_reference):
+	handler = _get_handler_for_transaction(transaction_reference)
+	if not handler:
+		return {
+			"success": False,
+			"status": "Unknown",
+			"transaction_reference": transaction_reference,
+			"invoice_name": None,
+			"invoice_doctype": None,
+			"invoice_finalized": False,
+			"finalization_status": "missing",
+			"error": _("No terminal payment plugin could resolve this transaction."),
+		}
+
+	return handler.check_status(transaction_reference=transaction_reference)
+
+
+@frappe.whitelist()
+def cancel_terminal_payment(transaction_reference):
+	handler = _get_handler_for_transaction(transaction_reference)
+	if not handler:
+		return {
+			"success": False,
+			"status": "Unknown",
+			"transaction_reference": transaction_reference,
+			"invoice_name": None,
+			"invoice_doctype": None,
+			"invoice_finalized": False,
+			"finalization_status": "missing",
+			"error": _("No terminal payment plugin could resolve this transaction."),
+		}
+
+	return handler.cancel_payment(transaction_reference=transaction_reference)

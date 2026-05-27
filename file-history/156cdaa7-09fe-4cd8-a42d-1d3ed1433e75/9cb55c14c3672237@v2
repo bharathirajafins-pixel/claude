@@ -1,0 +1,108 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2026, Pinelabs Fin contributors
+# For license information, please see license.txt
+
+"""Pre-model-sync migration.
+
+Reads the soon-to-be-dropped `warehouse` column on `tabPinelabs Machine
+Config` and, for every row that has a value, creates an equivalent
+``Pinelabs Machine Mapping`` row (mapping_type=Warehouse, machine=<machine_name>).
+
+Runs in [pre_model_sync] so the column is still readable when this fires —
+the doctype JSON change drops the column on the same migrate, after this
+patch has captured the data.
+
+Idempotent: skips machines whose mapping row already exists, and is a
+no-op once the column has been removed.
+"""
+
+from __future__ import unicode_literals
+
+import frappe
+
+
+def execute():
+	if not frappe.db.table_exists("Pinelabs Machine Config"):
+		return
+	if not frappe.db.has_column("Pinelabs Machine Config", "warehouse"):
+		return
+	if not frappe.db.exists("DocType", "Pinelabs Machine Mapping"):
+		# New doctype hasn't been synced yet — Frappe runs pre_model_sync
+		# patches before doctype installation, so this can happen on a
+		# brand-new install. Skip; nothing to migrate anyway since there
+		# can't be old warehouse data on a fresh DB.
+		return
+
+	rows = frappe.db.sql(
+		"""
+		SELECT machine_name, warehouse
+		FROM `tabPinelabs Machine Config`
+		WHERE warehouse IS NOT NULL AND warehouse != ''
+		""",
+		as_dict=True,
+	)
+
+	created = 0
+	for row in rows:
+		machine_name = row.get("machine_name")
+		warehouse = row.get("warehouse")
+		if not (machine_name and warehouse):
+			continue
+
+		existing = frappe.db.exists(
+			"Pinelabs Machine Mapping",
+			{
+				"machine": machine_name,
+				"mapping_type": "Warehouse",
+				"reference_name": warehouse,
+			},
+		)
+		if existing:
+			continue
+
+		# Skip references that no longer exist (deleted Warehouse) so the
+		# new doctype's validate() doesn't reject the row.
+		if not frappe.db.exists("Warehouse", warehouse):
+			frappe.logger().warning(
+				f"Pinelabs migrate: skipping Warehouse mapping for machine "
+				f"{machine_name} → {warehouse} (target Warehouse no longer exists)."
+			)
+			continue
+
+		doc = frappe.new_doc("Pinelabs Machine Mapping")
+		doc.update(
+			{
+				"machine": machine_name,
+				"mapping_type": "Warehouse",
+				"reference_doctype": "Warehouse",
+				"reference_name": warehouse,
+				"priority": 100,
+				"is_enabled": 1,
+				"description": f"Migrated from Pinelabs Machine Config.warehouse on {frappe.utils.nowdate()}.",
+			}
+		)
+		# `ignore_links=True` because this patch runs in pre_model_sync — the
+		# Mapping doctype's metadata in this process is still the pre-Phase-2
+		# version where `machine` was a Link field. The controller's
+		# _validate_machine_exists() does the equivalent check on the new
+		# data-field form.
+		doc.insert(ignore_permissions=True, ignore_links=True)
+		created += 1
+
+	if created:
+		frappe.db.commit()
+		frappe.logger().info(
+			f"Pinelabs migrate: created {created} Pinelabs Machine Mapping row(s) from legacy warehouse field."
+		)
+
+	# Frappe doesn't auto-drop columns when fields disappear from doctype JSON;
+	# do it explicitly so the schema matches the new doctype definition.
+	try:
+		frappe.db.sql_ddl(
+			"ALTER TABLE `tabPinelabs Machine Config` DROP COLUMN `warehouse`"
+		)
+		frappe.db.commit()
+	except Exception as e:
+		frappe.logger().warning(
+			f"Pinelabs migrate: could not drop legacy warehouse column: {e}"
+		)

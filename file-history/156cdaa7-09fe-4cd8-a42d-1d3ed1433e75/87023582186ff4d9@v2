@@ -1,0 +1,91 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2026, Pinelabs Fin contributors
+# For license information, please see license.txt
+
+"""Configuration helpers for Pinelabs Settings.
+
+`test_plural_connection` powers the "Test Connection" button on the
+Settings form. It forces a fresh OAuth token fetch (bypassing the cache),
+captures the result, and writes it back to `plural_connection_status` so
+the field reflects the most recent attempt.
+"""
+
+from __future__ import unicode_literals
+
+import frappe
+from frappe import _
+from frappe.utils import now_datetime
+
+
+@frappe.whitelist()
+def test_plural_connection():
+	"""Try to obtain a Plural OAuth token using the saved credentials.
+
+	Returns:
+	    {
+	      "success": bool,
+	      "message": str,           # human-readable status (also written to the field)
+	      "expires_in_seconds": int  # only set on success
+	    }
+	"""
+	from pinelabs_fin.api.pinelabs_client import get_pinelabs_client
+
+	# Force a fresh fetch — a cached token from before the user updated
+	# credentials would mask a misconfig. Token is re-cached on success.
+	frappe.cache().delete_value("pine_plural_access_token")
+
+	settings = frappe.get_single("Pinelabs Settings")
+	if not settings.enable_payment_links:
+		message = _("Payment Links are not enabled in Pinelabs Settings.")
+		_write_status(message)
+		return {"success": False, "message": message}
+
+	client_id = (getattr(settings, "plural_client_id", None) or "").strip()
+	if not client_id:
+		message = _("Plural Client ID is empty. Save the Settings form first.")
+		_write_status(message)
+		return {"success": False, "message": message}
+
+	try:
+		client = get_pinelabs_client()
+	except Exception as e:
+		message = _("Could not initialise Pine Labs client: {0}").format(str(e))
+		_write_status(message)
+		return {"success": False, "message": message}
+
+	try:
+		token, error = client._get_plural_access_token()
+	except Exception as e:
+		message = _("Token request raised: {0}").format(str(e))
+		_write_status(message)
+		return {"success": False, "message": message}
+
+	if not token:
+		message = _("Failed — {0}").format(error or _("unknown error"))
+		_write_status(message)
+		return {"success": False, "message": message}
+
+	# Frappe doesn't expose ttl-of-cached-value, so we report our cap.
+	message = _("Connected — token generated successfully (expires within ~60 min).")
+	_write_status(message)
+	return {"success": True, "message": message, "expires_in_seconds": 3500}
+
+
+def _write_status(message):
+	"""Persist the test result + timestamp on the singleton.
+
+	Uses set_single_value so we avoid running the full Settings.validate()
+	chain just to update one read-only field.
+	"""
+	stamp = now_datetime().strftime("%Y-%m-%d %H:%M:%S")
+	value = f"[{stamp}] {message}"
+	try:
+		frappe.db.set_single_value("Pinelabs Settings", "plural_connection_status", value)
+		frappe.db.commit()
+	except Exception:
+		# Status persistence is best-effort — don't let it mask the actual
+		# success/failure of the connection test.
+		frappe.log_error(
+			frappe.get_traceback(),
+			"Pinelabs test_plural_connection: could not write status field",
+		)

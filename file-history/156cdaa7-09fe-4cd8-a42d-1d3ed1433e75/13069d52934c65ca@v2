@@ -1,0 +1,42 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2024, Your Company and contributors
+# For license information, please see license.txt
+
+from __future__ import unicode_literals
+import frappe
+
+
+def execute():
+	"""Dedupe Pinelabs Payment Link Log rows by merchant_ref.
+
+	Runs before the unique index is added to merchant_ref. For each merchant
+	reference, keep the most recently created row and delete the rest.
+	"""
+	if not frappe.db.table_exists("Pinelabs Payment Link Log"):
+		return
+
+	rows = frappe.db.sql(
+		"""
+		SELECT merchant_ref
+		FROM `tabPinelabs Payment Link Log`
+		WHERE merchant_ref IS NOT NULL AND merchant_ref != ''
+		GROUP BY merchant_ref
+		HAVING COUNT(*) > 1
+		""",
+		as_dict=True,
+	)
+
+	for row in rows:
+		merchant_ref = row.get("merchant_ref")
+		names = frappe.get_all(
+			"Pinelabs Payment Link Log",
+			filters={"merchant_ref": merchant_ref},
+			fields=["name"],
+			order_by="creation desc",
+		)
+		# Keep the newest, delete the rest.
+		for stale in names[1:]:
+			frappe.db.delete("Pinelabs Payment Link Log", {"name": stale.name})
+
+	if rows:
+		frappe.db.commit()

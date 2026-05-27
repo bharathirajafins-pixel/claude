@@ -1,0 +1,138 @@
+[Home](../README.md) > [Transaction Lifecycle](./transaction-lifecycle.md)
+
+# Transaction Lifecycle
+
+Every Pine Labs payment attempt — Terminal, Pay-by-Link, or Quick NB — produces exactly one `Pinelabs Transaction` record. It's the single source of truth for payment state. ERPNext core doctypes (Sales Invoice, Payment Entry) carry no payment metadata of their own.
+
+## State machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> INITIATED: initiate_terminal_payment<br/>initiate_payment_link<br/>initiate_quick_nb
+    INITIATED --> PENDING: Pine Labs / Plural acked, awaiting customer
+    INITIATED --> FAILED: API call failed before customer was prompted
+    PENDING --> SUCCESS: terminal APPROVED<br/>OR Plural webhook PAID<br/>OR cron polled and saw PROCESSED
+    PENDING --> FAILED: terminal DECLINED<br/>OR Plural webhook FAILED<br/>OR link expired
+    PENDING --> CANCELLED: cashier cancelled<br/>OR auto-cancel elapsed
+    SUCCESS --> [*]: terminal state, no further transitions
+    FAILED --> [*]: terminal state, no further transitions
+    CANCELLED --> [*]: terminal state, no further transitions
+```
+
+The three terminal states (SUCCESS / FAILED / CANCELLED) are sticks — no transition out of them is allowed. Idempotency depends on this: a webhook replay that hits a SUCCESS transaction is a no-op.
+
+## Pinelabs Transaction — all fields
+
+| Field | Type | Description |
+|---|---|---|
+| `name` | Series — `PLT-YYYY-#####` | Primary key. Generated on insert. |
+| `reference_doctype` | Link → DocType | Source doctype (Sales Invoice, etc.) |
+| `reference_name` | Dynamic Link | Source doc name |
+| `flow_type` | Select | `Terminal` / `Plural` (covers Pay-by-Link + Quick NB) |
+| `payment_method` | Data | `CARD` / `UPI` / `NB` / `WALLET` |
+| `amount` | Currency | Payable amount in INR (the Plural API uses paise; the field stores rupees) |
+| `status` | Select | `INITIATED` / `PENDING` / `SUCCESS` / `FAILED` / `CANCELLED` |
+| `machine` | Link → Pinelabs Machine Config | Terminal flow only — which machine handled the txn |
+| `mode_of_payment` | Link → Mode of Payment | Resolved at PE creation time |
+| `order_id` | Data | Plural's `order_id` for Pay-by-Link, `payment_link_id` for hosted, or the seamless txn id for Quick NB |
+| `payment_id` | Data | Pine Labs' payment reference. **Written to `Payment Entry.reference_no`.** |
+| `payment_entry` | Link → Payment Entry | Populated on success after PE is created |
+| `request_payload` | JSON (Long Text) | Full request body sent to Pine Labs / Plural |
+| `response_payload` | JSON (Long Text) | Full response body received; webhook payload for completed Plural txns |
+| `error_message` | Long Text | Populated when status = FAILED |
+| `created_at` | Datetime | When the txn was created |
+| `completed_at` | Datetime | When the txn entered a terminal state |
+
+> **✅ Tip:** Always include `request_payload` and `response_payload` snippets when filing a bug report. They're the unambiguous source of truth for what each side actually exchanged.
+
+## INITIATED — initial state
+
+Set by:
+
+- `terminal.initiate_terminal_payment` after creating the row, before calling Pine Labs.
+- `plural.initiate_payment_link` after creating the row, before calling Plural.
+- `plural.initiate_quick_nb` likewise.
+
+What's populated at this point: `reference_doctype`, `reference_name`, `flow_type`, `payment_method` (when known), `amount`, `request_payload`. `payment_id` and `order_id` are usually empty until the upstream API responds.
+
+The transition out of INITIATED is mandatory — either to PENDING (API acked) or directly to FAILED (API rejected before the customer was prompted).
+
+## PENDING — waiting on customer or upstream
+
+Set by:
+
+- Terminal: Pine Labs returned `response_code = 0` for `UploadBilledTransaction`.
+- Plural Pay-by-Link: Plural returned a `payment_link_id`.
+- Quick NB: Plural returned a seamless redirect URL.
+
+Multiple watchers compete to finalize a PENDING transaction:
+
+1. The foreground UI poll (terminal flow only, every 3 s).
+2. The Plural webhook (Pay-by-Link / Quick NB).
+3. The 1-minute reconcile cron (both flows).
+
+All three converge in `transaction.mark_success` or `transaction.mark_failed`. Whoever wins the race takes the row lock and finalizes; the others see the row is already terminal and no-op.
+
+## SUCCESS — terminal state
+
+Reached via `mark_success(transaction_name, payment_id, **fields)`. Steps:
+
+1. `_lock_and_reload(name)` — `SELECT ... FOR UPDATE` on the row.
+2. If `status` is already in `(SUCCESS, FAILED, CANCELLED)` → return immediately. **Idempotency rule.**
+3. Apply field updates: `payment_id`, `payment_method`, `mode_of_payment`, `response_payload`, `completed_at`.
+4. Set `status = SUCCESS`.
+5. Call `_create_payment_entry_idempotent(transaction)`:
+   - Bail if `transaction.payment_entry` is already populated.
+   - Bail if a PE with `reference_no = payment_id` exists.
+   - For Sales Invoice / POS Invoice / Payment Request: build PE via `get_payment_entry`, set explicit fields, insert + submit.
+   - For other doctypes with `finalize_via_payment_entry = 0`: update `status_field = paid_status_value` on the source doc instead.
+6. Save the transaction. Publish `pinelabs_txn_update` realtime event so any open UI updates instantly.
+
+## FAILED — terminal state
+
+Reached via `mark_failed(transaction_name, error_message, **fields)`. Symmetric to `mark_success` minus the Payment Entry side-effect. Populates `error_message`, sets `completed_at`, publishes realtime event.
+
+## CANCELLED — terminal state
+
+Two paths:
+
+- **Cashier-initiated** — clicking Cancel on the polling modal triggers `pinelabs_fin.api.terminal.cancel_terminal_payment`, which calls Pine Labs to cancel server-side and then marks the transaction CANCELLED.
+- **Auto-cancel** — when `auto_cancel_duration_minutes` elapses with no customer action, Pine Labs auto-cancels the device-side flow. The reconcile cron sees the cancelled state and flips the transaction.
+
+## Concurrency handling — `SELECT FOR UPDATE`
+
+Every status-mutating call in `transaction.py` starts with:
+
+```python
+frappe.db.get_value("Pinelabs Transaction", name, "name", for_update=True)
+```
+
+This is the row-level lock that serialises concurrent finalize attempts. Without it, a Plural webhook arriving in the same tick the cron is processing the same transaction could race to create two Payment Entries.
+
+> **⚠️ Warning:** This lock requires InnoDB. Frappe / MariaDB ships InnoDB by default — don't switch the table to MyISAM. Don't `frappe.db.set_value("Pinelabs Transaction", ..., "status", ...)` directly to mutate status — always go through `transaction.py` so the lock is taken.
+
+## Idempotency guarantees
+
+Three guards prevent duplicate Payment Entries:
+
+1. **Status lock** — once a transaction is terminal, subsequent finalize calls return immediately. No PE side-effect can fire twice for the same transaction.
+2. **PE link check** — `if transaction.payment_entry: return that PE.` Even if the status check is bypassed, the linked PE is reused.
+3. **PE reference check** — `if frappe.db.get_value("Payment Entry", {"reference_no": payment_id}, "name"): return that PE.` Belt-and-braces against any path that creates a PE with the right reference_no but forgets to link it back.
+
+All three guards must be evaluated in order. They're cheap and complete.
+
+## Viewing transactions in Frappe
+
+In the desk: **Awesome Bar → "Pinelabs Transaction"**. The list view groups by status — a healthy site has zero rows in PENDING > 5 minutes old.
+
+On any record:
+
+- **Refresh Status** button (visible only for PENDING) — calls Plural's status API on demand. Same path the cron uses.
+- The form auto-reloads via realtime when status changes.
+- `request_payload`, `response_payload`, `error_message` are formatted JSON / text for direct inspection.
+
+## Next steps
+
+- → [docs/webhooks.md](webhooks.md) — what flips a Pay-by-Link transaction to SUCCESS
+- → [docs/scheduler.md](scheduler.md) — the cron-based backstop
+- → [docs/api-reference.md](api-reference.md) — whitelisted endpoints for manual state inspection

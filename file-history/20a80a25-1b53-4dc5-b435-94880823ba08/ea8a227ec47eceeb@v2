@@ -1,0 +1,61 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Architecture Overview
+
+`pinelabs_fin` is a Frappe/ERPNext app that integrates ERPNext documents with Pine Labs payment terminals. It supports both terminal-based payments and "Pay by Link" functionality.
+
+### Core Components
+
+**API Layer (`pinelabs_fin/api/`)**
+- `endpoints.py` - Whitelisted Frappe methods exposed as API endpoints for frontend/backend callers
+- `services.py` - Shared business logic: context evaluation, payment initiation, status checking
+- `pinelabs_client.py` - Pine Labs Cloud API client (upload transaction, status check, cancel, payment links)
+- `host_adapter.py` - Adapter pattern for host application integration (ERPNext by default)
+- `payment_bridge.py` - Creates Payment Entry documents in ERPNext
+- `webhooks.py` - Webhook endpoint for Pine Labs async notifications
+
+**Service Flow**
+1. `get_trigger_context()` - Validates document eligibility (enabled, amount > 0, not cancelled)
+2. `initiate_payment()` - Creates Pine Labs transaction, returns `transaction_reference`
+3. `check_payment_status()` - Polls Pine Labs for status, triggers finalization on approval
+4. `cancel_payment()` - Cancels pending transaction
+
+### Key Doctypes
+
+- **Pinelabs Settings** - Singleton with machines (child table), payment modes, API endpoints
+- **Pinelabs Transaction Log** - Records all payment attempts with status tracking
+- **Pinelabs Payment Link Log** - Tracks Pay by Link transactions
+
+### Payment Finalization
+
+Two paths based on `finalize_via_payment_entry` in payable doctype config:
+1. **Payment Entry creation** (Sales Invoice, POS Invoice) - Uses `payment_bridge.py`
+2. **Mapped field updates** - Updates `status_field` and optional `link_payment_entry_field`
+
+Custom doctypes can hook `apply_pinelabs_payment_success(transaction_log, config)` for custom post-payment behavior.
+
+## Common Commands
+
+```bash
+# Run tests
+bench --site <site-name> run-tests --app pinelabs_fin
+
+# Build assets
+bench build --app pinelabs_fin
+
+# Database migration after code changes
+bench --site <site-name> migrate
+```
+
+## Development Patterns
+
+**Adding new API endpoints**
+- Add method in `pinelabs_client.py` if it talks to Pine Labs API
+- Add whitelisted wrapper in `endpoints.py` for external access
+- Reuse existing functions in `services.py` for shared logic
+
+**Testing Pine Labs integration**
+- `test_credentials` - Validates all machine credentials and API connectivity
+- Check `response_code` in logs: 0 = success, 1 = invalid input, 2 = declined, 1001 = uploaded/pending

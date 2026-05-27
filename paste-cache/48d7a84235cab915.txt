@@ -1,0 +1,42 @@
+15:25:29 web.1         | 127.0.0.1 - - [09/May/2026 15:25:29] "POST /api/method/frappe.desk.form.save.savedocs HTTP/1.1" 200 -
+15:25:29 web.1         | 127.0.0.1 - - [09/May/2026 15:25:29] "GET /api/method/frappe.desk.reportview.get_list?limit=2&doctype=Sales%20Invoice&fields=["name"]&_=1778319756451 HTTP/1.1" 200 -
+15:25:30 web.1         | 127.0.0.1 - - [09/May/2026 15:25:30] "POST /api/method/erpnext.accounts.doctype.unreconcile_payment.unreconcile_payment.doc_has_references HTTP/1.1" 200 -
+15:25:36 web.1         | [PineLabs PayByLink] Initiate: reference_doctype=Sales Invoice reference_name=ACC-SINV-2026-00054 flow=all_methods bank_code= expiry_minutes=None
+15:25:36 web.1         | [PineLabs PayByLink] Link Request:
+15:25:36 web.1         |   POST http://127.0.0.1:5000/api/pay/v1/payment-links
+15:25:36 web.1         |   Headers: {
+15:25:36 web.1         |   "Content-Type": "application/json",
+15:25:36 web.1         |   "Accept": "application/json",
+15:25:36 web.1         |   "Authorization": "Bearer SIM_BEARER_TOKEN_22726B0DB611",
+15:25:36 web.1         |   "Request-ID": "ca26a9a7-111f-488b-86cc-c84d371c7414",
+15:25:36 web.1         |   "Request-Timestamp": "2026-05-09T09:55:36.641435Z",
+15:25:36 web.1         |   "x-plural-client-id": "SIM_CLIENT_ID_DEMO",
+15:25:36 web.1         |   "x-plural-client-secret": "SIM_CLIENT_SECRET_DEMO"
+15:25:36 web.1         | }
+15:25:36 web.1         |   Body: {
+15:25:36 web.1         |   "merchant_payment_link_reference": "ACC-SINV-2026-00054",
+15:25:36 web.1         |   "amount": {
+15:25:36 web.1         |     "value": 7800,
+15:25:36 web.1         |     "currency": "INR"
+15:25:36 web.1         |   },
+15:25:36 web.1         |   "description": "Payment for ACC-SINV-2026-00054",
+15:25:36 web.1         |   "expiry_date": "2026-05-10T15:25:36Z",
+15:25:36 web.1         |   "send_sms": true,
+15:25:36 web.1         |   "send_email": true,
+15:25:36 web.1         |   "customer": {
+15:25:36 web.1         |     "email_id": null,
+15:25:36 web.1         |     "first_name": "Bharathiraja",
+15:25:36 web.1         |     "mobile_number": "7904329177",
+15:25:36 web.1         |     "country_code": "91"
+15:25:36 web.1         |   }
+15:25:36 web.1         | }
+15:25:36 web.1         | [PineLabs PayByLink] Link Response:
+15:25:36 web.1         |   Status: 200
+15:25:36 web.1         |   Body: {
+15:25:36 web.1         |   "expiry_date": "2026-05-10T15:25:36Z",
+15:25:36 web.1         |   "merchant_payment_link_reference": "ACC-SINV-2026-00054",
+15:25:36 web.1         |   "payment_link_id": "v1-pl-SIM-fffeea6d",
+15:25:36 web.1         |   "payment_link_url": "http://127.0.0.1:5000/sim/pay-link/v1-pl-SIM-fffeea6d",
+15:25:36 web.1         |   "status": "CREATED"
+15:25:36 web.1         | }
+15:25:36 web.1         | [PineLabs PayByLink] Initiate Result: {'success': True, 'transaction_name': 'PLT-2026-00068', 'payment_link_url': 'http://127.0.0.1:5000/sim/pay-link/v1-pl-SIM-fffeea6d', 'payment_li

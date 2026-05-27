@@ -1,0 +1,9 @@
+{
+  "id": "6",
+  "subject": "Extend frappe_integration/test_integration.py with new test cases for Plural API",
+  "description": "Add test functions for each new payment mode (netbanking, wallet, card EMI, cardless EMI, BNPL, payment links) and webhook verification, following the existing test pattern.",
+  "activeForm": "Updating test suite with new tests",
+  "status": "pending",
+  "blocks": [],
+  "blockedBy": []
+}

@@ -1,0 +1,260 @@
+Implement dynamic cascading filters and field visibility for the **Customer Contact Field Mapping** section in the Pinelabs Settings child table.
+
+Goal:
+Improve UX so users only see valid options based on previous selections instead of manually typing everything.
+
+# Requirements
+
+Child Table:
+`Pinelabs Customer Field Map`
+
+Fields:
+
+* source_doctype
+
+* mobile_fetch_from
+
+* mobile_direct_field
+
+* mobile_link_field
+
+* mobile_linked_doctype
+
+* mobile_linked_field
+
+* email_fetch_from
+
+* email_direct_field
+
+* email_link_field
+
+* email_linked_doctype
+
+* email_linked_field
+
+Fetch From options:
+
+* Direct Field
+* Linked DocType
+
+========================================================
+
+1. Dynamic Show / Hide Logic
+   ========================================================
+
+If:
+`mobile_fetch_from == "Direct Field"`
+
+Show:
+
+* mobile_direct_field
+
+Hide:
+
+* mobile_link_field
+* mobile_linked_doctype
+* mobile_linked_field
+
+---
+
+If:
+`mobile_fetch_from == "Linked DocType"`
+
+Show:
+
+* mobile_link_field
+* mobile_linked_doctype
+* mobile_linked_field
+
+Hide:
+
+* mobile_direct_field
+
+---
+
+Apply the same logic for:
+
+* email_fetch_from
+* email_direct_field
+* email_link_field
+* email_linked_doctype
+* email_linked_field
+
+========================================================
+2. Filter Link Field Options
+============================
+
+When user selects:
+`source_doctype`
+
+Then:
+
+`mobile_link_field`
+should ONLY show fields from the selected source doctype where:
+
+fieldtype IN:
+
+* Link
+* Dynamic Link
+
+Example:
+If source_doctype = "Sales Invoice"
+
+Show only:
+
+* customer
+* contact_person
+* company
+  etc.
+
+NOT all fields.
+
+---
+
+Apply same logic for:
+`email_link_field`
+
+========================================================
+3. Auto-fill Linked DocType
+===========================
+
+When user selects:
+`mobile_link_field`
+
+Automatically read the DocField metadata and set:
+
+`mobile_linked_doctype`
+
+Example:
+If:
+mobile_link_field = customer
+
+and customer field links to Customer doctype,
+
+then auto-set:
+mobile_linked_doctype = Customer
+
+---
+
+Apply same logic for:
+`email_link_field`
+
+========================================================
+4. Filter Linked Field Options
+==============================
+
+When:
+`mobile_linked_doctype` is selected,
+
+Then:
+`mobile_linked_field`
+should ONLY show valid fields from that doctype.
+
+Allowed fieldtypes for mobile:
+
+* Data
+* Phone
+* Small Text
+
+Prefer fields containing:
+
+* mobile
+* phone
+
+---
+
+When:
+`email_linked_doctype` is selected,
+
+Then:
+`email_linked_field`
+should ONLY show fields with fieldtypes:
+
+* Data
+* Email
+
+Prefer fields containing:
+
+* email
+
+========================================================
+5. Direct Field Filtering
+=========================
+
+When:
+`mobile_fetch_from == "Direct Field"`
+
+Then:
+`mobile_direct_field`
+should ONLY show fields from source_doctype with fieldtypes:
+
+* Data
+* Phone
+* Small Text
+
+Prefer:
+
+* mobile
+* phone
+
+---
+
+When:
+`email_fetch_from == "Direct Field"`
+
+Then:
+`email_direct_field`
+should ONLY show fields from source_doctype with fieldtypes:
+
+* Data
+* Email
+
+Prefer:
+
+* email
+
+========================================================
+6. UX Improvements
+==================
+
+* Use dynamic dropdown/autocomplete instead of free text where possible.
+* Prevent invalid configurations.
+* Clear dependent fields when parent field changes.
+* Refresh child table UI properly after changes.
+* Make configuration metadata-driven and marketplace-safe.
+* Use Frappe metadata APIs (`frappe.meta.get_docfields`) instead of hardcoded fields.
+
+========================================================
+7. Technical Implementation
+===========================
+
+Implement using:
+
+* Child table JS
+* frappe.ui.form.on()
+* frm.set_query()
+* grid.get_field()
+* depends_on or dynamic toggle_display()
+
+Do NOT hardcode specific doctypes or fields.
+
+Everything must work dynamically for:
+
+* ERPNext standard doctypes
+* custom doctypes
+* third-party marketplace apps
+
+========================================================
+Expected UX
+===========
+
+User Flow:
+
+1. Select Source DocType
+2. Select Fetch From
+3. Only valid fields appear
+4. Link field filters automatically
+5. Linked DocType auto-fills
+6. Linked field options filter automatically
+
+The configuration UI should behave like a professional metadata mapper / workflow builder.

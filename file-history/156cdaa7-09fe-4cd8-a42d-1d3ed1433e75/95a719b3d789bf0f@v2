@@ -1,0 +1,41 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2026, Your Company and contributors
+# For license information, please see license.txt
+
+from __future__ import unicode_literals
+import frappe
+
+
+# Starter set of Pine Labs Net Banking pay codes verified against the
+# official supported-banks reference at developer.pinelabsonline.com.
+# The full list is ~60 retail + ~30 corporate banks (NB1004 - NB1560 range).
+# Add more rows here, or via the Pinelabs Bank doctype UI, as they are
+# confirmed against your merchant configuration.
+SEED_BANKS = [
+	{"bank_code": "NB1004", "bank_name": "Axis Bank Ltd. (Retail)", "category": "Retail"},
+	{"bank_code": "NB1007", "bank_name": "HDFC Bank Ltd.", "category": "Retail"},
+	{"bank_code": "NB1016", "bank_name": "ICICI Bank Ltd.", "category": "Retail"},
+	{"bank_code": "NB1531", "bank_name": "State Bank of India", "category": "Retail"},
+	{"bank_code": "NB1565", "bank_name": "Kotak Mahindra Bank Ltd.", "category": "Retail"},
+]
+
+
+def execute():
+	"""Idempotently seed the Pinelabs Bank master with verified NB-codes."""
+	if not frappe.db.exists("DocType", "Pinelabs Bank"):
+		return
+
+	created = 0
+	for entry in SEED_BANKS:
+		if frappe.db.exists("Pinelabs Bank", entry["bank_code"]):
+			continue
+		doc = frappe.new_doc("Pinelabs Bank")
+		doc.bank_code = entry["bank_code"]
+		doc.bank_name = entry["bank_name"]
+		doc.category = entry.get("category", "Retail")
+		doc.is_active = 1
+		doc.insert(ignore_permissions=True)
+		created += 1
+
+	if created:
+		frappe.db.commit()

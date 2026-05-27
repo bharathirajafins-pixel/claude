@@ -1,0 +1,18 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2024, Your Company and contributors
+# For license information, please see license.txt
+
+from __future__ import unicode_literals
+
+__version__ = '0.0.1'
+
+# Patches
+# =======
+# Use this file to execute patches that should be run before the app is installed or updated.
+# Example:
+# from . import add_payment_link_fields
+
+# Register patches
+patches = [
+	'add_payment_link_fields'
+]

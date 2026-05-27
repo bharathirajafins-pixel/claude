@@ -1,0 +1,1582 @@
+import itertools
+import threading
+import time
+from datetime import UTC, datetime
+
+from flask import Flask, jsonify, request
+from flask_cors import CORS
+
+import config
+from outcome_engine import OutcomeEngine
+from response_builder import ResponseBuilder
+
+# New imports for Plural API
+from simulator import resolve_plural_payment, dispatch_webhook
+from models import Transaction
+from flask import render_template_string
+
+app = Flask(__name__)
+CORS(app)
+
+lock = threading.Lock()
+
+transaction_log = []
+cloud_transactions = {}
+ptrn_counter = itertools.count(230000)
+terminal_state = {}
+
+total_transactions = 0
+success_count = 0
+declined_count = 0
+timeout_count = 0
+
+outcome_engine = OutcomeEngine()
+response_builder = ResponseBuilder()
+
+
+def utc_timestamp():
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def build_idle_terminal_state():
+    return {
+        "phase": "S4",
+        "screen": "idle",
+        "title": "Insert / Swipe Card",
+        "subtitle": "Terminal ready for the next payment",
+        "message": "Waiting for POS request",
+        "footer": "Ready for a new payment",
+        "payment_mode": None,
+        "amount": None,
+        "reference": None,
+        "countdown_seconds": None,
+        "countdown_deadline": None,
+        "active_transaction_id": None,
+        "manual_action_required": False,
+        "available_actions": [],
+        "result": None,
+        "updated_at": utc_timestamp(),
+    }
+
+
+terminal_state = build_idle_terminal_state()
+
+
+def set_terminal_state(**kwargs):
+    terminal_state.update(kwargs)
+    terminal_state["updated_at"] = utc_timestamp()
+
+
+def get_terminal_state_snapshot():
+    snapshot = dict(terminal_state)
+    deadline = snapshot.get("countdown_deadline")
+    if deadline:
+        snapshot["countdown_seconds"] = max(0, int(deadline - time.time()))
+    return snapshot
+
+
+def schedule_terminal_reset():
+    def worker():
+        time.sleep(1.2)
+        with lock:
+            set_terminal_state(
+                phase="S11",
+                screen="printing",
+                title="Printing Receipt",
+                subtitle="Printing merchant and customer copy",
+                message="Receipt printed successfully",
+                footer="Returning result to POS",
+            )
+
+        time.sleep(1.0)
+        with lock:
+            set_terminal_state(
+                phase="S12",
+                screen="returning_to_pos",
+                title="Returning To POS",
+                subtitle="Sending final response back to ERPNext",
+                message="POS response sent",
+                footer="Resetting terminal",
+            )
+
+        time.sleep(1.0)
+        with lock:
+            terminal_state.clear()
+            terminal_state.update(build_idle_terminal_state())
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def get_value(data, *keys, default=None):
+    for key in keys:
+        value = data.get(key)
+        if value not in (None, ""):
+            return value
+    return default
+
+
+def get_request_payment_mode(request_data):
+    payment_mode = get_value(request_data, "PaymentMode")
+    if payment_mode:
+        return str(payment_mode).upper()
+
+    allowed_mode = str(get_value(request_data, "AllowedPaymentMode", default="1")).upper()
+    if "UPI" in allowed_mode:
+        return "UPI"
+    if allowed_mode in {"10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "23", "24", "25", "26", "29", "30", "31", "52"}:
+        return "UPI"
+    return "CARD"
+
+
+def get_request_reference(request_data):
+    return str(
+        get_value(
+            request_data,
+            "MerchantReferenceNumber",
+            "TransactionNumber",
+            "invoicenumber",
+            "InvoiceNumber",
+            default="TEST001",
+        )
+    )
+
+
+def get_amount_label(amount_paise):
+    return f"₹{(int(amount_paise or 0) / 100):.2f}"
+
+
+def build_plural_status_response(request_data, outcome, ptrn):
+    """Build a status response for Plural API payments (similar to cloud status response)."""
+    from response_builder import ResponseBuilder
+    response_builder = ResponseBuilder()
+
+    if outcome == "success":
+        response_code = 0
+        response_message = "TXN APPROVED"
+    elif outcome == "declined":
+        # Use the same decline details logic as the existing response builder
+        _, decline_message = response_builder._get_decline_details(request_data)
+        response_code = 1
+        response_message = decline_message
+    else:
+        response_code = 1
+        response_message = "NO RESPONSE FROM TERMINAL"
+
+    return {
+        "ResponseCode": response_code,
+        "ResponseMessage": response_message,
+        "PlutusTransactionReferenceID": ptrn,
+        "TransactionData": response_builder._build_cloud_transaction_data(request_data, outcome, ptrn),
+    }
+
+
+def set_terminal_result_state(response_data, amount, reference, payment_mode):
+    if response_data.get("Status") == "APPROVED" or (
+        response_data.get("ResponseCode") == 0 and "APPROVED" in str(response_data.get("ResponseMessage", "")).upper()
+    ):
+        title = "Approved"
+        subtitle = "Payment completed successfully"
+        phase = "S10a"
+    elif response_data.get("Status") == "DECLINED" or "DECLIN" in str(response_data.get("ResponseMessage", "")).upper():
+        title = "Declined"
+        subtitle = response_data.get("Message") or response_data.get("ResponseMessage") or "Transaction declined"
+        phase = "S10b"
+    else:
+        title = "Timed Out"
+        subtitle = response_data.get("Message") or response_data.get("ResponseMessage") or "No response from bank"
+        phase = "S10c"
+
+    set_terminal_state(
+        phase=phase,
+        screen="result",
+        title=title,
+        subtitle=subtitle,
+        message=response_data.get("Message") or response_data.get("ResponseMessage") or response_data.get("Status"),
+        footer="Showing final machine result",
+        payment_mode=payment_mode,
+        amount=amount,
+        reference=reference,
+        active_transaction_id=None,
+        manual_action_required=False,
+        available_actions=[],
+        result=response_data,
+        countdown_deadline=None,
+        countdown_seconds=None,
+    )
+
+
+def build_plural_status_response(request_data, outcome, ptrn):
+    """Build a status response for Plural API payments (similar to cloud status response)."""
+    from response_builder import ResponseBuilder
+    response_builder = ResponseBuilder()
+
+    if outcome == "success":
+        response_code = 0
+        response_message = "TXN APPROVED"
+    elif outcome == "declined":
+        # Use the same decline details logic as the existing response builder
+        _, decline_message = response_builder._get_decline_details(request_data)
+        response_code = 1
+        response_message = decline_message
+    else:
+        response_code = 1
+        response_message = "NO RESPONSE FROM TERMINAL"
+
+    return {
+        "ResponseCode": response_code,
+        "ResponseMessage": response_message,
+        "PlutusTransactionReferenceID": ptrn,
+        "TransactionData": response_builder._build_cloud_transaction_data(request_data, outcome, ptrn),
+    }
+
+
+def normalize_payload(payload):
+    if not isinstance(payload, dict):
+        return None
+
+    if isinstance(payload.get("Request"), dict):
+        payload = payload["Request"]
+
+    normalized = payload.copy()
+    aliases = {
+        "StoreId": "StoreID",
+        "ClientId": "ClientID",
+        "Clientid": "ClientID",
+    }
+    for source_key, target_key in aliases.items():
+        if source_key in normalized and target_key not in normalized:
+            normalized[target_key] = normalized[source_key]
+    return normalized
+
+
+def sanitize_request(request_data):
+    sanitized = request_data.copy()
+
+    if "CardNumber" in sanitized:
+        card_number = str(sanitized["CardNumber"])
+        if len(card_number) > 4:
+            sanitized["CardNumber"] = "*" * (len(card_number) - 4) + card_number[-4:]
+
+    if "SecurityToken" in sanitized and sanitized["SecurityToken"]:
+        token = str(sanitized["SecurityToken"])
+        if len(token) > 8:
+            sanitized["SecurityToken"] = token[:4] + "*" * (len(token) - 8) + token[-4:]
+        else:
+            sanitized["SecurityToken"] = "****"
+
+    return sanitized
+
+
+def get_processing_delay(outcome):
+    if outcome == "success":
+        return config.SUCCESS_DELAY_MIN
+    if outcome == "declined":
+        return config.DECLINE_DELAY_MIN
+    return config.TIMEOUT_DELAY
+
+
+def append_transaction_log(kind, request_data, response_data, processing_time, ptrn=None):
+    global total_transactions, success_count, declined_count, timeout_count
+
+    entry = {
+        "timestamp": utc_timestamp(),
+        "kind": kind,
+        "request": request_data,
+        "response": response_data,
+        "processing_time": processing_time,
+    }
+    if ptrn is not None:
+        entry["PlutusTransactionReferenceID"] = ptrn
+
+    transaction_log.append(entry)
+    if len(transaction_log) > config.MAX_TRANSACTION_LOG:
+        transaction_log.pop(0)
+
+    if kind in {"legacy_payment", "cloud_status_final"}:
+        total_transactions += 1
+        outcome_message = str(response_data.get("ResponseMessage") or response_data.get("Status") or "").upper()
+        if response_data.get("Status") == "APPROVED" or "APPROVED" in outcome_message:
+            success_count += 1
+        elif response_data.get("Status") == "TIMEOUT" or "TIMEOUT" in outcome_message or "NO RESPONSE" in outcome_message:
+            timeout_count += 1
+        else:
+            declined_count += 1
+
+
+def find_cloud_transaction(request_data):
+    ptrn = get_value(request_data, "PlutusTransactionReferenceID")
+    if ptrn is not None:
+        return cloud_transactions.get(str(ptrn))
+
+    transaction_number = str(get_value(request_data, "TransactionNumber", default=""))
+    if transaction_number:
+        for transaction in cloud_transactions.values():
+            if transaction["transaction_number"] == transaction_number:
+                return transaction
+
+    return None
+
+
+def get_cloud_state(transaction):
+    if transaction["state"] == "cancelled":
+        return "cancelled"
+    if transaction.get("manual_action_required") and not transaction.get("manual_resolution"):
+        return "pending"
+    if time.time() < transaction["ready_at"]:
+        return "pending"
+    return "completed"
+
+
+def create_cloud_transaction(request_data):
+    manual_action_required = config.OUTCOME_MODE == "manual"
+    outcome = None if manual_action_required else outcome_engine.decide(request_data)
+    ptrn = next(ptrn_counter)
+    ready_at = time.time() + get_processing_delay(outcome) if outcome else float("inf")
+    transaction_number = str(
+        get_value(
+            request_data,
+            "TransactionNumber",
+            "MerchantReferenceNumber",
+            "invoicenumber",
+            default=str(ptrn),
+        )
+    )
+
+    transaction = {
+        "ptrn": ptrn,
+        "request": request_data,
+        "transaction_number": transaction_number,
+        "outcome": outcome,
+        "manual_action_required": manual_action_required,
+        "manual_resolution": None,
+        "created_at": time.time(),
+        "ready_at": ready_at,
+        "state": "open",
+        "status_response": response_builder.build_cloud_status_response(request_data, outcome, ptrn) if outcome else None,
+    }
+    cloud_transactions[str(ptrn)] = transaction
+    return transaction
+
+
+def set_terminal_cloud_upload_state(request_data, transaction):
+    amount = get_value(request_data, "Amount", default=0)
+    amount_label = get_amount_label(amount)
+    reference = transaction["transaction_number"]
+    payment_mode = get_request_payment_mode(request_data)
+    manual_action_required = transaction.get("manual_action_required", False)
+    available_actions = ["success", "declined", "timeout"] if manual_action_required else []
+
+    set_terminal_state(
+        phase="S5",
+        screen="amount_received",
+        title="Amount Received",
+        subtitle="Payment request received from ERPNext",
+        message=f"{amount_label} for {reference}",
+        footer="Preparing payment method",
+        payment_mode=payment_mode,
+        amount=amount,
+        reference=reference,
+        active_transaction_id=transaction["ptrn"],
+        manual_action_required=manual_action_required,
+        available_actions=available_actions,
+        result=None,
+        countdown_seconds=None,
+        countdown_deadline=None,
+    )
+
+    set_terminal_state(
+        phase="S6",
+        screen="method_selected",
+        title="Payment Method Selected",
+        subtitle=f"POS selected {payment_mode}",
+        message="No manual selection needed on simulator",
+        footer="Opening customer payment screen",
+        payment_mode=payment_mode,
+        amount=amount,
+        reference=reference,
+        active_transaction_id=transaction["ptrn"],
+        manual_action_required=manual_action_required,
+        available_actions=available_actions,
+    )
+
+    if payment_mode == "UPI":
+        set_terminal_state(
+            phase="S7",
+            screen="upi_qr",
+            title="Scan QR To Pay",
+            subtitle=f"{amount_label} - scan with any UPI app",
+            message=str(
+                get_value(
+                    request_data,
+                    "UPIVpa",
+                    default="Customer scans this QR. Choose the result from the simulator when payment completes.",
+                )
+            ),
+            footer="Showing QR on terminal",
+            payment_mode=payment_mode,
+            amount=amount,
+            reference=reference,
+            active_transaction_id=transaction["ptrn"],
+            manual_action_required=manual_action_required,
+            available_actions=available_actions,
+            countdown_seconds=90,
+            countdown_deadline=time.time() + 90,
+        )
+    else:
+        set_terminal_state(
+            phase="S7",
+            screen="insert_card",
+            title="Insert / Swipe / Tap Card",
+            subtitle=f"{amount_label} payment in progress",
+            message="Waiting for customer card interaction",
+            footer="Card presented to terminal",
+            payment_mode=payment_mode,
+            amount=amount,
+            reference=reference,
+            active_transaction_id=transaction["ptrn"],
+            manual_action_required=manual_action_required,
+            available_actions=available_actions,
+        )
+
+
+def set_terminal_cloud_progress_state(transaction, state):
+    request_data = transaction["request"]
+    amount = get_value(request_data, "Amount", default=0)
+    reference = transaction["transaction_number"]
+    payment_mode = get_request_payment_mode(request_data)
+    manual_action_required = transaction.get("manual_action_required", False)
+    available_actions = ["success", "declined", "timeout"] if manual_action_required else []
+    auto_cancel_minutes = int(get_value(request_data, "AutoCancelDurationInMinutes", default=3) or 3)
+
+    if state == "pending":
+        if manual_action_required and not transaction.get("manual_resolution"):
+            remaining = max(0, int((transaction["created_at"] + (auto_cancel_minutes * 60)) - time.time()))
+            if payment_mode == "UPI":
+                set_terminal_state(
+                    phase="S8",
+                    screen="upi_waiting",
+                    title="Scan QR To Pay",
+                    subtitle="QR stays visible while customer completes payment",
+                    message="Use the simulator action buttons when the customer completes payment",
+                    footer="Waiting for manual simulator action",
+                    payment_mode=payment_mode,
+                    amount=amount,
+                    reference=reference,
+                    active_transaction_id=transaction["ptrn"],
+                    manual_action_required=True,
+                    available_actions=available_actions,
+                    countdown_seconds=remaining,
+                    countdown_deadline=time.time() + remaining if remaining > 0 else None,
+                )
+            else:
+                set_terminal_state(
+                    phase="S8",
+                    screen="pin_entry",
+                    title="Customer Card Payment",
+                    subtitle="Card flow is in progress",
+                    message="Use the simulator action buttons to approve, decline, or timeout this payment",
+                    footer="Waiting for manual simulator action",
+                    payment_mode=payment_mode,
+                    amount=amount,
+                    reference=reference,
+                    active_transaction_id=transaction["ptrn"],
+                    manual_action_required=True,
+                    available_actions=available_actions,
+                    countdown_seconds=remaining,
+                    countdown_deadline=time.time() + remaining if remaining > 0 else None,
+                )
+            return
+
+        if payment_mode == "UPI":
+            remaining = max(0, int(transaction["ready_at"] - time.time()))
+            if remaining > 1:
+                set_terminal_state(
+                    phase="S8",
+                    screen="upi_waiting",
+                    title="Scan QR To Pay",
+                    subtitle="QR stays visible until success, decline, or timeout",
+                    message="Waiting for customer UPI payment",
+                    footer="Waiting for customer action",
+                    payment_mode=payment_mode,
+                    amount=amount,
+                    reference=reference,
+                    active_transaction_id=transaction["ptrn"],
+                    manual_action_required=False,
+                    available_actions=[],
+                    countdown_seconds=remaining,
+                    countdown_deadline=time.time() + remaining,
+                )
+            else:
+                set_terminal_state(
+                    phase="S9",
+                    screen="upi_verifying",
+                    title="Verifying UPI Payment",
+                    subtitle="Checking with NPCI",
+                    message="Please wait while the terminal verifies the transaction",
+                    footer="Verifying payment",
+                    payment_mode=payment_mode,
+                    amount=amount,
+                    reference=reference,
+                    active_transaction_id=transaction["ptrn"],
+                    manual_action_required=False,
+                    available_actions=[],
+                    countdown_deadline=None,
+                    countdown_seconds=None,
+                )
+        else:
+            remaining = max(0, int(transaction["ready_at"] - time.time()))
+            if remaining > 1:
+                set_terminal_state(
+                    phase="S8",
+                    screen="pin_entry",
+                    title="Processing Secure PIN",
+                    subtitle="PIN entry happens on physical device",
+                    message="Simulator skips keypad entry and continues",
+                    footer="Continuing secure flow",
+                    payment_mode=payment_mode,
+                    amount=amount,
+                    reference=reference,
+                    active_transaction_id=transaction["ptrn"],
+                    manual_action_required=False,
+                    available_actions=[],
+                )
+            else:
+                set_terminal_state(
+                    phase="S9",
+                    screen="card_processing",
+                    title="Contacting Bank",
+                    subtitle="Please wait while the bank responds",
+                    message="Do not remove card",
+                    footer="Processing payment",
+                    payment_mode=payment_mode,
+                    amount=amount,
+                    reference=reference,
+                    active_transaction_id=transaction["ptrn"],
+                    manual_action_required=False,
+                    available_actions=[],
+                )
+
+
+def resolve_cloud_transaction(ptrn, outcome):
+    transaction = cloud_transactions.get(str(ptrn))
+    if not transaction:
+        return None, "Transaction not found"
+    if transaction["state"] == "cancelled":
+        return None, "Transaction is already cancelled"
+    if get_cloud_state(transaction) == "completed":
+        return None, "Transaction is already completed"
+
+    transaction["manual_action_required"] = False
+    transaction["manual_resolution"] = outcome
+    transaction["outcome"] = outcome
+    transaction["ready_at"] = time.time() + 0.8
+    transaction["status_response"] = response_builder.build_cloud_status_response(
+        transaction["request"],
+        outcome,
+        transaction["ptrn"],
+    )
+
+    payment_mode = get_request_payment_mode(transaction["request"])
+    amount = get_value(transaction["request"], "Amount", default=0)
+    reference = transaction["transaction_number"]
+
+    if outcome == "timeout":
+        title = "Simulating No Response"
+        subtitle = "ERP will keep polling until its timeout or cancel logic runs"
+        message = "Timeout selected on simulator"
+    elif outcome == "declined":
+        title = "Finalising Decline"
+        subtitle = "Declined result selected on simulator"
+        message = "Declined result will be returned on the next status poll"
+    else:
+        title = "Finalising Approval"
+        subtitle = "Approved result selected on simulator"
+        message = "Approved result will be returned on the next status poll"
+
+    set_terminal_state(
+        phase="S9",
+        screen="upi_verifying" if payment_mode == "UPI" else "card_processing",
+        title=title,
+        subtitle=subtitle,
+        message=message,
+        footer="Waiting for ERP status poll",
+        payment_mode=payment_mode,
+        amount=amount,
+        reference=reference,
+        active_transaction_id=transaction["ptrn"],
+        manual_action_required=False,
+        available_actions=[],
+        countdown_deadline=None,
+        countdown_seconds=None,
+    )
+    return transaction, None
+
+
+def legacy_required_fields_missing(request_data):
+    required_fields = [
+        "Amount",
+        "MerchantID",
+        "TerminalID",
+        "TransactionType",
+        "PaymentMode",
+        "MerchantReferenceNumber",
+    ]
+    return [field for field in required_fields if field not in request_data]
+
+
+def cloud_required_fields_missing(request_data):
+    required_fields = ["MerchantID", "SecurityToken", "Amount"]
+    return [field for field in required_fields if get_value(request_data, field) in (None, "")]
+
+
+def validate_supported_payment_mode(payment_mode):
+    normalized_mode = str(payment_mode or "").upper()
+    if normalized_mode in {"CARD", "UPI"}:
+        return None
+
+    if normalized_mode == "CASH":
+        return "CASH payments should stay inside ERPNext and must not be sent to the Pinelabs simulator."
+
+    return f"Unsupported PaymentMode '{payment_mode}'. Use CARD or UPI only."
+
+
+@app.route("/api/payment", methods=["POST"])
+def process_payment():
+    start_time = time.time()
+    request_data = normalize_payload(request.get_json())
+
+    if not request_data:
+        return jsonify({"error": "Invalid JSON"}), 400
+
+    missing_fields = legacy_required_fields_missing(request_data)
+    if missing_fields:
+        return jsonify({"error": f"Missing required fields: {missing_fields}"}), 400
+
+    payment_mode_error = validate_supported_payment_mode(request_data.get("PaymentMode"))
+    if payment_mode_error:
+        return jsonify({"error": payment_mode_error}), 400
+
+    with lock:
+        app.logger.info(f"Incoming legacy payment request: {sanitize_request(request_data)}")
+
+    outcome = outcome_engine.decide(request_data)
+
+    amount = request_data.get("Amount")
+    amount_label = get_amount_label(amount)
+    reference = get_request_reference(request_data)
+    payment_mode = get_request_payment_mode(request_data)
+    total_delay = get_processing_delay(outcome)
+
+    with lock:
+        set_terminal_state(
+            phase="S5",
+            screen="amount_received",
+            title="Amount Received",
+            subtitle="Payment request received from ERPNext",
+            message=f"{amount_label} for {reference}",
+            footer="Preparing payment method",
+            payment_mode=payment_mode,
+            amount=amount,
+            reference=reference,
+            result=None,
+            countdown_seconds=None,
+            countdown_deadline=None,
+        )
+
+    time.sleep(0.45)
+
+    with lock:
+        set_terminal_state(
+            phase="S6",
+            screen="method_selected",
+            title="Payment Method Selected",
+            subtitle=f"POS selected {payment_mode}",
+            message="No manual selection needed on simulator",
+            footer="Opening customer payment screen",
+            payment_mode=payment_mode,
+            amount=amount,
+            reference=reference,
+        )
+
+    if payment_mode == "UPI":
+        phase_delay = max(total_delay - 1.5, 0.6)
+        with lock:
+            set_terminal_state(
+                phase="S7",
+                screen="upi_qr",
+                title="Scan QR To Pay",
+                subtitle=f"{amount_label} - scan with any UPI app",
+                message=request_data.get("UPIVpa") or "Customer can pay with any supported UPI app",
+                footer="Showing QR on terminal",
+                countdown_seconds=90,
+                countdown_deadline=time.time() + 90,
+            )
+        time.sleep(0.75)
+        with lock:
+            set_terminal_state(
+                phase="S8",
+                screen="upi_waiting",
+                title="Waiting For Customer Payment",
+                subtitle="Awaiting UPI confirmation",
+                message="Payment window open for 90 seconds",
+                footer="Waiting for customer action",
+            )
+        time.sleep(0.75)
+        with lock:
+            set_terminal_state(
+                phase="S9",
+                screen="upi_verifying",
+                title="Verifying UPI Payment",
+                subtitle="Checking with NPCI",
+                message="Please wait while the terminal verifies the transaction",
+                footer="Verifying payment",
+                countdown_deadline=None,
+            )
+        time.sleep(phase_delay)
+    else:
+        phase_delay = max(total_delay - 1.5, 0.6)
+        with lock:
+            set_terminal_state(
+                phase="S7",
+                screen="insert_card",
+                title="Insert / Swipe / Tap Card",
+                subtitle=f"{amount_label} payment in progress",
+                message="Waiting for customer card interaction",
+                footer="Card presented to terminal",
+            )
+        time.sleep(0.75)
+        with lock:
+            set_terminal_state(
+                phase="S8",
+                screen="pin_entry",
+                title="Processing Secure PIN",
+                subtitle="PIN entry happens on physical device",
+                message="Simulator skips keypad entry and continues",
+                footer="Continuing secure flow",
+            )
+        time.sleep(0.75)
+        with lock:
+            set_terminal_state(
+                phase="S9",
+                screen="card_processing",
+                title="Contacting Bank",
+                subtitle="Please wait while the bank responds",
+                message="Do not remove card",
+                footer="Processing payment",
+            )
+        time.sleep(phase_delay)
+
+    response_data = response_builder.build(request_data, outcome)
+    processing_time = time.time() - start_time
+
+    with lock:
+        set_terminal_result_state(response_data, amount, reference, payment_mode)
+        app.logger.info(f"Outgoing legacy payment response: {response_data}")
+        append_transaction_log("legacy_payment", sanitize_request(request_data), response_data, processing_time)
+
+    schedule_terminal_reset()
+    return jsonify(response_data)
+
+
+@app.route("/api/status", methods=["GET"])
+def get_status():
+    with lock:
+        pending_cloud = sum(1 for transaction in cloud_transactions.values() if get_cloud_state(transaction) == "pending")
+        cancelled_cloud = sum(1 for transaction in cloud_transactions.values() if get_cloud_state(transaction) == "cancelled")
+        completed_cloud = sum(1 for transaction in cloud_transactions.values() if get_cloud_state(transaction) == "completed")
+        status = {
+            "simulator": "running",
+            "port": config.PORT,
+            "outcome_mode": config.OUTCOME_MODE,
+            "manual_outcome": config.MANUAL_OUTCOME,
+            "random_weights": config.RANDOM_WEIGHTS,
+            "transaction_count": total_transactions,
+            "success_count": success_count,
+            "declined_count": declined_count,
+            "timeout_count": timeout_count,
+            "max_transaction_log": config.MAX_TRANSACTION_LOG,
+            "current_log_size": len(transaction_log),
+            "cloud_transaction_count": len(cloud_transactions),
+            "cloud_pending_count": pending_cloud,
+            "cloud_completed_count": completed_cloud,
+            "cloud_cancelled_count": cancelled_cloud,
+            "cloud_endpoints": {
+                "upload": "/API/CloudBasedIntegration/V1/UploadBilledTransaction",
+                "status": "/API/CloudBasedIntegration/V1/GetCloudBasedTxnStatus",
+                "cancel": "/API/CloudBasedIntegration/V1/CancelTransaction",
+            },
+            "terminal_state": get_terminal_state_snapshot(),
+        }
+    return jsonify(status)
+
+
+@app.route("/api/ui-state", methods=["GET"])
+def get_ui_state():
+    with lock:
+        return jsonify(get_terminal_state_snapshot())
+
+
+@app.route("/api/config", methods=["POST"])
+def update_config():
+    data = request.get_json()
+    if not data:
+        return jsonify({"error": "Invalid JSON"}), 400
+
+    with lock:
+        if "outcome_mode" in data:
+            if data["outcome_mode"] in ["manual", "card_rules", "random"]:
+                config.OUTCOME_MODE = data["outcome_mode"]
+            else:
+                return jsonify({"error": "Invalid outcome_mode"}), 400
+
+        if "manual_outcome" in data:
+            if data["manual_outcome"] in ["success", "declined", "timeout"]:
+                config.MANUAL_OUTCOME = data["manual_outcome"]
+            else:
+                return jsonify({"error": "Invalid manual_outcome"}), 400
+
+        if "random_weights" in data:
+            weights = data["random_weights"]
+            expected_keys = {"success", "declined", "timeout"}
+            if not isinstance(weights, dict):
+                return jsonify({"error": "Random weights must be a dictionary"}), 400
+            if set(weights.keys()) != expected_keys:
+                return jsonify({"error": f"Random weights must have keys: {expected_keys}"}), 400
+            if abs(sum(weights.values()) - 1.0) >= 0.001:
+                return jsonify({"error": "Random weights must sum to 1.0"}), 400
+            config.RANDOM_WEIGHTS = weights
+
+        app.logger.info(
+            "Config updated: outcome_mode=%s, manual_outcome=%s, random_weights=%s",
+            config.OUTCOME_MODE,
+            config.MANUAL_OUTCOME,
+            config.RANDOM_WEIGHTS,
+        )
+
+    return jsonify({"message": "Config updated successfully"})
+
+
+@app.route("/api/integration-config", methods=["GET"])
+def get_integration_config():
+    return jsonify(
+        {
+            "summary": {
+                "supported_payment_modes": ["CARD", "UPI"],
+                "unsupported_payment_modes": ["CASH"],
+                "notes": [
+                    "Cash payments should remain inside ERPNext and should not call the Pinelabs simulator.",
+                    "Use CARD and UPI only for Pine Labs machine simulation.",
+                ],
+            },
+            "pinelabs_machine_config": {
+                "machine_name": "Local Simulator Machine",
+                "merchant_id": config.MERCHANT_ID,
+                "client_id": config.CLIENT_ID,
+                "security_token": "SIM_TOKEN_DEMO",
+                "store_id": config.STORE_ID,
+                "device_number": config.TERMINAL_ID,
+            },
+            "pinelabs_api_endpoint": {
+                "endpoint_name": "Local Simulator",
+                "base_api_url": f"http://127.0.0.1:{config.PORT}",
+                "upload_transaction_endpoint": "/API/CloudBasedIntegration/V1/UploadBilledTransaction",
+                "get_status_endpoint": "/API/CloudBasedIntegration/V1/GetCloudBasedTxnStatus",
+                "cancel_transaction_endpoint": "/API/CloudBasedIntegration/V1/CancelTransaction",
+                "legacy_payment_endpoint": "/api/payment",
+                "is_active": True,
+            },
+        }
+    )
+
+
+@app.route("/api/transactions", methods=["GET"])
+def get_transactions():
+    with lock:
+        transactions_to_return = list(reversed(transaction_log[-50:]))
+        return jsonify(transactions_to_return)
+
+
+@app.route("/api/transactions/<ptrn>/resolve", methods=["POST"])
+def resolve_transaction(ptrn):
+    data = request.get_json(silent=True) or {}
+    outcome = str(data.get("outcome", "")).strip().lower()
+    if outcome not in {"success", "declined", "timeout"}:
+        return jsonify({"error": "Outcome must be one of: success, declined, timeout"}), 400
+
+    with lock:
+        transaction, error = resolve_cloud_transaction(ptrn, outcome)
+        if error:
+            return jsonify({"error": error}), 400
+
+        request_data = transaction["request"]
+        append_transaction_log(
+            "cloud_manual_resolution",
+            {"PlutusTransactionReferenceID": transaction["ptrn"], "outcome": outcome},
+            {
+                "ResponseCode": 0,
+                "ResponseMessage": f"SIMULATOR {outcome.upper()} SELECTED",
+                "TransactionNumber": transaction["transaction_number"],
+            },
+            0,
+            transaction["ptrn"],
+        )
+
+    return jsonify(
+        {
+            "success": True,
+            "message": f"{outcome.title()} selected for transaction {transaction['transaction_number']}",
+            "PlutusTransactionReferenceID": transaction["ptrn"],
+            "payment_mode": get_request_payment_mode(request_data),
+            "reference": transaction["transaction_number"],
+        }
+    )
+
+
+@app.route("/api/reset", methods=["POST"])
+def reset_simulator():
+    global total_transactions, success_count, declined_count, timeout_count
+
+    with lock:
+        transaction_log.clear()
+        cloud_transactions.clear()
+        total_transactions = 0
+        success_count = 0
+        declined_count = 0
+        timeout_count = 0
+        terminal_state.clear()
+        terminal_state.update(build_idle_terminal_state())
+        app.logger.info("Simulator reset")
+
+    return jsonify({"message": "Simulator reset successfully"})
+
+
+# ==================== PLURAL API ENDPOINTS ====================
+
+@app.route("/api/pay/v1/orders/<order_id>/payments", methods=["POST"])
+def create_plural_payment(order_id):
+    """Create a new Plural API payment (order-specific)."""
+    start_time = time.time()
+    request_data = normalize_payload(request.get_json())
+
+    if not request_data:
+        return jsonify({"error": "Invalid JSON"}), 400
+
+    # Required fields for Plural API
+    required_fields = ["payment_method", "payment_amount"]
+    missing = [f for f in required_fields if f not in request_data]
+    if missing:
+        return jsonify({"error": f"Missing required fields: {missing}"}), 400
+
+    # Reject CASH payments
+    payment_method = request_data.get("payment_method", "").upper()
+    if payment_method == "CASH":
+        return jsonify({
+            "error": "CASH payments are not supported by Pine Labs. Handle cash inside ERPNext only."
+        }), 400
+
+    with lock:
+        app.logger.info(f"Incoming plural payment request for order {order_id}: {sanitize_request(request_data)}")
+
+        # Create transaction record
+        transaction_number = str(
+            get_value(
+                request_data,
+                "merchant_payment_reference",
+                "merchantReferenceNumber",
+                "referenceNumber",
+                default=order_id,
+            )
+        )
+        txn = Transaction(
+            ptrn=next(ptrn_counter),
+            request=request_data,
+            transaction_number=transaction_number,
+            plural_payment_method=payment_method,
+        )
+        cloud_transactions[str(txn.ptrn)] = txn
+
+        # Determine if manual resolution is required
+        manual_action_required = config.OUTCOME_MODE == "manual"
+        txn.manual_action_required = manual_action_required
+
+        # Decide outcome if not manual mode
+        if not manual_action_required:
+            outcome = resolve_plural_payment(request_data)
+            txn.outcome = outcome
+            if outcome:
+                txn.ready_at = time.time() + get_processing_delay(outcome)
+                txn.status_response = build_plural_status_response(request_data, outcome, txn.ptrn)
+            else:
+                txn.ready_at = float("inf")  # pending indefinitely
+        else:
+            txn.ready_at = float("inf")  # pending until resolved via UI
+
+        # Set terminal state for UI feedback
+        amount = request_data.get("payment_amount", {}).get("value", 0)
+        amount_label = f"₹{int(amount) / 100:.2f}"
+        reference = txn.transaction_number
+
+        set_terminal_state(
+            phase="S5",
+            screen="amount_received",
+            title="Amount Received",
+            subtitle="Payment request received from ERPNext",
+            message=f"{amount_label} for {reference}",
+            footer="Preparing payment method",
+            payment_mode=payment_method,
+            amount=amount,
+            reference=reference,
+            active_transaction_id=txn.ptrn,
+            manual_action_required=manual_action_required,
+            available_actions=["success", "declined", "timeout"] if manual_action_required else [],
+            result=None,
+            countdown_seconds=None,
+            countdown_deadline=None,
+        )
+
+        # Generate redirect URL for methods that require customer interaction
+        redirect_url = None
+        if payment_method in ("NETBANKING", "WALLET", "CARD", "CARDLESS_EMI", "BNPL"):
+            redirect_url = urljoin(request.url_root, f"sim/redirect/{order_id}?method={payment_method}")
+            txn.redirect_url = redirect_url
+
+        # If outcome is decided immediately (not manual and not pending), send webhook
+        if not manual_action_required and txn.outcome:
+            dispatch_webhook(txn, txn.outcome)
+
+        processing_time = time.time() - start_time
+        append_transaction_log(
+            "plural_payment_create",
+            sanitize_request(request_data),
+            {
+                "order_id": order_id,
+                "payment_method": payment_method,
+                "amount": amount,
+                "redirect_url": redirect_url,
+                "status": "PENDING" if manual_action_required or txn.outcome is None else txn.outcome.upper(),
+            },
+            processing_time,
+            txn.ptrn,
+        )
+
+        # Build response
+        response = {
+            "order_id": order_id,
+            "payment_id": str(txn.ptrn),
+            "amount": request_data.get("payment_amount"),
+            "status": "PENDING" if manual_action_required or txn.outcome is None else txn.outcome.upper(),
+            "redirect_url": redirect_url,
+            "created_at": txn.created_at,
+        }
+
+        # Add method-specific fields
+        if payment_method == "PAYMENT_LINK":
+            response["payment_link_url"] = redirect_url  # for links, redirect_url is the link itself
+            response["payment_link_id"] = str(txn.ptrn)
+            response["expiry"] = request_data.get("expiry_in_minutes", 1440) * 60  # seconds from now
+            response["status"] = "ACTIVE"
+
+        return jsonify(response)
+
+
+@app.route("/api/pay/v1/orders/<order_id>/payments/<payment_id>", methods=["GET"])
+def get_plural_payment_status(order_id, payment_id):
+    """Get the status of a Plural API payment."""
+    with lock:
+        transaction = cloud_transactions.get(str(payment_id))
+        if not transaction:
+            return jsonify({"error": "Payment not found"}), 404
+
+        # Verify order_id matches (optional but good practice)
+        if transaction.transaction_number != order_id and transaction.request.get("merchant_payment_reference") != order_id:
+            # Not strictly required but could be validated
+            pass
+
+        # Determine current status
+        if transaction.manual_action_required and not transaction.manual_resolution:
+            status = "PENDING"
+        elif transaction.outcome:
+            status = transaction.outcome.upper()
+        else:
+            # Check if ready time has passed
+            if time.time() >= transaction.ready_at:
+                # Auto-resolve based on decided outcome
+                status = transaction.outcome.upper() if transaction.outcome else "PENDING"
+            else:
+                status = "PENDING"
+
+        response = {
+            "order_id": order_id,
+            "payment_id": str(payment_id),
+            "status": status,
+            "amount": transaction.request.get("payment_amount"),
+            "payment_method": transaction.plural_payment_method,
+            "created_at": transaction.created_at,
+        }
+
+        if transaction.redirect_url:
+            response["redirect_url"] = transaction.redirect_url
+
+        if transaction.outcome:
+            response["outcome"] = transaction.outcome
+
+        return jsonify(response)
+
+
+@app.route("/api/pay/v1/emi-plans", methods=["GET"])
+def get_emi_plans():
+    """Get EMI plans for a given card BIN."""
+    from emi_data import EMI_PLANS
+
+    card_bin = request.args.get("card_bin", "")
+    amount_paise = request.args.get("amount", type=int)
+
+    if not card_bin:
+        # If no bin provided, return DEFAULT plans
+        plans = EMI_PLANS.get("DEFAULT", [])
+    else:
+        plans = EMI_PLANS.get(card_bin, EMI_PLANS.get("DEFAULT", []))
+
+    # Compute monthly instalment if amount is provided
+    if amount_paise:
+        for plan in plans:
+            tenure = plan["tenure_months"]
+            annual_rate = plan["interest_rate"] / 100.0
+            # Simple EMI formula: P * r * (1+r)^n / ((1+r)^n - 1)
+            monthly_rate = annual_rate / 12
+            if monthly_rate > 0:
+                emi = amount_paise * monthly_rate * ((1 + monthly_rate) ** tenure) / (((1 + monthly_rate) ** tenure) - 1)
+            else:
+                emi = amount_paise / tenure
+            plan["monthly_installment"] = round(emi)
+            plan["total_amount"] = round(emi * tenure)
+            plan["total_interest"] = plan["total_amount"] - amount_paise
+
+    return jsonify({
+        "card_bin": card_bin or "DEFAULT",
+        "plans": plans
+    })
+
+
+@app.route("/api/pay/v1/payment-methods/netbanking", methods=["GET"])
+def get_netbanking_banks():
+    """Get list of supported net banking banks."""
+    banks = [
+        {"bank_code": "HDFC", "bank_name": "HDFC Bank"},
+        {"bank_code": "ICICI", "bank_name": "ICICI Bank"},
+        {"bank_code": "SBI", "bank_name": "State Bank of India"},
+        {"bank_code": "AXIS", "bank_name": "Axis Bank"},
+        {"bank_code": "KOTAK", "bank_name": "Kotak Mahindra Bank"},
+        {"bank_code": "INDUS", "bank_name": "IndusInd Bank"},
+    ]
+    return jsonify(banks)
+
+
+@app.route("/api/pay/v1/payment-links", methods=["POST"])
+def create_payment_link():
+    """Create a payment link."""
+    start_time = time.time()
+    request_data = normalize_payload(request.get_json())
+
+    if not request_data:
+        return jsonify({"error": "Invalid JSON"}), 400
+
+    required_fields = ["merchant_payment_reference", "amount"]
+    missing = [f for f in required_fields if f not in request_data]
+    if missing:
+        return jsonify({"error": f"Missing required fields: {missing}"}), 400
+
+    with lock:
+        app.logger.info(f"Incoming payment link request: {sanitize_request(request_data)}")
+
+        # Create transaction record (reusing Transaction model)
+        txn = Transaction(
+            ptrn=next(ptrn_counter),
+            request=request_data,
+            transaction_number=request_data.get("merchant_payment_reference", "LINK001"),
+            plural_payment_method="PAYMENT_LINK",
+        )
+        cloud_transactions[str(txn.ptrn)] = txn
+
+        # Payment links are always ACTIVE on creation
+        txn.outcome = "success"  # Treat as successful creation
+        txn.ready_at = time.time()  # Immediately ready
+
+        # Generate payment link URL (simulated)
+        link_id = str(txn.ptrn)
+        payment_link_url = urljoin(request.url_root, f"pay/{link_id}")
+
+        # Set terminal state (optional, for UI)
+        amount = request_data.get("amount", {}).get("value", 0)
+        amount_label = f"₹{int(amount) / 100:.2f}"
+        reference = txn.transaction_number
+
+        set_terminal_state(
+            phase="S5",
+            screen="amount_received",
+            title="Amount Received",
+            subtitle="Payment link created",
+            message=f"{amount_label} for {reference}",
+            footer="Link ready for sharing",
+            payment_mode="PAYMENT_LINK",
+            amount=amount,
+            reference=reference,
+            active_transaction_id=txn.ptrn,
+            manual_action_required=False,
+            available_actions=[],
+            result={"link_id": link_id, "url": payment_link_url},
+            countdown_seconds=None,
+            countdown_deadline=None,
+        )
+
+        processing_time = time.time() - start_time
+        append_transaction_log(
+            "payment_link_create",
+            sanitize_request(request_data),
+            {
+                "link_id": link_id,
+                "amount": amount,
+                "reference": reference,
+                "status": "ACTIVE",
+                "url": payment_link_url,
+            },
+            processing_time,
+            txn.ptrn,
+        )
+
+        response = {
+            "payment_link_url": payment_link_url,
+            "payment_link_id": link_id,
+            "expiry": request_data.get("expiry_in_minutes", 1440) * 60,  # seconds
+            "status": "ACTIVE",
+            "created_at": txn.created_at,
+            "reference": reference,
+            "amount": request_data.get("amount"),
+        }
+
+        return jsonify(response)
+
+
+@app.route("/api/pay/v1/payment-links/<link_id>", methods=["GET"])
+def get_payment_link_status(link_id):
+    """Get the status of a payment link."""
+    with lock:
+        transaction = cloud_transactions.get(str(link_id))
+        if not transaction:
+            return jsonify({"error": "Payment link not found"}), 404
+
+        if transaction.plural_payment_method != "PAYMENT_LINK":
+            return jsonify({"error": "Invalid payment link ID"}), 400
+
+        # Determine status based on whether it's been paid (simplified)
+        # In a real system, this would track payments against the link
+        status = "ACTIVE"  # default
+        if transaction.manual_resolution:
+            status = transaction.manual_resolution.upper()
+        elif transaction.outcome:
+            status = transaction.outcome.upper()
+
+        response = {
+            "payment_link_id": link_id,
+            "status": status,
+            "created_at": transaction.created_at,
+            "reference": transaction.transaction_number,
+            "amount": transaction.request.get("amount"),
+        }
+
+        if status in ("PAID", "SUCCESS"):
+            response["paid_at"] = time.time()
+        elif status in ("EXPIRED", "CANCELLED"):
+            response["expired_at"] = time.time()
+
+        return jsonify(response)
+
+
+@app.route("/api/simulator/trigger-webhook", methods=["POST"])
+def trigger_webhook():
+    """Manually trigger a webhook for testing."""
+    data = request.get_json(silent=True) or {}
+    ptrn = data.get("ptrn") or data.get("PlutusTransactionReferenceID")
+    outcome = data.get("outcome", "").lower()
+
+    if not ptrn:
+        return jsonify({"error": "ptrn (PlutusTransactionReferenceID) is required"}), 400
+
+    if outcome not in ("success", "declined", "timeout"):
+        return jsonify({"error": "outcome must be one of: success, declined, timeout"}), 400
+
+    with lock:
+        transaction = cloud_transactions.get(str(ptrn))
+        if not transaction:
+            return jsonify({"error": "Transaction not found"}), 404
+
+        # Manually set outcome and dispatch webhook
+        transaction.outcome = outcome
+        transaction.manual_action_required = False
+        transaction.manual_resolution = outcome
+        transaction.ready_at = time.time() + 0.8
+
+        dispatch_webhook(transaction, outcome)
+
+        # Update terminal state
+        payment_mode = get_request_payment_mode(transaction["request"])
+        amount = get_value(transaction["request"], "Amount", default=0)
+        reference = transaction["transaction_number"]
+
+        set_terminal_result_state(
+            {"Status": outcome.upper(), "Message": f"WEBHOOK TRIGGERED {outcome.upper()}"},
+            amount,
+            reference,
+            payment_mode,
+        )
+
+        return jsonify({
+            "success": True,
+            "message": f"Webhook triggered for transaction {ptrn} with outcome {outcome}",
+            "ptrn": ptrn,
+            "outcome": outcome,
+        })
+
+
+@app.route("/sim/redirect/<order_id>")
+def redirect_page(order_id):
+    """Simulated redirect page for payment methods that require customer interaction."""
+    # Get payment method from query param
+    payment_method = request.args.get("method", "UNKNOWN").upper()
+    amount = request.args.get("amount", "0")
+    reference = request.args.get("reference", order_id)
+
+    # Simple HTML page with buttons to simulate customer action
+    html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Payment Redirect - {payment_method}</title>
+        <style>
+            body {{ font-family: Arial, sans-serif; margin: 40px; }}
+            .container {{ max-width: 500px; margin: 0 auto; text-align: center; }}
+            .amount {{ font-size: 24px; margin: 20px 0; }}
+            .button {{
+                display: inline-block;
+                padding: 12px 24px;
+                margin: 10px;
+                font-size: 16px;
+                cursor: pointer;
+                border: none;
+                border-radius: 4px;
+                text-decoration: none;
+            }}
+            .approve {{ background-color: #4CAF50; color: white; }}
+            .decline {{ background-color: #f44336; color: white; }}
+            .timeout {{ background-color: #ff9800; color: white; }}
+            .footer {{ margin-top: 30px; font-size: 14px; color: #666; }}
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <h2>Payment Redirect Simulator</h2>
+            <p>Simulating {payment_method} payment page</p>
+            <div class="amount">Amount: ₹{int(amount) / 100:.2f}</div>
+            <div class="amount">Reference: {reference}</div>
+
+            <form method="POST" action="/api/transactions/{order_id}/resolve">
+                <input type="hidden" name="outcome" value="success">
+                <button type="submit" class="button approve">Approve Payment</button>
+            </form>
+
+            <form method="POST" action="/api/transactions/{order_id}/resolve">
+                <input type="hidden" name="outcome" value="declined">
+                <button type="submit" class="button decline">Decline Payment</button>
+            </form>
+
+            <form method="POST" action="/api/transactions/{order_id}/resolve">
+                <input type="hidden" name="outcome" value="timeout">
+                <button type="submit" class="button timeout">Timeout / No Response</button>
+            </form>
+
+            <div class="footer">
+                Click a button to simulate the customer's payment outcome.<br>
+                This will redirect back to the simulator for processing.
+            </div>
+        </div>
+    </body>
+    </html>
+    """
+    return render_template_string(html)
+
+
+# ==================== END PLURAL API ENDPOINTS ====================
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=config.PORT, debug=True, threaded=True)
+
+
+@app.route("/API/CloudBasedIntegration/V1/UploadBilledTransaction", methods=["POST"])
+@app.route("/api/CloudBasedIntegration/V1/UploadBilledTransaction", methods=["POST"])
+def upload_billed_transaction():
+    start_time = time.time()
+    request_data = normalize_payload(request.get_json())
+
+    if not request_data:
+        return jsonify({"ResponseCode": 1, "ResponseMessage": "Invalid JSON"}), 400
+
+    missing_fields = cloud_required_fields_missing(request_data)
+    if missing_fields:
+        return (
+            jsonify(
+                {
+                    "ResponseCode": 1,
+                    "ResponseMessage": f"Missing required fields: {', '.join(missing_fields)}",
+                    "TransactionData": None,
+                }
+            ),
+            400,
+        )
+
+    payment_mode_error = validate_supported_payment_mode(get_request_payment_mode(request_data))
+    if payment_mode_error:
+        return jsonify({"ResponseCode": 1, "ResponseMessage": payment_mode_error, "TransactionData": None}), 400
+
+    with lock:
+        app.logger.info(f"Incoming cloud upload request: {sanitize_request(request_data)}")
+        transaction = create_cloud_transaction(request_data)
+        set_terminal_cloud_upload_state(request_data, transaction)
+        response_data = response_builder.build_cloud_upload_response(request_data, transaction["ptrn"])
+        append_transaction_log(
+            "cloud_upload",
+            sanitize_request(request_data),
+            response_data,
+            time.time() - start_time,
+            transaction["ptrn"],
+        )
+
+    return jsonify(response_data)
+
+
+@app.route("/API/CloudBasedIntegration/V1/GetCloudBasedTxnStatus", methods=["POST"])
+@app.route("/api/CloudBasedIntegration/V1/GetCloudBasedTxnStatus", methods=["POST"])
+def get_cloud_transaction_status():
+    start_time = time.time()
+    request_data = normalize_payload(request.get_json())
+
+    if not request_data:
+        return jsonify({"ResponseCode": 1, "ResponseMessage": "Invalid JSON"}), 400
+
+    with lock:
+        app.logger.info(f"Incoming cloud status request: {sanitize_request(request_data)}")
+        transaction = find_cloud_transaction(request_data)
+
+        if not transaction:
+            ptrn = get_value(request_data, "PlutusTransactionReferenceID")
+            response_data = response_builder.build_cloud_invalid_ptrn_response(ptrn)
+            append_transaction_log(
+                "cloud_status_error",
+                sanitize_request(request_data),
+                response_data,
+                time.time() - start_time,
+                ptrn,
+            )
+            return jsonify(response_data)
+
+        state = get_cloud_state(transaction)
+        if state == "pending":
+            set_terminal_cloud_progress_state(transaction, state)
+            response_data = response_builder.build_cloud_pending_response(transaction["ptrn"])
+            log_kind = "cloud_status_pending"
+        elif state == "cancelled":
+            response_data = response_builder.build_cloud_cancelled_status_response(transaction["request"], transaction["ptrn"])
+            set_terminal_result_state(
+                response_data,
+                get_value(transaction["request"], "Amount", default=0),
+                transaction["transaction_number"],
+                get_request_payment_mode(transaction["request"]),
+            )
+            schedule_terminal_reset()
+            log_kind = "cloud_status_cancelled"
+        else:
+            transaction["state"] = "completed"
+            response_data = transaction["status_response"]
+            set_terminal_result_state(
+                response_data,
+                get_value(transaction["request"], "Amount", default=0),
+                transaction["transaction_number"],
+                get_request_payment_mode(transaction["request"]),
+            )
+            schedule_terminal_reset()
+            log_kind = "cloud_status_final"
+
+        append_transaction_log(
+            log_kind,
+            sanitize_request(request_data),
+            response_data,
+            time.time() - start_time,
+            transaction["ptrn"],
+        )
+
+    return jsonify(response_data)
+
+
+@app.route("/API/CloudBasedIntegration/V1/CancelTransaction", methods=["POST"])
+@app.route("/api/CloudBasedIntegration/V1/CancelTransaction", methods=["POST"])
+def cancel_cloud_transaction():
+    start_time = time.time()
+    request_data = normalize_payload(request.get_json())
+
+    if not request_data:
+        return jsonify({"ResponseCode": 1, "ResponseMessage": "Invalid JSON"}), 400
+
+    with lock:
+        app.logger.info(f"Incoming cloud cancel request: {sanitize_request(request_data)}")
+        transaction = find_cloud_transaction(request_data)
+
+        if not transaction:
+            ptrn = get_value(request_data, "PlutusTransactionReferenceID")
+            response_data = response_builder.build_cloud_invalid_ptrn_response(ptrn)
+            append_transaction_log(
+                "cloud_cancel_error",
+                sanitize_request(request_data),
+                response_data,
+                time.time() - start_time,
+                ptrn,
+            )
+            return jsonify(response_data)
+
+        state = get_cloud_state(transaction)
+        if state == "pending":
+            transaction["state"] = "cancelled"
+            response_data = response_builder.build_cloud_cancel_response(transaction["ptrn"])
+            ui_response = response_builder.build_cloud_cancelled_status_response(transaction["request"], transaction["ptrn"])
+            set_terminal_result_state(
+                ui_response,
+                get_value(transaction["request"], "Amount", default=0),
+                transaction["transaction_number"],
+                get_request_payment_mode(transaction["request"]),
+            )
+            schedule_terminal_reset()
+            log_kind = "cloud_cancel"
+        elif state == "cancelled":
+            response_data = response_builder.build_cloud_cancel_error_response(
+                transaction["ptrn"],
+                "TXN ALREADY CANCELLED",
+            )
+            log_kind = "cloud_cancel_error"
+        else:
+            response_data = response_builder.build_cloud_cancel_error_response(
+                transaction["ptrn"],
+                "TXN ALREADY PROCESSED",
+            )
+            log_kind = "cloud_cancel_error"
+
+        append_transaction_log(
+            log_kind,
+            sanitize_request(request_data),
+            response_data,
+            time.time() - start_time,
+            transaction["ptrn"],
+        )
+
+    return jsonify(response_data)
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=config.PORT, debug=True, threaded=True)

@@ -1,0 +1,263 @@
+# Phase 1 — Pine Labs Integration Rewrite
+
+> Supersedes the prior "Direct Net Banking + Pay-by-Link API Hygiene" plan that
+> previously lived in this file. The Direct NB capability is preserved as one
+> option inside the unified payment-link flow; everything else from that plan is
+> rolled into the broader rewrite below.
+>
+> A duplicate of this plan also lives in the repo at `PHASE_1_PLAN.md` for the
+> user's reference.
+
+## Context
+
+`pinelabs_fin` has accreted three parallel transaction-tracking tables
+(`Pinelabs Transaction Log`, `Pinelabs Payment Link Log`, `Pinelabs Netbanking
+Log`), payment-method config duplicated between Settings and Mode of Payment,
+and custom fields bolted onto Sales Invoice. The user wants a clean-slate
+rewrite that:
+
+1. Stores **all** payment attempts (terminal + Plural + direct NB) in a single
+   polymorphic `Pine Labs Transaction` doctype keyed by Dynamic Link to the
+   source document.
+2. Holds **zero custom fields on `Sales Invoice`** (or any other ERPNext core
+   doctype) — marketplace-clean.
+3. Promotes `Mode of Payment` to the source of truth for which methods are
+   PineLabs-enabled and how they route (Terminal / Plural / Both).
+4. Reduces the surface to **two buttons** on payable docs: *Pay on Machine* and
+   *Send Payment Link*. Direct NB lives as one option inside the link button.
+5. Strictly creates `Payment Entry` only on terminal-success or Plural-webhook
+   `PROCESSED` — never on click, never on link generation. Idempotent under
+   webhook retries.
+
+Greenfield: **no backward compatibility** with the existing data model. Dev
+environment only; old data is acceptable to lose.
+
+---
+
+## Sign-off needed before any code is touched
+
+These are the open questions blocking Step 1.
+
+### 1. Kill list
+
+| Item | Action | Notes |
+|---|---|---|
+| `Pinelabs Transaction Log` doctype | DELETE | Replaced by `Pine Labs Transaction`. |
+| `Pinelabs Payment Link Log` doctype | DELETE | Same. |
+| `Pinelabs Netbanking Log` doctype | DELETE | Created in the prior NB pass; superseded. |
+| `Pinelabs Payment Mode` child doctype | DELETE | Mode of Payment is the new source. |
+| `Pinelabs Bank` doctype | KEEP | Used by Quick Net Banking. |
+| `pinelabs_fin/patches/add_payment_link_fields.py` | DELETE | Adds Sales Invoice custom fields — banned. |
+| `pinelabs_fin/patches/setup_pinelabs_payment_modes.py` | REPLACE | New patch seeds Mode of Payment with the 4 PineLabs modes. |
+| `pinelabs_fin/patches/seed_pinelabs_banks.py` | KEEP | Still needed for Quick NB. |
+| `pinelabs_fin/patches/dedupe_payment_link_logs.py` | DELETE | Pre-empts a unique index on a doctype that's going away. |
+| `pinelabs_fin/api/payment_link.py` | DELETE | Logic moves into new modules. |
+| `pinelabs_fin/api/netbanking.py` | DELETE → MERGE | Direct NB merges into the unified webhook + plural service. |
+| `pinelabs_fin/api/services.py` | KEEP, REWRITE | Trim to new shape. |
+| `pinelabs_fin/api/pinelabs_client.py` | KEEP, MOSTLY UNCHANGED | Recent helpers (`_plural_headers`, `_plural_request_timestamp`, `create_netbanking_payment`) stay. |
+| `pinelabs_fin/api/host_adapter.py` | KEEP, REWRITE | Updated for `Pine Labs Transaction`. |
+| `pinelabs_fin/api/webhooks.py` | REPLACE → `webhook.py` | Plural webhook lives here. |
+| `pinelabs_fin/public/js/payment_link_button.js` | REPLACE | New two-button + dialog model. |
+| `pinelabs_fin/public/js/form_button_injector.js` | KEEP, REVISIT | Generic injector probably stays. |
+
+### 2. Branch strategy
+
+- **(a)** Continue on `feature-MOP` — first commit is a destructive cleanup.
+- **(b)** New branch `phase-1-rewrite` cut from `main`, cherry-pick only the
+  bug fixes worth keeping (signature validation, idempotency, customer
+  extraction). **Recommended.**
+- **(c)** New branch from current HEAD.
+
+### 3. Settings validation timing
+
+Plan §13 says *"at least one machine must have Is Default checked."* On a
+fresh install with zero machines, that would block saving Settings entirely.
+Confirm the rule reads as: **if any machines exist, exactly one must be
+default.** Empty machines table is allowed.
+
+---
+
+## Architecture
+
+### `Pine Labs Transaction` (new — single source of truth)
+
+| Field | Type | Notes |
+|---|---|---|
+| `reference_doctype` | Link → DocType | Polymorphic. |
+| `reference_name` | Dynamic Link | Keyed on `reference_doctype`. |
+| `transaction_id` | Data, unique | App-generated (`PLT-…`). |
+| `flow_type` | Select: `Terminal` / `Plural` / `Direct NB` | Locked after creation. |
+| `payment_method` | Data | `CARD` / `UPI` / `NB` / `WALLET`. Filled when known. |
+| `amount` | Currency | |
+| `status` | Select: `INITIATED` / `PENDING` / `SUCCESS` / `FAILED` / `CANCELLED` | |
+| `machine` | Link → Pinelabs Machine Config | Terminal only. |
+| `bank_code` | Link → Pinelabs Bank | Direct NB only. |
+| `order_id` | Data | Plural's `order_id` / `payment_link_id`. |
+| `payment_id` | Data | Pine Labs payment reference; written to PE's `reference_no`. |
+| `mode_of_payment` | Link → Mode of Payment | Resolved at PE creation. |
+| `payment_entry` | Link → Payment Entry | Read-only; populated after success. |
+| `request_payload` / `response_payload` | Code | JSON for debugging. |
+| `error_message` | Small Text | |
+| `created_at` / `completed_at` | Datetime | |
+
+### `Mode of Payment` custom fields
+
+| Field | Type | Notes |
+|---|---|---|
+| `pinelabs_enabled` | Check | Master toggle. |
+| `pinelabs_flow_type` | Select: `Terminal` / `Plural` / `Both` | |
+| `pinelabs_terminal_code` | Int | `1` (Card) / `11` (UPI) / null. |
+| `pinelabs_plural_method` | Data | `CARD` / `UPI` / `NB` / `WALLET`. |
+
+Install patch seeds 4 records: PineLabs - Card (Both, 1, CARD), PineLabs - UPI
+(Both, 11, UPI), PineLabs - NetBanking (Plural, —, NB), PineLabs - Wallet
+(Plural, —, WALLET).
+
+### `Pinelabs Machine Config`
+
+Add `is_default` (Check). At most one row may have it; auto-default the only
+row when count = 1.
+
+### `Pinelabs Settings` (rewrite)
+
+Single page, collapsible sections (no tabs in Phase 1):
+
+- **Basic Setup** — master toggle, machine table with `is_default`, terminal
+  selection method (locked to "Single Machine").
+- **Plural Configuration** — credentials, sandbox toggle, webhook secret,
+  read-only webhook URL with copy button.
+- **Payable Documents** — existing `payable_doctypes` table; validation rejects
+  `Payment Entry`.
+- **Technical** — endpoint overrides, `verify_ssl`, debug toggle, auto-cancel
+  duration.
+
+Old `payment_modes` child table is gone.
+
+### Buttons
+
+**Pay on Machine** — visible iff submitted, outstanding > 0, in Payable
+DocTypes. Click → dialog listing Modes where `pinelabs_enabled = 1` AND
+`pinelabs_flow_type IN ('Terminal','Both')`. Polls every 3s.
+
+**Send Payment Link** — same eligibility plus customer has email/mobile. If any
+active `Pinelabs Bank` rows exist, a 4-option dialog appears (All Methods /
+Quick Net Banking / UPI Only / Card Only). Otherwise default to All Methods.
+No PE created here.
+
+### Webhook (`pinelabs_fin.api.webhook.handle_webhook`)
+
+1. Validate `X-Verify` HMAC against raw body **before** JSON parse (constant-time compare; refuse if secret missing).
+2. Find `Pine Labs Transaction` by `order_id`.
+3. If `status == SUCCESS`, return 200 (idempotent).
+4. `PROCESSED`/`SUCCESS`/`PAID` → mark success + create PE.
+   `FAILED`/`CANCELLED`/`EXPIRED` → mark failed.
+5. HTTP: 200 normal, 401 sig, 404 unknown ref, 500 system.
+
+### Payment Entry creation rules (in `transaction.create_payment_entry`)
+
+1. Only callable from terminal-success and webhook-success paths.
+2. Bail if PE with `reference_no = transaction.payment_id` exists.
+3. Bail if `transaction.payment_entry` already populated.
+4. Use `erpnext.accounts.doctype.payment_entry.payment_entry.get_payment_entry`.
+5. Set `mode_of_payment` from resolved Mode of Payment, `reference_no =
+   payment_id`, `reference_date = completed_at`.
+6. Write `payment_entry` back to transaction; flip status to `SUCCESS`.
+7. Whole step in one DB transaction; rollback on failure.
+
+---
+
+## Build order
+
+Each step ends with a working state. Steps 1–3 are destructive.
+
+| # | Step | End state |
+|---|---|---|
+| 1 | Delete the kill list. Strip `services.py` / `host_adapter.py` of references to gone doctypes. | App boots, no payment buttons, clean slate. |
+| 2 | Create `Pine Labs Transaction` doctype + Mode of Payment custom fields + install patch seeding 4 modes. | Transactions creatable via Frappe UI. |
+| 3 | Rewrite Settings + Machine Config (add `is_default`, drop `payment_modes`, add Plural section, validations). | Settings renders new shape. |
+| 4 | New `pinelabs_fin/api/transaction.py` — core logic (create/update/transition + PE creation guard rails). | Unit-testable. |
+| 5 | New `pinelabs_fin/api/webhook.py` — Plural webhook handler hitting `transaction.py`. | Webhooks E2E (terminal not yet wired). |
+| 6 | New `pinelabs_fin/api/terminal.py` — initiate/poll/cancel hitting `transaction.py`. | Terminal flow server-side. |
+| 7 | New `pinelabs_fin/api/plural.py` — link initiate (all-methods + per-method override). | Plural flow server-side. |
+| 8 | Quick NB option in `plural.py`: when `flow=quick_nb`, calls seamless API + `bank_code`. | All three button-paths server-side. |
+| 9 | Frontend: rewrite `payment_link_button.js` as `pinelabs_buttons.js` driven by Payable Doctype config + Mode of Payment query. | Full E2E from click to PE. |
+| 10 | Validations + Transaction record UI (color status, refresh, retry) + error catalog. | Polished. |
+| 11 | Tests: unit (transitions, signature, dedup) + integration (terminal, plural, webhook). | Green. |
+
+---
+
+## Critical files
+
+| File | Action |
+|---|---|
+| `pinelabs_fin/pinelabs_fin/doctype/pine_labs_transaction/` (new) | New doctype |
+| `pinelabs_fin/pinelabs_fin/doctype/pinelabs_settings/pinelabs_settings.json` | Rewrite |
+| `pinelabs_fin/pinelabs_fin/doctype/pinelabs_machine_config/pinelabs_machine_config.json` | Add `is_default` |
+| `pinelabs_fin/api/transaction.py` (new) | Core state machine + PE creation |
+| `pinelabs_fin/api/webhook.py` (new) | Replaces existing `webhooks.py` for Plural |
+| `pinelabs_fin/api/terminal.py` (new) | Terminal flow |
+| `pinelabs_fin/api/plural.py` (new) | Plural link + Quick NB |
+| `pinelabs_fin/api/services.py` | Trim |
+| `pinelabs_fin/api/host_adapter.py` | Rewrite for new transaction shape |
+| `pinelabs_fin/api/pinelabs_client.py` | Mostly intact; helpers stay |
+| `pinelabs_fin/public/js/payment_link_button.js` | Replace |
+| `pinelabs_fin/patches/install_pinelabs_modes.py` (new) | Seed 4 Modes of Payment |
+| `pinelabs_fin/patches/seed_pinelabs_banks.py` | Keep |
+| `pinelabs_fin/patches.txt` | Drop deleted patches; add new install patch |
+
+## Reuses (do not duplicate)
+
+- Plural HTTP plumbing in `pinelabs_client.py`: `_get_plural_access_token`,
+  `_get_plural_credentials`, `_get_plural_base_url`, `_plural_headers`,
+  `_plural_request_timestamp`. The recent `create_netbanking_payment` and
+  `create_payment_link` methods stay verbatim (callers move).
+- HMAC signature pattern from prior `_validate_webhook_signature` (constant-time
+  compare, refuse on missing secret) — recreated in new `webhook.py`.
+- Customer extraction logic from `payment_link._get_customer_details` — moves
+  into the new `plural.py`.
+- ERPNext `get_payment_entry` helper for PE creation.
+
+---
+
+## Out of Phase 1
+
+- Tabbed Settings UI (Phase 2).
+- Per-machine Plural credentials (Phase 2).
+- Warehouse / user / cost-center routing.
+- Auto-poll of Plural status — manual refresh only.
+- Migration patches preserving old data — greenfield.
+
+---
+
+## Verification
+
+1. **Migration**: `bench --site <site> migrate` runs the install patch; 4
+   PineLabs Modes of Payment exist; `Pine Labs Transaction` doctype exists;
+   old `*_log` doctypes are gone.
+2. **Settings UI**: no `payment_modes` section; machines table has `Is Default`
+   column; Plural section visible; Payable Documents validation rejects
+   `Payment Entry`.
+3. **Terminal flow** (against simulator): submit Sales Invoice → Pay on Machine
+   → method dialog shows Card and UPI only → Card → modal polls → simulator
+   approves → PE created with `reference_no = <transaction_id>`, mode
+   `PineLabs - Card`, status Submitted.
+4. **Plural flow — All Methods**: Send Payment Link → Plural URL returned →
+   transaction in `PENDING` → simulator fires `ORDER_PROCESSED` with
+   `payment_method = UPI` → PE created with mode `PineLabs - UPI`.
+5. **Plural flow — Quick NB**: Send Payment Link → Quick Net Banking dialog →
+   pick `NB1007 (HDFC)` → redirect → callback → PE created with mode
+   `PineLabs - NetBanking`.
+6. **Idempotency**: replay webhook twice → 2nd returns 200 with no 2nd PE.
+7. **Tests**: `bench --site <site> run-tests --app pinelabs_fin` is green.
+
+---
+
+## What I will not do without explicit confirmation
+
+- Delete files on the kill list.
+- Pick a branch (a / b / c).
+- Draft new doctype JSONs without confirming `request_payload` is `Code`,
+  section break ordering, and whether `flow_type` should be locked after
+  creation.
+
+Once those three are decided, Step 1 starts.

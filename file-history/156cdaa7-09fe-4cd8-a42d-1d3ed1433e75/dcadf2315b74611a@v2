@@ -1,0 +1,352 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2026, Pinelabs Fin contributors
+# For license information, please see license.txt
+
+"""Core state machine for Pinelabs Transaction.
+
+This module is the *only* place that writes Pinelabs Transaction rows
+or creates Payment Entries. terminal.py / plural.py / webhook.py all
+delegate to the helpers here so the state-transition rules and
+Payment-Entry guard rails stay in one place.
+
+State machine (enforced by both this module and the doctype controller):
+
+    INITIATED ──▶ PENDING ──▶ SUCCESS
+        │            │
+        │            ├──▶ FAILED
+        │            └──▶ CANCELLED
+        │
+        ├──▶ SUCCESS    (Terminal: response → success without PENDING)
+        ├──▶ FAILED
+        └──▶ CANCELLED
+
+Payment Entry creation rules (from PHASE_1_PLAN §8):
+  1. Created only from mark_success() in this module.
+  2. Skipped if a PE with the same reference_no already exists.
+  3. Skipped if the transaction already has a payment_entry linked.
+  4. Built via erpnext.accounts.doctype.payment_entry.payment_entry.get_payment_entry.
+  5. mode_of_payment / reference_no / reference_date / remarks set explicitly.
+  6. PE name is written back to the transaction; status flipped to SUCCESS.
+  7. Wrapped in one DB transaction; rollback on any error.
+"""
+
+from __future__ import unicode_literals
+
+import json
+
+import frappe
+from frappe import _
+from frappe.utils import cint, flt, get_datetime, now_datetime
+
+
+VALID_FLOW_TYPES = ("Terminal", "Plural", "Direct NB")
+ACTIVE_STATUSES = ("INITIATED", "PENDING")
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Creation
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def create_transaction(
+	reference_doctype,
+	reference_name,
+	flow_type,
+	amount,
+	*,
+	payment_method=None,
+	machine=None,
+	bank_code=None,
+	order_id=None,
+	request_payload=None,
+):
+	"""Insert a new Pinelabs Transaction in INITIATED state.
+
+	Caller must have already validated eligibility (docstatus, outstanding,
+	etc.) — this function only enforces structural invariants.
+	"""
+	if flow_type not in VALID_FLOW_TYPES:
+		frappe.throw(
+			_("Invalid flow_type {0}. Expected one of {1}.").format(flow_type, ", ".join(VALID_FLOW_TYPES)),
+		)
+	if not (reference_doctype and reference_name):
+		frappe.throw(_("reference_doctype and reference_name are required."))
+	if flt(amount) <= 0:
+		frappe.throw(_("Transaction amount must be greater than zero."))
+
+	doc = frappe.new_doc("Pinelabs Transaction")
+	doc.reference_doctype = reference_doctype
+	doc.reference_name = reference_name
+	doc.flow_type = flow_type
+	doc.payment_method = payment_method
+	doc.amount = flt(amount)
+	doc.machine = machine
+	doc.bank_code = bank_code
+	doc.order_id = order_id
+	doc.created_at = now_datetime()
+	doc.status = "INITIATED"
+	if request_payload is not None:
+		doc.request_payload = _to_json_str(request_payload)
+
+	doc.insert(ignore_permissions=True)
+	return doc
+
+
+def get_active_for_doc(reference_doctype, reference_name):
+	"""Return the open (INITIATED/PENDING) transaction for a source doc, or None.
+
+	Used by the JS button-handlers to detect "already in flight" before
+	starting a new attempt — prevents duplicate spends from rapid clicks.
+	"""
+	if not (reference_doctype and reference_name):
+		return None
+	name = frappe.db.get_value(
+		"Pinelabs Transaction",
+		{
+			"reference_doctype": reference_doctype,
+			"reference_name": reference_name,
+			"status": ["in", ACTIVE_STATUSES],
+		},
+		"name",
+		order_by="creation desc",
+	)
+	return frappe.get_doc("Pinelabs Transaction", name) if name else None
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Status transitions
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def mark_pending(transaction, *, order_id=None, response_payload=None):
+	"""Move a transaction from INITIATED to PENDING (Plural-only path).
+
+	Called right after the Plural API returns an order_id but before the
+	customer has actually paid.
+	"""
+	transaction = _reload(transaction)
+	if transaction.status not in ("INITIATED", "PENDING"):
+		frappe.throw(
+			_("Cannot mark PENDING from status {0}.").format(transaction.status),
+		)
+
+	updates = {"status": "PENDING"}
+	if order_id:
+		updates["order_id"] = order_id
+	if response_payload is not None:
+		updates["response_payload"] = _to_json_str(response_payload)
+
+	transaction.flags.pinelabs_internal_transition = True
+	transaction.update(updates)
+	transaction.save(ignore_permissions=True)
+	return transaction
+
+
+def mark_success(transaction, *, payment_id, payment_method=None, response_payload=None):
+	"""Mark transaction SUCCESS and create the Payment Entry idempotently.
+
+	This is the ONLY path that creates Payment Entries. Wraps the PE creation
+	in a try/except so that a failure leaves the transaction in its pre-call
+	state (PENDING or INITIATED) for retry.
+	"""
+	transaction = _reload(transaction)
+	if transaction.status == "SUCCESS":
+		# Idempotent — caller is replaying a webhook or polling result.
+		return transaction
+	if transaction.status in ("FAILED", "CANCELLED"):
+		frappe.throw(
+			_("Cannot mark SUCCESS from terminal status {0}.").format(transaction.status),
+		)
+	if not payment_id:
+		frappe.throw(_("payment_id is required to mark SUCCESS."))
+
+	if payment_method:
+		transaction.payment_method = payment_method
+	transaction.payment_id = payment_id
+	if response_payload is not None:
+		transaction.response_payload = _to_json_str(response_payload)
+	transaction.completed_at = now_datetime()
+
+	mode_of_payment = _resolve_mode_of_payment(transaction)
+	transaction.mode_of_payment = mode_of_payment
+
+	# Wrap PE creation + status flip in a savepoint so partial failures
+	# don't leave the transaction "successful but no PE".
+	savepoint = "pinelabs_mark_success"
+	frappe.db.savepoint(savepoint)
+	try:
+		pe_name = _create_payment_entry_idempotent(transaction)
+		transaction.payment_entry = pe_name
+		transaction.status = "SUCCESS"
+		transaction.flags.pinelabs_internal_transition = True
+		transaction.save(ignore_permissions=True)
+		frappe.db.commit()
+	except Exception:
+		frappe.db.rollback(save_point=savepoint)
+		frappe.log_error(
+			frappe.get_traceback(),
+			f"Pinelabs mark_success failed for {transaction.name}",
+		)
+		raise
+
+	return transaction
+
+
+def mark_failed(transaction, *, error_message=None, response_payload=None):
+	"""Move a transaction to FAILED. Idempotent."""
+	transaction = _reload(transaction)
+	if transaction.status == "FAILED":
+		return transaction
+	if transaction.status in ("SUCCESS", "CANCELLED"):
+		frappe.throw(
+			_("Cannot mark FAILED from terminal status {0}.").format(transaction.status),
+		)
+
+	transaction.status = "FAILED"
+	transaction.completed_at = now_datetime()
+	if error_message:
+		transaction.error_message = error_message[:1000]
+	if response_payload is not None:
+		transaction.response_payload = _to_json_str(response_payload)
+	transaction.flags.pinelabs_internal_transition = True
+	transaction.save(ignore_permissions=True)
+	return transaction
+
+
+def mark_cancelled(transaction, *, reason=None):
+	"""Move a transaction to CANCELLED. Idempotent."""
+	transaction = _reload(transaction)
+	if transaction.status == "CANCELLED":
+		return transaction
+	if transaction.status in ("SUCCESS", "FAILED"):
+		frappe.throw(
+			_("Cannot mark CANCELLED from terminal status {0}.").format(transaction.status),
+		)
+
+	transaction.status = "CANCELLED"
+	transaction.completed_at = now_datetime()
+	if reason:
+		transaction.error_message = (reason or "")[:1000]
+	transaction.flags.pinelabs_internal_transition = True
+	transaction.save(ignore_permissions=True)
+	return transaction
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Mode of Payment lookup
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def _resolve_mode_of_payment(transaction):
+	"""Find the Mode of Payment that matches this transaction's flow + method.
+
+	Looks up the custom fields seeded by install_pinelabs_modes.py:
+	- pinelabs_enabled = 1
+	- pinelabs_flow_type matches (or "Both")
+	- For Terminal: pinelabs_terminal_code matches the integer code we sent
+	- For Plural / Direct NB: pinelabs_plural_method matches CARD/UPI/NB/WALLET
+	"""
+	flow = transaction.flow_type
+	method = (transaction.payment_method or "").upper()
+
+	filters = {"pinelabs_enabled": 1}
+
+	if flow == "Terminal":
+		# Terminal already knows its method up-front; payment_method is "CARD" or "UPI".
+		filters["pinelabs_flow_type"] = ["in", ["Terminal", "Both"]]
+		if method:
+			filters["pinelabs_plural_method"] = method
+	else:
+		# Plural / Direct NB — payment_method comes back from the webhook.
+		filters["pinelabs_flow_type"] = ["in", ["Plural", "Both"]]
+		if method:
+			filters["pinelabs_plural_method"] = method
+
+	rows = frappe.get_all(
+		"Mode of Payment",
+		filters=filters,
+		fields=["name"],
+		limit=1,
+	)
+	if not rows:
+		frappe.throw(
+			_("No PineLabs Mode of Payment found for flow={0}, method={1}.").format(flow, method or "?"),
+		)
+	return rows[0].name
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Payment Entry creation
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def _create_payment_entry_idempotent(transaction):
+	"""Build and submit a Payment Entry for the transaction.
+
+	Returns the PE name. Idempotent against:
+	- A pre-existing PE with the same reference_no (Plan §8 rule 2).
+	- The transaction already having a linked PE (Plan §8 rule 3).
+	"""
+	# Rule 3: transaction already linked → return that linked PE.
+	if transaction.payment_entry:
+		return transaction.payment_entry
+
+	# Rule 2: PE with same reference_no exists → reuse it.
+	existing = frappe.db.get_value(
+		"Payment Entry",
+		{"reference_no": transaction.payment_id},
+		"name",
+	)
+	if existing:
+		return existing
+
+	# Rule 4: standard ERPNext PE builder.
+	from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
+
+	if transaction.reference_doctype not in ("Sales Invoice", "POS Invoice", "Payment Request"):
+		frappe.throw(
+			_("Phase 1 Pinelabs PE creation supports Sales Invoice / POS Invoice / Payment Request only. Got {0}.").format(
+				transaction.reference_doctype
+			),
+		)
+
+	pe = get_payment_entry(transaction.reference_doctype, transaction.reference_name)
+
+	# Rule 5: explicit fields.
+	pe.mode_of_payment = transaction.mode_of_payment
+	pe.paid_amount = flt(transaction.amount)
+	pe.received_amount = flt(transaction.amount)
+	pe.reference_no = transaction.payment_id
+	pe.reference_date = (transaction.completed_at or now_datetime())
+	pe.remarks = (
+		f"Pine Labs {transaction.flow_type} payment "
+		f"({transaction.payment_method or 'unknown method'}) "
+		f"for {transaction.reference_doctype} {transaction.reference_name}. "
+		f"Pinelabs Transaction: {transaction.name}."
+	)
+
+	pe.flags.ignore_permissions = True
+	pe.insert()
+	pe.submit()
+	return pe.name
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Internals
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def _reload(transaction):
+	"""Accept either a doc or a name; return a fresh doc."""
+	if isinstance(transaction, str):
+		return frappe.get_doc("Pinelabs Transaction", transaction)
+	return frappe.get_doc("Pinelabs Transaction", transaction.name)
+
+
+def _to_json_str(value):
+	if isinstance(value, str):
+		return value
+	try:
+		return json.dumps(value, indent=2, default=str)
+	except Exception:
+		return str(value)

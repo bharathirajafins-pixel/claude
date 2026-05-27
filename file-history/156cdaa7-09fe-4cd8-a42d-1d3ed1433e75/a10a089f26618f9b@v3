@@ -1,0 +1,315 @@
+// -*- coding: utf-8 -*-
+// Copyright (c) 2026, Pinelabs Fin contributors
+// For license information, please see license.txt
+//
+// Phase 1 frontend driver. Adds two buttons to documents declared in
+// Pinelabs Settings > Payable Documents:
+//
+//   1. Pay on Machine    -> picks Card / UPI -> polls until terminal status
+//   2. Send Payment Link -> picks one of {All Methods, Quick NB, UPI Only,
+//                          Card Only}; quick_nb opens a bank picker.
+//
+// All flow gating happens server-side. The buttons always render; the
+// backend will reject with a clear error if the doctype isn't configured
+// or the customer is missing email/mobile.
+
+(function () {
+	if (!window.frappe) return;
+
+	const PINELABS_GROUP = __("Pine Labs");
+	const PAYABLE_CACHE = { fetched: false, doctypes: [] };
+
+	// ─────────────────────────────────────────────────────────────────
+	// Bootstrap: discover which doctypes are payable, then attach
+	// the refresh handler to each one.
+	// ─────────────────────────────────────────────────────────────────
+
+	function bootstrap() {
+		// Pinelabs Payable Doctype is a child table of Pinelabs Settings.
+		// Filter by parenttype so we only see the Settings rows (not other parents).
+		frappe.db
+			.get_list("Pinelabs Payable Doctype", {
+				fields: ["doctype_name"],
+				filters: {
+					is_enabled: 1,
+					parenttype: "Pinelabs Settings",
+				},
+				limit: 100,
+			})
+			.then((rows) => {
+				PAYABLE_CACHE.fetched = true;
+				PAYABLE_CACHE.doctypes = (rows || [])
+					.map((r) => r.doctype_name)
+					.filter(Boolean);
+				PAYABLE_CACHE.doctypes.forEach(register_form_handler);
+			});
+	}
+
+	function register_form_handler(doctype) {
+		frappe.ui.form.on(doctype, {
+			refresh(frm) {
+				render_pinelabs_buttons(frm);
+			},
+		});
+	}
+
+	// ─────────────────────────────────────────────────────────────────
+	// Buttons
+	// ─────────────────────────────────────────────────────────────────
+
+	function render_pinelabs_buttons(frm) {
+		if (!frm || !frm.doc || frm.doc.docstatus !== 1) return;
+		if (outstanding_amount(frm) <= 0) return;
+
+		frm.add_custom_button(
+			__("Pay on Machine"),
+			() => open_terminal_dialog(frm),
+			PINELABS_GROUP,
+		);
+		frm.add_custom_button(
+			__("Send Payment Link"),
+			() => open_payment_link_dialog(frm),
+			PINELABS_GROUP,
+		);
+	}
+
+	function outstanding_amount(frm) {
+		const candidates = ["outstanding_amount", "grand_total", "amount"];
+		for (const f of candidates) {
+			if (frm.doc[f] != null) return Number(frm.doc[f]) || 0;
+		}
+		return 0;
+	}
+
+	// ─────────────────────────────────────────────────────────────────
+	// Terminal flow
+	// ─────────────────────────────────────────────────────────────────
+
+	function open_terminal_dialog(frm) {
+		const dialog = new frappe.ui.Dialog({
+			title: __("Pay on Machine"),
+			fields: [
+				{
+					fieldname: "mode_of_payment",
+					fieldtype: "Link",
+					label: __("Mode of Payment"),
+					options: "Mode of Payment",
+					reqd: 1,
+					get_query() {
+						return {
+							filters: {
+								enabled: 1,
+								pinelabs_enabled: 1,
+								pinelabs_flow_type: ["in", ["Terminal", "Both"]],
+							},
+						};
+					},
+				},
+			],
+			primary_action_label: __("Start Payment"),
+			primary_action(values) {
+				dialog.hide();
+				start_terminal_payment(frm, values.mode_of_payment);
+			},
+		});
+		dialog.show();
+	}
+
+	function start_terminal_payment(frm, mode_of_payment) {
+		frappe.call({
+			method: "pinelabs_fin.api.terminal.initiate_terminal_payment",
+			args: {
+				reference_doctype: frm.doctype,
+				reference_name: frm.docname,
+				mode_of_payment,
+			},
+			freeze: true,
+			freeze_message: __("Sending request to terminal..."),
+			callback(r) {
+				const msg = r.message || {};
+				if (!msg.success) {
+					show_error(__("Terminal payment failed"), msg.message || msg.error);
+					if (msg.transaction_name) frm.reload_doc();
+					return;
+				}
+				open_polling_modal(frm, msg.transaction_name);
+			},
+		});
+	}
+
+	function open_polling_modal(frm, transaction_name) {
+		let cancelled = false;
+		const modal = new frappe.ui.Dialog({
+			title: __("Waiting for terminal"),
+			fields: [
+				{
+					fieldtype: "HTML",
+					fieldname: "body",
+					options: `
+						<div style="text-align:center; padding: 24px;">
+							<div class="text-muted">${__("Transaction")}: ${frappe.utils.escape_html(transaction_name)}</div>
+							<div style="margin: 16px 0;"><i class="fa fa-spinner fa-spin fa-2x"></i></div>
+							<div id="pinelabs-modal-status" class="text-muted">${__("Waiting for customer to complete payment...")}</div>
+						</div>
+					`,
+				},
+			],
+			primary_action_label: __("Cancel"),
+			primary_action() {
+				cancelled = true;
+				cancel_terminal_payment(transaction_name, () => {
+					modal.hide();
+					frm.reload_doc();
+				});
+			},
+		});
+		modal.show();
+
+		const tick = () => {
+			if (cancelled) return;
+			frappe.call({
+				method: "pinelabs_fin.api.terminal.check_terminal_status",
+				args: { transaction_name },
+				callback(r) {
+					if (cancelled) return;
+					const msg = r.message || {};
+					const status = msg.status;
+					const statusEl = document.getElementById("pinelabs-modal-status");
+					if (statusEl) {
+						statusEl.textContent = status === "PENDING"
+							? __("Waiting for customer to complete payment...")
+							: __("Status: {0}", [status || "?"]);
+					}
+					if (status === "SUCCESS" || status === "FAILED" || status === "CANCELLED") {
+						modal.hide();
+						const indicator = status === "SUCCESS" ? "green" : "red";
+						frappe.show_alert({ message: __("Payment {0}", [status]), indicator });
+						frm.reload_doc();
+						return;
+					}
+					setTimeout(tick, 3000);
+				},
+				error() {
+					if (cancelled) return;
+					setTimeout(tick, 3000);
+				},
+			});
+		};
+		setTimeout(tick, 3000);
+	}
+
+	function cancel_terminal_payment(transaction_name, on_done) {
+		frappe.call({
+			method: "pinelabs_fin.api.terminal.cancel_terminal_payment",
+			args: { transaction_name, reason: "user cancelled from modal" },
+			freeze: true,
+			freeze_message: __("Cancelling..."),
+			always() {
+				if (on_done) on_done();
+			},
+		});
+	}
+
+	// ─────────────────────────────────────────────────────────────────
+	// Send Payment Link flow
+	// ─────────────────────────────────────────────────────────────────
+
+	function open_payment_link_dialog(frm) {
+		const dialog = new frappe.ui.Dialog({
+			title: __("Send Payment Link"),
+			fields: [
+				{
+					fieldname: "flow",
+					fieldtype: "Select",
+					label: __("Flow"),
+					reqd: 1,
+					default: "all_methods",
+					options: [
+						"all_methods",
+						"card_only",
+						"upi_only",
+						"nb_only",
+						"quick_nb",
+					].join("\n"),
+					description: __(
+						"all_methods sends a Plural hosted page with all payment options. quick_nb redirects the customer straight to a bank you choose.",
+					),
+				},
+				{
+					fieldname: "bank_code",
+					fieldtype: "Link",
+					label: __("Bank"),
+					options: "Pinelabs Bank",
+					depends_on: "eval:doc.flow=='quick_nb'",
+					mandatory_depends_on: "eval:doc.flow=='quick_nb'",
+					get_query() {
+						return { filters: { is_active: 1 } };
+					},
+				},
+			],
+			primary_action_label: __("Continue"),
+			primary_action(values) {
+				dialog.hide();
+				start_payment_link(frm, values.flow, values.bank_code);
+			},
+		});
+		dialog.show();
+	}
+
+	function start_payment_link(frm, flow, bank_code) {
+		frappe.call({
+			method: "pinelabs_fin.api.plural.initiate_payment_link",
+			args: {
+				reference_doctype: frm.doctype,
+				reference_name: frm.docname,
+				flow,
+				bank_code: bank_code || null,
+			},
+			freeze: true,
+			freeze_message: __("Generating payment link..."),
+			callback(r) {
+				const msg = r.message || {};
+				if (!msg.success) {
+					show_error(__("Payment link failed"), msg.error || msg.message);
+					if (msg.transaction_name) frm.reload_doc();
+					return;
+				}
+				if (flow === "quick_nb" && msg.redirect_url) {
+					frappe.show_alert({
+						message: __("Redirecting customer to bank..."),
+						indicator: "blue",
+					});
+					window.open(msg.redirect_url, "_blank");
+				} else if (msg.payment_link_url) {
+					show_link_result(msg.payment_link_url);
+				}
+				frm.reload_doc();
+			},
+		});
+	}
+
+	function show_link_result(url) {
+		frappe.msgprint({
+			title: __("Payment Link Generated"),
+			message: `
+				<p>${__("Pine Labs has sent the link to the customer via SMS/Email.")}</p>
+				<p><a href="${frappe.utils.escape_html(url)}" target="_blank">${frappe.utils.escape_html(url)}</a></p>
+			`,
+			indicator: "green",
+		});
+	}
+
+	// ─────────────────────────────────────────────────────────────────
+	// Shared
+	// ─────────────────────────────────────────────────────────────────
+
+	function show_error(title, message) {
+		frappe.msgprint({
+			title,
+			message: message || __("Unknown error"),
+			indicator: "red",
+		});
+	}
+
+	$(document).ready(bootstrap);
+})();

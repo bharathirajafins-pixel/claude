@@ -1,0 +1,68 @@
+import dataclasses
+from typing import Optional, Dict, Any, List
+
+
+@dataclasses.dataclass
+class Transaction:
+    """Data structure for both existing cloud transactions and new Plural payments."""
+    ptrn: int
+    request: Dict[str, Any]
+    transaction_number: str
+    outcome: Optional[str] = None  # "success", "declined", "timeout"
+    manual_action_required: bool = False
+    manual_resolution: Optional[str] = None
+    created_at: float = 0.0
+    ready_at: float = 0.0
+    state: str = "open"  # open, cancelled, completed
+    status_response: Optional[Dict[str, Any]] = None
+    # Plural‑specific fields
+    plural_payment_method: Optional[str] = None
+    redirect_url: Optional[str] = None
+    webhook_fired: bool = False
+    # additional metadata for extensibility
+    metadata: Dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    def __getitem__(self, key):
+        return getattr(self, key)
+
+    def __setitem__(self, key, value):
+        setattr(self, key, value)
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+
+@dataclasses.dataclass
+class PayByLinkTransaction:
+    """Data structure for Pay by Link transactions."""
+    payment_link_id: str
+    order_id: str
+    merchant_payment_link_reference: str
+    amount_paise: int
+    currency: str
+    description: str
+    link_status: str  # CREATED, CLICKED, PAYMENT_INITIATED, PROCESSED, ATTEMPTED, CANCELLED, EXPIRED
+    order_status: str # CREATED, PENDING, AUTHORIZED, PROCESSED, ATTEMPTED, FAILED, CANCELLED
+    expiry_date: str
+    customer: Dict[str, str] # first_name, mobile_number, email_id
+    payment_method: Optional[str] = None # Set when customer picks a method
+    rrn: Optional[str] = None # Set on SUCCESS
+    approval_code: Optional[str] = None
+    send_sms: bool = True
+    send_email: bool = True
+    sms_sent: bool = True # Simulator always marks True
+    email_sent: bool = True
+    webhook_status: Optional[str] = None # None | "FIRED" | "RETRY_EXHAUSTED"
+    webhook_attempts: int = 0
+    webhook_last_response_code: Optional[int] = None
+    created_at: str = "" # <ISO timestamp>
+    resolved_at: Optional[str] = None
+
+    def __getitem__(self, key):
+        return getattr(self, key)
+
+    def __setitem__(self, key, value):
+        setattr(self, key, value)
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)

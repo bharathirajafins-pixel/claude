@@ -1,0 +1,164 @@
+"""Render README.md to a styled HTML file mimicking a GitHub/web preview."""
+import markdown
+import pathlib
+
+readme_path = pathlib.Path("/home/finstein-emp/bench-bulb/apps/pinelabs_fin/README.md")
+html_out = pathlib.Path("/tmp/readme.html")
+
+md_text = readme_path.read_text(encoding="utf-8")
+
+html_body = markdown.markdown(
+	md_text,
+	extensions=[
+		"extra",          # tables, fenced_code, abbr, etc.
+		"toc",
+		"sane_lists",
+		"codehilite",
+		"admonition",
+	],
+	extension_configs={
+		"codehilite": {"guess_lang": False, "noclasses": True, "pygments_style": "friendly"},
+	},
+	output_format="html5",
+)
+
+css = r"""
+:root {
+	--fg: #1f2328;
+	--muted: #59636e;
+	--bg: #ffffff;
+	--border: #d1d9e0;
+	--border-soft: #e4e8ec;
+	--code-bg: #f6f8fa;
+	--accent: #0969da;
+	--warn-bg: #fff8c5;
+	--warn-border: #d4a72c;
+	--note-bg: #ddf4ff;
+	--note-border: #54aeff;
+	--tip-bg: #dafbe1;
+	--tip-border: #2da44e;
+}
+@page { size: A4; margin: 18mm 16mm 22mm 16mm; }
+* { box-sizing: border-box; }
+html, body {
+	font-family: -apple-system, "Segoe UI", "Helvetica Neue", Arial, "Noto Sans", sans-serif;
+	font-size: 11pt;
+	line-height: 1.55;
+	color: var(--fg);
+	background: var(--bg);
+	margin: 0;
+	padding: 0;
+}
+.wrap { max-width: 860px; margin: 0 auto; padding: 0 4mm; }
+h1, h2, h3, h4, h5, h6 { line-height: 1.25; margin-top: 1.4em; margin-bottom: 0.5em; font-weight: 600; }
+h1 { font-size: 2em; border-bottom: 1px solid var(--border); padding-bottom: 0.3em; }
+h2 { font-size: 1.5em; border-bottom: 1px solid var(--border); padding-bottom: 0.3em; page-break-after: avoid; }
+h3 { font-size: 1.2em; page-break-after: avoid; }
+h4 { font-size: 1.05em; page-break-after: avoid; }
+p { margin: 0.6em 0; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+img { max-width: 100%; }
+img[src*="img.shields.io"] {
+	display: inline-block;
+	height: 20px;
+	margin: 4px 4px 4px 0;
+	vertical-align: middle;
+}
+
+ul, ol { padding-left: 1.8em; margin: 0.6em 0; }
+li + li { margin-top: 0.25em; }
+
+blockquote {
+	margin: 0.8em 0;
+	padding: 0.5em 1em;
+	border-left: 4px solid var(--note-border);
+	background: var(--note-bg);
+	color: var(--fg);
+}
+blockquote p { margin: 0.3em 0; }
+
+table {
+	width: 100%;
+	border-collapse: collapse;
+	margin: 0.8em 0;
+	font-size: 10.5pt;
+	page-break-inside: avoid;
+}
+th, td {
+	border: 1px solid var(--border-soft);
+	padding: 6px 10px;
+	text-align: left;
+	vertical-align: top;
+}
+thead th { background: var(--code-bg); font-weight: 600; }
+tr:nth-child(even) td { background: #fafbfc; }
+
+pre, code, kbd, samp {
+	font-family: "SFMono-Regular", "Menlo", "Consolas", "Liberation Mono", monospace;
+	font-size: 9.8pt;
+}
+code {
+	background: var(--code-bg);
+	padding: 0.15em 0.4em;
+	border-radius: 4px;
+}
+pre {
+	background: var(--code-bg);
+	padding: 12px 14px;
+	border-radius: 6px;
+	overflow-x: auto;
+	page-break-inside: avoid;
+	border: 1px solid var(--border-soft);
+}
+pre code {
+	background: transparent;
+	padding: 0;
+	border-radius: 0;
+}
+
+hr {
+	border: 0;
+	border-top: 1px solid var(--border);
+	margin: 1.5em 0;
+}
+
+/* Task list checkboxes from markdown */
+ul li input[type="checkbox"] {
+	margin-right: 6px;
+	transform: translateY(1px);
+}
+
+/* Print-specific tweaks */
+@media print {
+	a { color: var(--fg); text-decoration: none; }
+	tr, pre, blockquote, table { page-break-inside: avoid; }
+	h1, h2, h3 { page-break-after: avoid; }
+}
+
+/* Cover-style top section */
+.header-block {
+	border-bottom: 2px solid var(--border);
+	padding-bottom: 16px;
+	margin-bottom: 10px;
+}
+"""
+
+html_doc = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>pinelabs_fin — User Guide</title>
+<style>{css}</style>
+</head>
+<body>
+	<div class="wrap">
+		{html_body}
+	</div>
+</body>
+</html>
+"""
+
+html_out.write_text(html_doc, encoding="utf-8")
+print(f"Wrote {html_out} ({len(html_doc):,} bytes)")

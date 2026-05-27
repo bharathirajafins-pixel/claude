@@ -1,0 +1,545 @@
+# Frappe / ERPNext v15 — Beginner Installation Guide
+
+A stage-by-stage installation guide for Ubuntu 22.04.
+Each stage tells you **what** you are doing, **why** it is needed, the **command** to run, and a **verification** step to confirm success before moving on.
+
+> Replace `[frappe-user]` with your chosen username (e.g., `frappe`).
+> Replace domain names (e.g., `semicon.aizzentec.ai`) and DB credentials with your own.
+
+---
+
+## Stage 1 — Update the System
+
+**Purpose:** Refresh package lists and upgrade existing packages so installs use the latest versions.
+
+**Command:**
+```bash
+sudo apt-get update -y && sudo apt-get upgrade -y
+```
+
+**Verify:**
+```bash
+apt list --upgradable
+```
+*Expected:* `Listing... Done` with no (or very few) upgradable packages.
+
+---
+
+## Stage 2 — Create the Frappe User
+
+**Purpose:** Frappe must not run as `root`. Create a dedicated user with sudo rights.
+
+**Command:**
+```bash
+sudo adduser [frappe-user]
+sudo usermod -aG sudo [frappe-user]
+```
+
+**Verify:**
+```bash
+groups [frappe-user]
+```
+*Expected:* output contains `sudo`, e.g. `frappe : frappe sudo users`.
+
+**Switch to the new user:**
+```bash
+su [frappe-user]
+cd /home/[frappe-user]
+```
+
+---
+
+## Stage 3 — Install Git
+
+**Purpose:** Required to clone Frappe and app repositories.
+
+**Command:**
+```bash
+sudo apt-get install git -y
+```
+
+**Verify:**
+```bash
+git --version
+```
+*Expected:* `git version 2.x.x`.
+
+---
+
+## Stage 4 — Install Python 3.11 + Build Tools
+
+**Purpose:** Frappe v15 needs Python 3.10/3.11 with dev headers and venv support.
+
+**Commands:**
+```bash
+sudo apt-get install python3-dev python3-setuptools python3-pip python3-venv -y
+sudo apt install software-properties-common -y
+sudo add-apt-repository universe -y
+sudo add-apt-repository multiverse -y
+sudo add-apt-repository ppa:deadsnakes/ppa -y
+sudo apt update
+sudo apt install python3.11 python3.11-dev python3.11-venv -y
+```
+
+**Verify:**
+```bash
+python3.11 --version
+pip3 --version
+```
+*Expected:* `Python 3.11.x` and a pip version line.
+
+---
+
+## Stage 5 — Install Redis
+
+**Purpose:** Frappe uses Redis for caching, queues, and real-time updates.
+
+**Command:**
+```bash
+sudo apt-get install redis-server -y
+```
+
+**Verify:**
+```bash
+redis-cli ping
+```
+*Expected:* `PONG`.
+
+---
+
+## Stage 6 — Install wkhtmltopdf (for PDF generation)
+
+**Purpose:** Renders PDF reports/invoices from HTML.
+
+**Command (default):**
+```bash
+sudo apt-get install xvfb libfontconfig1 wkhtmltopdf libmysqlclient-dev -y
+```
+
+**If you see:** `E: Package 'wkhtmltopdf' has no installation candidate` (common on Ubuntu 22):
+```bash
+lsb_release -cs
+cd /tmp
+wget https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6.1-2/wkhtmltox_0.12.6.1-2.jammy_amd64.deb
+sudo apt install ./wkhtmltox_0.12.6.1-2.jammy_amd64.deb -y
+```
+
+**Verify:**
+```bash
+wkhtmltopdf --version
+```
+*Expected:* `wkhtmltopdf 0.12.6.1 (with patched qt)`.
+
+---
+
+## Stage 7 — Install MariaDB
+
+**Purpose:** Database server for Frappe sites.
+
+**Commands:**
+```bash
+sudo apt install mariadb-server -y
+sudo mysql_secure_installation
+sudo service mysql restart
+```
+
+**Verify:**
+```bash
+sudo systemctl status mariadb
+mysql --version
+```
+*Expected:* status `active (running)` and `mariadb Ver 10.x`.
+
+---
+
+## Stage 8 — Install Node.js (via nvm) & Yarn
+
+**Purpose:** Node 18 + Yarn are required to build Frappe's frontend assets.
+
+**Commands:**
+```bash
+sudo apt install curl -y
+curl https://raw.githubusercontent.com/creationix/nvm/master/install.sh | bash
+source ~/.profile
+nvm install 18
+nvm use 18
+nvm alias default 18
+sudo apt-get install npm -y
+sudo npm install -g yarn
+```
+
+**Verify:**
+```bash
+node -v        # expect v18.x
+npm -v         # expect 9.x or 10.x
+yarn --version # expect 1.22.x
+nvm --version  # expect 0.x.x
+```
+
+---
+
+## Stage 9 — Install Frappe Bench (CLI)
+
+**Purpose:** `bench` is the command-line tool used to manage Frappe installations.
+
+**Commands:**
+```bash
+sudo apt install -y pipx
+pipx ensurepath
+source ~/.bashrc
+pipx install frappe-bench
+```
+
+**Verify:**
+```bash
+bench --version
+```
+*Expected:* `5.x.x`.
+
+> **Alternative (if pipx fails):** `sudo pip3 install frappe-bench`
+
+---
+
+## Stage 10 — Initialize the Bench (Frappe v15)
+
+**Purpose:** Creates the `frappe-bench` folder with the Frappe framework installed.
+
+**Command:**
+```bash
+bench init --frappe-branch version-15 frappe-bench
+```
+
+**If an `uv` error appears:**
+```bash
+curl -Ls https://astral.sh/uv/install.sh | sh
+source ~/.bashrc
+uv --version
+```
+Then re-run `bench init ...`.
+
+**Fix folder permissions (so nginx can read assets):**
+```bash
+chmod -R o+rx /home/[frappe-user]
+```
+
+**Verify:**
+```bash
+cd frappe-bench
+bench --site all list-apps
+```
+*Expected:* directory `frappe-bench/` exists with `apps/`, `sites/`, `config/`.
+
+---
+
+## Stage 11 — Install Nginx
+
+**Purpose:** Reverse proxy that serves Frappe in production.
+
+**Command:**
+```bash
+sudo apt update
+sudo apt install nginx -y
+```
+
+**Verify:**
+```bash
+sudo systemctl status nginx
+nginx -v
+```
+*Expected:* status `active (running)`.
+
+---
+
+## Stage 12 — Create a New Site
+
+**Purpose:** Each Frappe "site" is an independent ERP instance (with its own DB).
+
+**Command:**
+```bash
+bench new-site erpnext.kaynessemicon.com \
+  --db-host test.csxtfrauaxaz.ap-south-1.rds.amazonaws.com \
+  --db-port 3306 \
+  --db-name kaynessemicon \
+  --db-root-username admin \
+  --db-root-password admin
+```
+
+**Verify:**
+```bash
+bench --site erpnext.kaynessemicon.com list-apps
+```
+*Expected:* lists `frappe`.
+
+---
+
+## Stage 13 — Install ERPNext and Add-on Apps
+
+**Purpose:** Add the ERPNext, HRMS, payments, lending, India Compliance, and Marley apps.
+
+**Commands:**
+```bash
+bench get-app erpnext --branch version-15
+bench get-app hrms --branch version-15
+bench get-app india_compliance --branch version-15 https://github.com/resilient-tech/india-compliance.git
+bench get-app payments --branch version-15
+bench get-app lending --branch version-15
+bench get-app https://github.com/earthians/marley.git --branch version-15
+
+bench --site <site-name> install-app erpnext hrms payments lending india_compliance marley
+bench --site <site-name> enable-scheduler
+```
+
+**Verify:**
+```bash
+bench --site <site-name> list-apps
+```
+*Expected:* all installed apps listed.
+
+---
+
+## Stage 14 — Make Bench Globally Available
+
+**Purpose:** Allow running `bench` via sudo for production setup.
+
+**Command:**
+```bash
+sudo ln -s /home/[frappe-user]/.local/bin/bench /usr/local/bin/bench
+```
+
+**Verify:**
+```bash
+which bench
+```
+*Expected:* `/usr/local/bin/bench`.
+
+---
+
+## Stage 15 — Production Setup (Supervisor + Nginx + Ansible)
+
+**Purpose:** Configures Frappe to run as a managed service that auto-starts and auto-restarts.
+
+**Commands:**
+```bash
+sudo apt update
+sudo apt install ansible -y
+sudo apt install supervisor -y
+
+sudo bench setup production [frappe-user]
+sudo bench setup role fail2ban
+```
+
+**Verify:**
+```bash
+ansible --version
+sudo supervisorctl status
+```
+*Expected:* all `frappe-bench-*` processes show `RUNNING`.
+
+---
+
+## Stage 16 — Configure Supervisor
+
+**Purpose:** Supervisor keeps all Frappe processes (web, workers, scheduler) alive.
+
+**Commands:**
+```bash
+bench setup supervisor
+sudo cp config/supervisor.conf /etc/supervisor/conf.d/frappe.conf
+sudo supervisorctl reread
+sudo supervisorctl update
+sudo supervisorctl start all
+```
+
+**Verify:**
+```bash
+sudo supervisorctl status
+```
+*Expected:* all entries `RUNNING`.
+
+---
+
+## Stage 17 — Configure Nginx
+
+**Purpose:** Generates the Nginx config for Frappe and enables it.
+
+**Commands:**
+```bash
+bench setup nginx
+sudo cp config/nginx.conf /etc/nginx/conf.d/frappe.conf
+sudo nginx -t
+sudo systemctl reload nginx
+sudo systemctl start nginx
+```
+
+**If `sudo nginx -t` fails — clean up conflicting configs:**
+```bash
+ls /etc/nginx/conf.d/
+ls /etc/nginx/sites-enabled/
+
+sudo rm /etc/nginx/conf.d/frappe.conf
+sudo rm /etc/nginx/conf.d/frappe-bench.conf
+sudo rm /etc/nginx/sites-enabled/frappe-bench
+sudo rm /etc/nginx/sites-available/frappe-bench
+
+sudo nginx -t
+sudo systemctl restart nginx
+```
+
+**Verify:**
+```bash
+sudo nginx -t
+ss -tulnp | grep -E "80|8000"
+```
+*Expected:* `syntax is ok` / `test is successful`, and ports 80/8000 listening.
+
+---
+
+## Stage 18 — Firewall (UFW)
+
+**Purpose:** Open only the ports we need.
+
+> **First** add an inbound rule on your cloud host (AWS security group / Azure NSG) for the server IP.
+
+**Commands:**
+```bash
+sudo ufw allow 22
+sudo ufw allow 80
+sudo ufw allow 443
+sudo ufw allow 8000
+sudo ufw enable
+```
+
+**Verify:**
+```bash
+sudo ufw status
+```
+*Expected:* rules listed as `ALLOW`.
+
+---
+
+## Stage 19 — Domain Mapping
+
+**Purpose:** Point your domain at the site, so it serves on the public hostname.
+
+**Step 1 — confirm DNS points to your server:**
+```bash
+ping semicon.aizzentec.ai
+dig semicon.aizzentec.ai +short      # expect your server's public IP
+curl -I http://semicon.aizzentec.ai  # expect HTTP/1.1 200 OK
+```
+
+**Step 2 — add the domain to the site:**
+```bash
+bench use semicon
+bench config dns_multitenant on
+bench set-config -g host_name https://semicon.aizzentec.ai
+bench setup add-domain semicon.aizzentec.ai
+bench setup nginx
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+**If you see:** `unknown log format "main" in /etc/nginx/conf.d/frappe-bench.conf` — add the `main` log format:
+```bash
+sudo nano /etc/nginx/nginx.conf
+```
+Inside the `http { ... }` block:
+```nginx
+log_format main '$remote_addr - $remote_user [$time_local] "$request" '
+                '$status $body_bytes_sent "$http_referer" '
+                '"$http_user_agent" "$http_x_forwarded_for"';
+
+access_log /var/log/nginx/access.log main;
+```
+Then:
+```bash
+sudo nginx -t
+sudo systemctl restart nginx
+```
+
+**Verify:**
+```bash
+bench --site semicon show-config | grep domain
+curl -I http://semicon.aizzentec.ai
+```
+*Expected:* `HTTP/1.1 200 OK` from your domain.
+
+---
+
+## Stage 20 — SSL with Let's Encrypt (Certbot)
+
+**Purpose:** Enable HTTPS using a free Let's Encrypt certificate.
+
+**Install certbot (if missing):**
+```bash
+sudo apt update
+sudo apt install snapd -y
+sudo snap install core
+sudo snap refresh core
+sudo snap install --classic certbot
+sudo ln -s /snap/bin/certbot /usr/bin/certbot
+```
+
+**Verify certbot:**
+```bash
+certbot --version
+```
+
+**Issue the certificate:**
+```bash
+dig +short semicon.aizzentec.ai            # must point to this server
+sudo certbot certonly --nginx -d semicon.aizzentec.ai
+sudo ls -l /etc/letsencrypt/live/semicon.aizzentec.ai
+```
+
+**Attach the cert to the Frappe site:**
+```bash
+cd ~/frappe-bench
+bench set-ssl-certificate semicon /etc/letsencrypt/live/semicon.aizzentec.ai/fullchain.pem
+bench set-ssl-key semicon /etc/letsencrypt/live/semicon.aizzentec.ai/privkey.pem
+bench setup nginx
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+**Force HTTPS:**
+```bash
+bench set-config -g force_https true
+sudo systemctl reload nginx
+```
+
+**Verify:**
+```bash
+curl -I https://semicon.aizzentec.ai
+```
+*Expected:* `HTTP/2 200`.
+
+---
+
+## Stage 21 — Final Health Check
+
+Run these to confirm the full stack is up:
+
+```bash
+sudo systemctl status nginx          # active (running)
+sudo systemctl status mariadb        # active (running)
+sudo systemctl status redis-server   # active (running)
+sudo supervisorctl status            # all RUNNING
+bench --site all list-apps           # apps visible
+curl -I https://<your-domain>        # HTTP/2 200
+```
+
+If all checks pass — your ERPNext is live.
+
+---
+
+## Quick Troubleshooting
+
+| Problem | Try |
+|---|---|
+| `bench` not found after install | `source ~/.bashrc` then `pipx ensurepath` |
+| `wkhtmltopdf` no candidate | Install the `.deb` from Stage 6 |
+| Nginx `unknown log format "main"` | Add `log_format main ...` in `/etc/nginx/nginx.conf` |
+| `supervisorctl` says STOPPED | `sudo supervisorctl start all` and check `~/frappe-bench/logs/` |
+| Site loads on IP but not domain | Re-check DNS (`dig +short <domain>`) and `bench setup add-domain` |
+| SSL 502 / not loading | Confirm `/etc/letsencrypt/live/<domain>/` files exist; re-run `bench setup nginx` |

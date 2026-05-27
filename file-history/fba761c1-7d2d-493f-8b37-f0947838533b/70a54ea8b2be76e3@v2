@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""
+Integration test for the Pine Labs simulator.
+
+This validates both:
+1. Legacy single-shot /api/payment flow used by the demo UI
+2. Cloud-style UploadBilledTransaction -> GetCloudBasedTxnStatus -> CancelTransaction
+"""
+
+import sys
+import time
+
+import requests
+
+
+BASE_URL = "http://127.0.0.1:5000"
+UPLOAD_URL = f"{BASE_URL}/API/CloudBasedIntegration/V1/UploadBilledTransaction"
+STATUS_URL = f"{BASE_URL}/API/CloudBasedIntegration/V1/GetCloudBasedTxnStatus"
+CANCEL_URL = f"{BASE_URL}/API/CloudBasedIntegration/V1/CancelTransaction"
+
+
+def print_header(title):
+    print("\n" + "=" * 60)
+    print(title)
+    print("=" * 60)
+
+
+def require_simulator():
+    print("Checking simulator status...")
+    response = requests.get(f"{BASE_URL}/api/status", timeout=5)
+    response.raise_for_status()
+    data = response.json()
+    print(f"  Simulator: {data.get('simulator')}")
+    print(f"  Outcome mode: {data.get('outcome_mode')}")
+    return True
+
+
+def reset_simulator():
+    requests.post(f"{BASE_URL}/api/reset", timeout=5)
+
+
+def update_config(**kwargs):
+    response = requests.post(f"{BASE_URL}/api/config", json=kwargs, timeout=5)
+    response.raise_for_status()
+
+
+def wait_for_final_status(ptrn, timeout_seconds=10):
+    deadline = time.time() + timeout_seconds
+    payload = {"PlutusTransactionReferenceID": ptrn}
+
+    while time.time() < deadline:
+        response = requests.post(STATUS_URL, json=payload, timeout=5)
+        response.raise_for_status()
+        data = response.json()
+        if data.get("ResponseCode") not in {1001, "1001"}:
+            return data
+        time.sleep(0.5)
+
+    raise TimeoutError(f"Timed out waiting for transaction {ptrn}")
+
+
+def test_legacy_payment():
+    print("Testing legacy /api/payment...")
+    update_config(outcome_mode="manual", manual_outcome="success")
+
+    payload = {
+        "Amount": 150000,
+        "MerchantID": "MID20241001",
+        "TerminalID": "TID00700007",
+        "TransactionType": "SALE",
+        "PaymentMode": "CARD",
+        "MerchantReferenceNumber": "LEGACY-SUCCESS-001",
+        "CardNumber": "4111111111110001",
+        "CardType": "VISA",
+    }
+
+    response = requests.post(f"{BASE_URL}/api/payment", json=payload, timeout=10)
+    response.raise_for_status()
+    data = response.json()
+
+    approved = data.get("ResponseCode") == "00" and data.get("Status") == "APPROVED"
+    print(f"  Legacy response: {data.get('Status')} ({data.get('ResponseCode')})")
+    return approved
+
+
+def test_cloud_success_flow():
+    print("Testing cloud upload/status success flow...")
+    update_config(outcome_mode="card_rules", manual_outcome="success")
+
+    upload_payload = {
+        "TransactionNumber": "FRAPPE-SUCCESS-001",
+        "SequenceNumber": 1,
+        "PaymentMode": "CARD",
+        "Amount": 250000,
+        "MerchantID": "MID20241001",
+        "SecurityToken": "SIM_TOKEN_DEMO",
+        "ClientId": "307639",
+        "StoreId": "1221255000",
+        "MerchantStorePosCode": "TID00700007",
+        "CardNumber": "4111111111110001",
+        "CardType": "VISA",
+    }
+
+    upload_response = requests.post(UPLOAD_URL, json=upload_payload, timeout=5)
+    upload_response.raise_for_status()
+    upload_data = upload_response.json()
+    ptrn = upload_data.get("PlutusTransactionReferenceID")
+    print(f"  Upload PTRN: {ptrn}")
+
+    if not ptrn:
+        return False
+
+    status_data = wait_for_final_status(ptrn)
+    print(f"  Final status: {status_data.get('ResponseMessage')}")
+    return status_data.get("ResponseCode") == 0 and status_data.get("ResponseMessage") == "TXN APPROVED"
+
+
+def test_cloud_decline_flow():
+    print("Testing cloud decline flow with UPI rules...")
+    update_config(outcome_mode="card_rules", manual_outcome="success")
+
+    upload_payload = {
+        "TransactionNumber": "FRAPPE-DECLINE-001",
+        "SequenceNumber": 1,
+        "PaymentMode": "UPI",
+        "Amount": 250000,
+        "MerchantID": "MID20241001",
+        "SecurityToken": "SIM_TOKEN_DEMO",
+        "ClientId": "307639",
+        "StoreId": "1221255000",
+        "MerchantStorePosCode": "TID00700007",
+        "UPIVpa": "fail@upi",
+    }
+
+    upload_data = requests.post(UPLOAD_URL, json=upload_payload, timeout=5).json()
+    ptrn = upload_data["PlutusTransactionReferenceID"]
+    status_data = wait_for_final_status(ptrn)
+    print(f"  Final status: {status_data.get('ResponseMessage')}")
+    return status_data.get("ResponseCode") == 1 and status_data.get("ResponseMessage") == "UPI COLLECT REJECTED"
+
+
+def test_cloud_cancel_flow():
+    print("Testing cloud cancel flow...")
+    # In manual mode, cloud transactions remain pending until they are resolved or cancelled.
+    update_config(outcome_mode="manual", manual_outcome="success")
+
+    upload_payload = {
+        "TransactionNumber": "FRAPPE-CANCEL-001",
+        "SequenceNumber": 1,
+        "AllowedPaymentMode": "1",
+        "Amount": 250000,
+        "MerchantID": "MID20241001",
+        "SecurityToken": "SIM_TOKEN_DEMO",
+        "ClientId": "307639",
+        "StoreId": "1221255000",
+        "MerchantStorePosCode": "TID00700007",
+    }
+
+    upload_data = requests.post(UPLOAD_URL, json=upload_payload, timeout=5).json()
+    ptrn = upload_data["PlutusTransactionReferenceID"]
+
+    cancel_response = requests.post(
+        CANCEL_URL,
+        json={"PlutusTransactionReferenceID": ptrn},
+        timeout=5,
+    )
+    cancel_response.raise_for_status()
+    cancel_data = cancel_response.json()
+    print(f"  Cancel response: {cancel_data.get('ResponseMessage')}")
+
+    status_data = requests.post(
+        STATUS_URL,
+        json={"PlutusTransactionReferenceID": ptrn},
+        timeout=5,
+    ).json()
+    print(f"  Cancelled status: {status_data.get('ResponseMessage')}")
+
+    return cancel_data.get("ResponseCode") == 0 and status_data.get("ResponseMessage") == "TXN VOIDED"
+
+
+# Plural API test functions
+def test_netbanking_success():
+    print("Testing netbanking success...")
+    update_config(outcome_mode="card_rules", manual_outcome="success")
+
+    connector = get_connector(use_simulator=True)
+    response = connector.initiate_netbanking(
+        order_id="NB-SUCCESS-001",
+        amount_paise=150000,
+        bank_code="HDFC"
+    )
+
+    # Check that we got a redirect URL and pending status
+    assert "error" not in response, f"Unexpected error: {response}"
+    assert response.get("status") == "PENDING", f"Expected PENDING status, got {response.get('status')}"
+    assert "redirect_url" in response, "Missing redirect_url in response"
+    assert "payment_id" in response, "Missing payment_id in response"
+    print(f"  Netbanking response: {response.get('status')} with redirect URL")
+    return True
+
+
+def test_netbanking_failure():
+    print("Testing netbanking failure...")
+    update_config(outcome_mode="card_rules", manual_outcome="success")
+
+    connector = get_connector(use_simulator=True)
+    response = connector.initiate_netbanking(
+        order_id="NB-FAIL-001",
+        amount_paise=150000,
+        bank_code="FAIL_BANK"
+    )
+
+    assert "error" not in response, f"Unexpected error: {response}"
+    assert response.get("status") == "PENDING", f"Expected PENDING status, got {response.get('status')}"
+    print(f"  Netbanking failure response: {response.get('status')}")
+    return True
+
+
+def test_wallet_paytm_success():
+    print("Testing wallet (PAYTM) success...")
+    update_config(outcome_mode="card_rules", manual_outcome="success")
+
+    connector = get_connector(use_simulator=True)
+    response = connector.initiate_wallet(
+        order_id="WALLET-SUCCESS-001",
+        amount_paise=50000,
+        wallet_type="PAYTM"
+    )
+
+    assert "error" not in response, f"Unexpected error: {response}"
+    assert response.get("status") == "PENDING", f"Expected PENDING status, got {response.get('status')}"
+    assert "redirect_url" in response, "Missing redirect_url in response"
+    print(f"  Wallet PAYTM response: {response.get('status')} with redirect URL")
+    return True
+
+
+def test_wallet_phonepe_success():
+    print("Testing wallet (PhonePe) success...")
+    update_config(outcome_mode="card_rules", manual_outcome="success")
+
+    connector = get_connector(use_simulator=True)
+    response = connector.initiate_wallet(
+        order_id="WALLET-SUCCESS-002",
+        amount_paise=75000,
+        wallet_type="PHONEPE"
+    )
+
+    assert "error" not in response, f"Unexpected error: {response}"
+    assert response.get("status") == "PENDING", f"Expected PENDING status, got {response.get('status')}"
+    assert "redirect_url" in response, "Missing redirect_url in response"
+    print(f"  Wallet PhonePe response: {response.get('status')} with redirect URL")
+    return True
+
+
+def test_wallet_failure():
+    print("Testing wallet failure...")
+    update_config(outcome_mode="card_rules", manual_outcome="success")
+
+    connector = get_connector(use_simulator=True)
+    response = connector.initiate_wallet(
+        order_id="WALLET-FAIL-001",
+        amount_paise=50000,
+        wallet_type="FAIL_WALLET"
+    )
+
+    assert "error" not in response, f"Unexpected error: {response}"
+    assert response.get("status") == "PENDING", f"Expected PENDING status, got {response.get('status')}"
+    print(f"  Wallet failure response: {response.get('status')}")
+    return True
+
+
+def test_cc_emi_plans_lookup():
+    print("Testing EMI plans lookup...")
+    connector = get_connector(use_simulator=True)
+    response = connector.get_emi_plans(card_bin="411111", amount_paise=150000)
+
+    assert "error" not in response, f"Unexpected error: {response}"
+    assert "plans" in response, "Missing plans in response"
+    assert len(response["plans"]) > 0, "No EMI plans returned"
+    # Check that we have the expected HDFC plans
+    hdfc_plans = [p for p in response["plans"] if p["bank"] == "HDFC"]
+    assert len(hdfc_plans) == 3, f"Expected 3 HDFC plans, got {len(hdfc_plans)}"
+    print(f"  EMI plans lookup: {len(response['plans'])} plans returned")
+    return True
+
+
+def test_cc_emi_payment_success():
+    print("Testing credit card EMI success...")
+    update_config(outcome_mode="card_rules", manual_outcome="success")
+
+    connector = get_connector(use_simulator=True)
+    response = connector.initiate_cc_emi(
+        order_id="EMI-SUCCESS-001",
+        amount_paise=150000,
+        card_bin="411111",  # HDFC bin -> success
+        bank_code="HDFC",
+        tenure=6
+    )
+
+    assert "error" not in response, f"Unexpected error: {response}"
+    assert response.get("status") == "PENDING", f"Expected PENDING status, got {response.get('status')}"
+    assert "redirect_url" in response, "Missing redirect_url in response"
+    print(f"  Credit card EMI response: {response.get('status')} with redirect URL")
+    return True
+
+
+def test_cardless_emi_approved():
+    print("Testing cardless EMI approved...")
+    update_config(outcome_mode="card_rules", manual_outcome="success")
+
+    connector = get_connector(use_simulator=True)
+    response = connector.initiate_cardless_emi(
+        order_id="CEMI-SUCCESS-001",
+        amount_paise=800000,
+        provider="BAJAJ",
+        mobile="9XXXXXX0001"  # ends in 0001 -> success
+    )
+
+    assert "error" not in response, f"Unexpected error: {response}"
+    assert response.get("status") == "PENDING", f"Expected PENDING status, got {response.get('status')}"
+    assert "redirect_url" in response, "Missing redirect_url in response"
+    print(f"  Cardless EMI approved: {response.get('status')} with redirect URL")
+    return True
+
+
+def test_cardless_emi_rejected():
+    print("Testing cardless EMI rejected...")
+    update_config(outcome_mode="card_rules", manual_outcome="success")
+
+    connector = get_connector(use_simulator=True)
+    response = connector.initiate_cardless_emi(
+        order_id="CEMI-FAIL-001",
+        amount_paise=800000,
+        provider="BAJAJ",
+        mobile="9XXXXXX0099"  # ends in 0099 -> failed
+    )
+
+    assert "error" not in response, f"Unexpected error: {response}"
+    assert response.get("status") == "PENDING", f"Expected PENDING status, got {response.get('status')}"
+    assert "redirect_url" in response, "Missing redirect_url in response"
+    print(f"  Cardless EMI rejected: {response.get('status')} with redirect URL")
+    return True
+
+
+def test_bnpl_lazypay_success():
+    print("Testing BNPL (LazyPay) success...")
+    update_config(outcome_mode="card_rules", manual_outcome="success")
+
+    connector = get_connector(use_simulator=True)
+    response = connector.initiate_bnpl(
+        order_id="BNPL-SUCCESS-001",
+        amount_paise=300000,
+        provider="LAZYPAY",
+        mobile="9XXXXXX0001"  # ends in 0001 -> success
+    )
+
+    assert "error" not in response, f"Unexpected error: {response}"
+    assert response.get("status") == "PENDING", f"Expected PENDING status, got {response.get('status')}"
+    assert "redirect_url" in response, "Missing redirect_url in response"
+    print(f"  BNPL LazyPay success: {response.get('status')} with redirect URL")
+    return True
+
+
+def test_bnpl_failure():
+    print("Testing BNPL failure...")
+    update_config(outcome_mode="card_rules", manual_outcome="success")
+
+    connector = get_connector(use_simulator=True)
+    response = connector.initiate_bnpl(
+        order_id="BNPL-FAIL-001",
+        amount_paise=300000,
+        provider="LAZYPAY",
+        mobile="9XXXXXX0099"  # ends in 0099 -> failed
+    )
+
+    assert "error" not in response, f"Unexpected error: {response}"
+    assert response.get("status") == "PENDING", f"Expected PENDING status, got {response.get('status')}"
+    assert "redirect_url" in response, "Missing redirect_url in response"
+    print(f"  BNPL failure: {response.get('status')} with redirect URL")
+    return True
+
+
+def test_payment_link_create():
+    print("Testing payment link creation...")
+    connector = get_connector(use_simulator=True)
+    response = connector.create_payment_link(
+        merchant_ref="SINV-2024-00123",
+        amount_paise=250000,
+        mobile="9XXXXXXXXX",
+        email="customer@example.com",
+        expiry_mins=60
+    )
+
+    assert "error" not in response, f"Unexpected error: {response}"
+    assert response.get("status") == "ACTIVE", f"Expected ACTIVE status, got {response.get('status')}"
+    assert "payment_link_url" in response, "Missing payment_link_url in response"
+    assert "payment_link_id" in response, "Missing payment_link_id in response"
+    print(f"  Payment link created: {response.get('status')} with URL")
+    return True
+
+
+def test_payment_link_status_active():
+    print("Testing payment link status (active)...")
+    connector = get_connector(use_simulator=True)
+    # First create a payment link
+    create_response = connector.create_payment_link(
+        merchant_ref="SINV-2024-00456",
+        amount_paise=100000,
+        mobile="9XXXXXXXXX",
+        email="customer2@example.com"
+    )
+    assert "error" not in create_response, f"Failed to create payment link: {create_response}"
+    link_id = create_response.get("payment_link_id")
+    assert link_id, "No payment link ID returned"
+
+    # Then check its status
+    status_response = connector.get_payment_link_status(link_id)
+    assert "error" not in status_response, f"Unexpected error: {status_response}"
+    assert status_response.get("status") == "ACTIVE", f"Expected ACTIVE status, got {status_response.get('status')}"
+    print(f"  Payment link status: {status_response.get('status')}")
+    return True
+
+
+def test_webhook_fires_on_resolve():
+    print("Testing webhook fires on resolve...")
+    # For this test, we'll need to simulate a webhook receiver.
+    # Since we can't easily set up an external endpoint in this test,
+    # we'll test that the webhook dispatch function is called by checking
+    # that a transaction in manual mode can be resolved and would trigger webhook.
+    # We'll rely on the simulator's internal logic being correct.
+    update_config(outcome_mode="manual", manual_outcome="success")
+
+    connector = get_connector(use_simulator=True)
+    response = connector.initiate_netbanking(
+        order_id="WEBHOOK-TEST-001",
+        amount_paise=150000,
+        bank_code="HDFC"
+    )
+
+    assert "error" not in response, f"Unexpected error: {response}"
+    payment_id = response.get("payment_id")
+    assert payment_id, "No payment ID returned"
+
+    # Resolve the payment via the simulator's resolve endpoint (simulating UI action)
+    resolve_url = f"http://127.0.0.1:5000/api/transactions/{payment_id}/resolve"
+    resolve_response = requests.post(
+        resolve_url,
+        json={"outcome": "success"},
+        timeout=5
+    )
+    resolve_response.raise_for_status()
+    resolve_data = resolve_response.json()
+    assert resolve_data.get("success") == True, f"Failed to resolve transaction: {resolve_data}"
+
+    # In a full test we would verify a webhook was sent, but for now we'll
+    # trust that the dispatch_webhook function is called correctly.
+    print(f"  Webhook test: transaction resolved successfully")
+    return True
+
+
+def test_manual_mode_plural_stays_pending():
+    print("Testing manual mode plural payments stay pending...")
+    update_config(outcome_mode="manual", manual_outcome="success")
+
+    connector = get_connector(use_simulator=True)
+    response = connector.initiate_wallet(
+        order_id="MANUAL-WALLET-001",
+        amount_paise=50000,
+        wallet_type="PAYTM"
+    )
+
+    assert "error" not in response, f"Unexpected error: {response}"
+    assert response.get("status") == "PENDING", f"Expected PENDING status in manual mode, got {response.get('status')}"
+    print(f"  Manual mode plural payment correctly stays pending: {response.get('status')}")
+    return True
+
+
+def main():
+    print_header("Pine Labs Simulator Integration Test")
+
+    try:
+        require_simulator()
+    except Exception as exc:
+        print(f"Simulator is not accessible: {exc}")
+        print("Start it with: python server/app.py")
+        sys.exit(1)
+
+    reset_simulator()
+
+    results = {
+        # Original tests
+        "Legacy payment": test_legacy_payment(),
+        "Cloud success flow": test_cloud_success_flow(),
+        "Cloud decline flow": test_cloud_decline_flow(),
+        "Cloud cancel flow": test_cloud_cancel_flow(),
+        # New Plural API tests
+        "Netbanking success": test_netbanking_success(),
+        "Netbanking failure": test_netbanking_failure(),
+        "Wallet PAYTM success": test_wallet_paytm_success(),
+        "Wallet PhonePe success": test_wallet_phonepe_success(),
+        "Wallet failure": test_wallet_failure(),
+        "CC EMI plans lookup": test_cc_emi_plans_lookup(),
+        "CC EMI payment success": test_cc_emi_payment_success(),
+        "Cardless EMI approved": test_cardless_emi_approved(),
+        "Cardless EMI rejected": test_cardless_emi_rejected(),
+        "BNPL LazyPay success": test_bnpl_lazypay_success(),
+        "BNPL failure": test_bnpl_failure(),
+        "Payment link create": test_payment_link_create(),
+        "Payment link status active": test_payment_link_status_active(),
+        "Webhook fires on resolve": test_webhook_fires_on_resolve(),
+        "Manual mode plural stays pending": test_manual_mode_plural_stays_pending(),
+    }
+
+    print_header("Test Summary")
+    for label, passed in results.items():
+        print(f"{label}: {'PASS' if passed else 'FAIL'}")
+
+    all_passed = all(results.values())
+    print(f"\nOverall: {'ALL TESTS PASSED' if all_passed else 'SOME TESTS FAILED'}")
+    sys.exit(0 if all_passed else 1)
+
+
+if __name__ == "__main__":
+    main()

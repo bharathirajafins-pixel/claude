@@ -1,0 +1,30 @@
+import frappe
+from pinelabs_fin.api.customer_contact import resolve_from_config
+
+
+def run():
+	settings = frappe.get_single("Pinelabs Settings")
+	configured = False
+	for row in (settings.payable_doctypes or []):
+		if row.doctype_name == "Sales Invoice":
+			row.mobile_fetch_from = "Linked DocType"
+			row.mobile_link_field = "customer"
+			row.mobile_linked_doctype = "Customer"
+			row.mobile_linked_field = "mobile_no"
+			row.email_fetch_from = "Linked DocType"
+			row.email_link_field = "customer"
+			row.email_linked_doctype = "Customer"
+			row.email_linked_field = "email_id"
+			configured = True
+	settings.flags.ignore_mandatory = True
+	settings.save(ignore_permissions=True)
+	frappe.db.commit()
+	print("configured Sales Invoice mapping:", configured)
+
+	rows = frappe.get_all("Sales Invoice", limit=1, fields=["name", "customer"])
+	if not rows:
+		print("no Sales Invoice rows on this site")
+		return
+	doc = frappe.get_doc("Sales Invoice", rows[0].name)
+	print(f"invoice: {doc.name} customer: {doc.customer}")
+	print("resolved:", resolve_from_config(doc))

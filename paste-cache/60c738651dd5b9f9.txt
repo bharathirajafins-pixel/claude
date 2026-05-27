@@ -1,0 +1,318 @@
+# Pine Labs × Frappe — Pay by Link Implementation Plan
+
+---
+
+## Overview
+
+Pay by Link is the simplest Pine Labs payment mode to integrate into Frappe.
+No terminal or redirect handling is needed — Frappe calls the Pine Labs API to
+generate a short payment URL, sends it to the customer, and waits for a webhook
+confirmation to auto-submit the DocType.
+
+---
+
+## End-to-End Flow
+
+### Phase 1 — Initiation (Frappe triggers link generation)
+
+| Step | Actor | Action | Detail |
+|------|-------|--------|--------|
+| 1 | Frappe UI | User opens DocType & clicks "Generate Pay Link" | Sales Invoice / Payment Request / custom DocType — custom button in form toolbar |
+| 2 | Frappe Backend | Python calls Pine Labs Payment Link API | POST /api/pay/v1/payment-links — sends amount, expiry, merchant_ref, customer mobile/email |
+| 3 | Pine Labs | Returns short payment URL + order_id | e.g. https://pay.pinelabs.com/link/XYZ123 — Frappe saves URL in custom field |
+| 4 | Frappe | Sends link to customer via SMS / Email | Uses frappe.sendmail() or SMS gateway hook — link also shown in DocType |
+
+### Phase 2 — Customer Action (Customer pays via shared link)
+
+| Step | Actor | Action | Detail |
+|------|-------|--------|--------|
+| 5 | Customer | Opens link & chooses payment method | Pine Labs hosted page — UPI / Card / Wallet / Net Banking — no Frappe involvement |
+| 6 | Bank / Provider | Authorizes & debits the amount | Payment confirmed with bank / UPI / wallet — Pine Labs reconciles transaction |
+
+### Phase 3 — Completion (Webhook arrives → Frappe auto-submits)
+
+| Step | Actor | Action | Detail |
+|------|-------|--------|--------|
+| 7 | Pine Labs Cloud | Sends signed webhook to Frappe | POST /api/method/pinelabs_integration.api.webhook_handler.handle |
+| 8 | Frappe Backend | Validates signature & matches DocType | SHA256 HMAC check → find doc by merchant_payment_reference → set payment_status = Paid |
+| 9 | Frappe | DocType auto-submitted | doc.submit() → GL entries, stock update, Payment Entry created automatically |
+
+---
+
+## What to Create in Frappe
+
+### 1. Custom Fields — Add to Existing DocTypes
+
+Add these fields via Customize Form in Frappe:
+
+**Sales Invoice**
+
+| Field Label | Field Type | Options / Notes |
+|-------------|------------|-----------------|
+| Payment Link URL | Data | Read Only |
+| Pine Labs Order ID | Data | Read Only |
+| Payment Status | Select | Pending, Paid, Failed |
+| Link Expiry | Datetime | — |
+
+**Payment Request**
+
+| Field Label | Field Type | Options / Notes |
+|-------------|------------|-----------------|
+| Payment Link URL | Data | Read Only |
+| Pine Labs Order ID | Data | Read Only |
+
+---
+
+### 2. New DocType — Pine Labs Payment Log
+
+Create this DocType to log every transaction for reconciliation and audit.
+
+| Field Name | Field Type | Purpose |
+|------------|------------|---------|
+| merchant_ref | Data | Links to Frappe doc name (e.g. SINV-2024-0123) |
+| pine_order_id | Data | Pine Labs order reference |
+| payment_link | Data | Short URL sent to customer |
+| amount | Currency | Transaction amount |
+| status | Select | Pending / Paid / Failed / Expired |
+| payment_mode | Data | UPI / Card / Wallet — populated from webhook |
+| webhook_payload | Long Text | Raw JSON stored for audit trail |
+
+---
+
+### 3. Python Files to Create
+
+```
+pinelabs_integration/
+  ├── __init__.py
+  ├── api/
+  │   ├── payment_link.py       ← generates Pay by Link via Pine Labs API
+  │   ├── webhook_handler.py    ← receives and processes Pine Labs callbacks
+  │   └── signature.py          ← SHA256 HMAC signature validator
+  ├── hooks.py                  ← registers API endpoints
+  └── config.py                 ← API keys, base URL, environment
+```
+
+---
+
+### 4. Client Script — "Generate Pay Link" Button
+
+Add this as a Client Script on Sales Invoice in Frappe:
+
+```javascript
+frappe.ui.form.on('Sales Invoice', {
+    refresh(frm) {
+        if (frm.doc.docstatus === 1) {
+            frm.add_custom_button('Generate Pay Link', () => {
+                frappe.call({
+                    method: 'pinelabs_integration.api.payment_link.generate',
+                    args: { docname: frm.docname },
+                    callback(r) {
+                        if (r.message) {
+                            frm.reload_doc();
+                            frappe.msgprint('Payment link generated and sent to customer.');
+                        }
+                    }
+                });
+            });
+        }
+    }
+});
+```
+
+---
+
+## Field Mapping
+
+### Frappe → Pine Labs API Request Payload
+
+| Pine Labs Field | Frappe Source | Notes |
+|-----------------|---------------|-------|
+| merchant_payment_reference | doc.name | e.g. SINV-2024-0123 |
+| amount.value | doc.outstanding_amount × 100 | Must be in paise (multiply by 100) |
+| amount.currency | "INR" | Hardcoded |
+| expiry_in_minutes | settings.link_expiry_minutes | Default: 1440 (24 hours) |
+| description | "Payment for " + doc.name | Shown on Pine Labs checkout page |
+| customer.mobile | doc.contact_mobile | From linked Contact |
+| customer.email | doc.contact_email | From linked Contact |
+| customer.name | doc.customer_name | Billing name |
+| callback_url | site_url + "/api/method/..." | Webhook endpoint URL |
+
+### Sample API Payload
+
+```json
+{
+  "merchant_payment_reference": "SINV-2024-00123",
+  "amount": {
+    "value": 250000,
+    "currency": "INR"
+  },
+  "expiry_in_minutes": 1440,
+  "description": "Payment for SINV-2024-00123",
+  "customer": {
+    "mobile": "9XXXXXXXXX",
+    "email": "customer@example.com",
+    "name": "Customer Name"
+  },
+  "callback_url": "https://yourdomain.com/api/method/pinelabs_integration.api.webhook_handler.handle"
+}
+```
+
+### Pine Labs API Response → Frappe Fields
+
+| Pine Labs Response Field | Frappe Custom Field | Action |
+|--------------------------|---------------------|--------|
+| payment_link_url | custom_payment_link_url | Save + show in form |
+| order_id | custom_pine_order_id | Save for tracking |
+| expiry_time | custom_link_expiry | Save for display |
+
+### Webhook Payload → Frappe Action
+
+| Webhook Field | Frappe Action | Condition |
+|---------------|---------------|-----------|
+| payment_status = SUCCESS | Set Paid + Submit doc | If docstatus = 0 or 1 |
+| payment_status = FAILURE | Set Failed — do NOT submit | Log failure reason |
+| payment_mode | Log in Pine Labs Payment Log | UPI / Card / Wallet etc. |
+| transaction_id | Store in Payment Entry reference | For bank reconciliation |
+| merchant_payment_reference | Match to doc.name | Key for finding the DocType |
+
+---
+
+## Webhook Handler
+
+### Register in hooks.py
+
+No special config needed — use the `@frappe.whitelist` decorator on the handler function.
+
+### webhook_handler.py — Full Structure
+
+```python
+import frappe
+import hmac
+import hashlib
+import json
+
+@frappe.whitelist(allow_guest=True)
+def handle():
+    payload = frappe.request.get_json()
+    secret  = frappe.conf.get("pine_webhook_secret")
+
+    # 1. Validate SHA256 signature
+    sig      = frappe.request.headers.get("X-Verify")
+    expected = hmac.new(
+        secret.encode(),
+        json.dumps(payload).encode(),
+        hashlib.sha256
+    ).hexdigest()
+
+    if sig != expected:
+        frappe.throw("Invalid signature", frappe.AuthenticationError)
+
+    # 2. Match Frappe document
+    ref     = payload["merchant_payment_reference"]
+    status  = payload["payment_status"]
+    doctype = get_doctype_from_ref(ref)   # helper to determine DocType from name prefix
+    doc     = frappe.get_doc(doctype, ref)
+
+    # 3. Update payment status and submit
+    if status == "SUCCESS":
+        doc.db_set("custom_payment_status", "Paid")
+        if doc.docstatus == 0:
+            doc.submit()
+
+    elif status == "FAILURE":
+        doc.db_set("custom_payment_status", "Failed")
+
+    # 4. Log transaction to Pine Labs Payment Log
+    log_transaction(payload)
+
+    return {"status": "ok"}
+
+
+def get_doctype_from_ref(ref):
+    # Determine DocType based on document name prefix
+    if ref.startswith("SINV"):
+        return "Sales Invoice"
+    elif ref.startswith("PAY-REQ"):
+        return "Payment Request"
+    return "Sales Invoice"
+
+
+def log_transaction(payload):
+    log = frappe.new_doc("Pine Labs Payment Log")
+    log.merchant_ref    = payload.get("merchant_payment_reference")
+    log.pine_order_id   = payload.get("order_id")
+    log.status          = payload.get("payment_status")
+    log.payment_mode    = payload.get("payment_mode", "")
+    log.webhook_payload = json.dumps(payload, indent=2)
+    log.insert(ignore_permissions=True)
+    frappe.db.commit()
+```
+
+### Webhook URL to Register with Pine Labs
+
+| Environment | URL |
+|-------------|-----|
+| Production | https://yourdomain.com/api/method/pinelabs_integration.api.webhook_handler.handle |
+| Development (ngrok) | https://xxxx.ngrok.io/api/method/pinelabs_integration.api.webhook_handler.handle |
+| Signature Header | X-Verify (SHA256 HMAC) |
+| HTTP Method | POST — JSON body |
+| Expected Response | HTTP 200 with `{"status": "ok"}` |
+
+### site_config.json Keys to Add
+
+```json
+{
+  "pine_merchant_id":    "your_merchant_id",
+  "pine_api_key":        "your_api_key",
+  "pine_webhook_secret": "your_webhook_secret",
+  "pine_base_url":       "https://api.pinelabsonline.com",
+  "pine_env":            "sandbox"
+}
+```
+
+---
+
+## Implementation Checklist
+
+### Setup
+
+- [ ] Get Pine Labs Plural API credentials from developer.pinelabsonline.com
+- [ ] Add credentials to site_config.json (merchant_id, api_key, webhook_secret, base_url)
+- [ ] Create pinelabs_integration Frappe app — `bench new-app pinelabs_integration` then install on site
+
+### DocType & Fields
+
+- [ ] Add custom fields to Sales Invoice (payment_link_url, pine_order_id, payment_status, link_expiry)
+- [ ] Create Pine Labs Payment Log DocType with all fields listed above
+- [ ] Add same custom fields to Payment Request DocType
+
+### Python Code
+
+- [ ] Write payment_link.py — builds payload, calls Pine Labs API, saves URL back to doc
+- [ ] Write webhook_handler.py — signature check + doc match + status update + submit
+- [ ] Write signature.py — SHA256 HMAC validator using pine_webhook_secret
+
+### UI & Testing
+
+- [ ] Add Client Script on Sales Invoice — "Generate Pay Link" button
+- [ ] Register webhook URL with Pine Labs sandbox account
+- [ ] Use ngrok for local development webhook testing
+- [ ] End-to-end test in sandbox: Generate link → pay via UPI test → verify doc submits in Frappe
+- [ ] Add SMS/email sending after link generation (frappe.sendmail or SMS gateway)
+- [ ] Switch site_config to production credentials and register production webhook URL
+
+---
+
+## Key Notes
+
+- The `merchant_payment_reference` must exactly match the Frappe document name — this is how the webhook finds the right DocType to update.
+- Amount must be sent in **paise** (multiply INR value by 100) — e.g. ₹2,500 = 250000.
+- Set `expiry_in_minutes` to 1440 (24 hours) as default — expose this as a Frappe setting for flexibility.
+- The webhook endpoint must be publicly accessible — use ngrok during development.
+- Always validate the X-Verify HMAC signature before processing any webhook payload.
+- The same webhook handler can be reused for all future Pine Labs payment modes — only `payment_link.py` changes per mode.
+
+---
+
+*Pine Labs Plural API Reference: https://developer.pinelabsonline.com*
+*Frappe Framework Docs: https://frappeframework.com/docs*

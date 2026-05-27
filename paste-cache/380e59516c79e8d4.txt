@@ -1,0 +1,449 @@
+# Claude Prompt: Extend Existing Pinelabs DocType Config Child Table
+# with Customer Mobile & Email Field Mapping
+
+---
+
+## WHAT EXISTS ALREADY (Do Not Touch or Recreate)
+
+There is already a child DocType inside `Pinelabs Settings`.
+The child table currently has these fields (seen in the screenshot):
+
+| Fieldname | Type | Label |
+|-----------|------|-------|
+| `source_doctype` | Link → DocType | DocType |
+| `button_label` | Data | Button Label |
+| `show_on_docstatus` | Int | Show on Docstatus |
+| `enabled` | Check | Enabled |
+| `amount_field` | Data | Amount Field |
+| `status_field` | Data | Status Field |
+| `paid_status_value` | Data | Paid Status Value |
+| `transaction_reference_field` | Data | Transaction Reference Field |
+| `create_payment_entry` | Check | Create Payment Entry |
+
+**Do NOT recreate this child DocType. Do NOT remove or rename any existing fields.**
+Only ADD the new fields described below.
+
+---
+
+## WHAT TO ADD
+
+Extend the same child table with two new sections:
+one for **Mobile** field mapping and one for **Email** field mapping.
+
+Each section must support two modes:
+- **Direct Field** — the value sits directly on the source doc as a field
+- **Linked DocType** — the value is on another doc that the source doc links to
+
+---
+
+## NEW FIELDS TO ADD (in order, after existing fields)
+
+### Section Divider
+```
+fieldtype: Section Break
+label: Customer Contact Field Mapping
+description: Map where to read customer mobile and email from on this DocType.
+             Used by Pay by Link and other payment modes that need customer details.
+```
+
+---
+
+### Mobile Number Mapping
+
+```
+fieldname : mobile_fetch_from
+fieldtype : Select
+label     : Mobile — Fetch From
+options   : \nDirect Field\nLinked DocType
+            (first option is blank = not configured)
+description: How to get the customer's mobile number from this DocType.
+```
+
+```
+fieldname : mobile_direct_field
+fieldtype : Data
+label     : Mobile — Field Name
+depends_on: eval: doc.mobile_fetch_from == "Direct Field"
+description: Field name on this DocType that holds the mobile number.
+             Example: contact_mobile, customer_mobile, mobile_no
+```
+
+```
+fieldname : mobile_link_field
+fieldtype : Data
+label     : Mobile — Link Field (on this DocType)
+depends_on: eval: doc.mobile_fetch_from == "Linked DocType"
+description: Field on this DocType that links to the other DocType.
+             Example: contact_person, customer
+```
+
+```
+fieldname : mobile_linked_doctype
+fieldtype : Link
+options   : DocType
+label     : Mobile — Linked DocType
+depends_on: eval: doc.mobile_fetch_from == "Linked DocType"
+description: The DocType that the link field points to.
+             Example: Contact, Customer
+```
+
+```
+fieldname : mobile_linked_field
+fieldtype : Data
+label     : Mobile — Field in Linked DocType
+depends_on: eval: doc.mobile_fetch_from == "Linked DocType"
+description: Field name inside the linked DocType that holds the mobile number.
+             Example: mobile_no, phone, custom_mobile
+```
+
+---
+
+### Column Break (to place email fields side by side with mobile fields)
+
+```
+fieldtype: Column Break
+```
+
+---
+
+### Email Address Mapping
+
+```
+fieldname : email_fetch_from
+fieldtype : Select
+label     : Email — Fetch From
+options   : \nDirect Field\nLinked DocType
+            (first option is blank = not configured)
+description: How to get the customer's email address from this DocType.
+```
+
+```
+fieldname : email_direct_field
+fieldtype : Data
+label     : Email — Field Name
+depends_on: eval: doc.email_fetch_from == "Direct Field"
+description: Field name on this DocType that holds the email address.
+             Example: contact_email, customer_email, email_id
+```
+
+```
+fieldname : email_link_field
+fieldtype : Data
+label     : Email — Link Field (on this DocType)
+depends_on: eval: doc.email_fetch_from == "Linked DocType"
+description: Field on this DocType that links to the other DocType.
+             Example: contact_person, customer
+```
+
+```
+fieldname : email_linked_doctype
+fieldtype : Link
+options   : DocType
+label     : Email — Linked DocType
+depends_on: eval: doc.email_fetch_from == "Linked DocType"
+description: The DocType that the link field points to.
+             Example: Contact, Customer
+```
+
+```
+fieldname : email_linked_field
+fieldtype : Data
+label     : Email — Field in Linked DocType
+depends_on: eval: doc.email_fetch_from == "Linked DocType"
+description: Field name inside the linked DocType that holds the email address.
+             Example: email_id, email, custom_email
+```
+
+---
+
+## HOW THE FINAL CHILD TABLE ROW LOOKS (Visual Layout)
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│  DocType *          │  Button Label       │  Show on Docstatus          │
+│  Sales Invoice      │  Pay via Pinelabs   │  1                          │
+├─────────────────────┴─────────────────────┴─────────────────────────────┤
+│  ☑ Enabled                                                              │
+├─────────────────────────────────────────────────────────────────────────┤
+│  Amount Field         │  Status Field       │  Paid Status Value        │
+│  base_grand_total     │  status             │  Paid                     │
+├─────────────────────┬─────────────────────────────────────────────────  │
+│  Transaction Ref Field│  ☐ Create Payment Entry                         │
+│  (blank)              │                                                  │
+├───────────────────────────── Customer Contact Field Mapping ────────────┤
+│  MOBILE                          │  EMAIL                               │
+│  Mobile — Fetch From             │  Email — Fetch From                  │
+│  [ Linked DocType        ▼ ]     │  [ Linked DocType        ▼ ]         │
+│                                  │                                      │
+│  Mobile — Link Field             │  Email — Link Field                  │
+│  contact_person                  │  contact_person                      │
+│                                  │                                      │
+│  Mobile — Linked DocType         │  Email — Linked DocType              │
+│  Contact                         │  Contact                             │
+│                                  │                                      │
+│  Mobile — Field in Linked DocType│  Email — Field in Linked DocType     │
+│  mobile_no                       │  email_id                            │
+└──────────────────────────────────┴──────────────────────────────────────┘
+```
+
+Fields with `depends_on` will **show or hide automatically** based on the
+"Fetch From" dropdown selection — so the form stays clean.
+
+---
+
+## RESOLVER FUNCTION TO IMPLEMENT
+
+After updating the child table, implement this function in:
+`pinelabs_fin/utils/field_resolver.py`
+
+```python
+import frappe
+
+
+def get_customer_contact(doc):
+    """
+    Reads Pinelabs Settings child table (pinelabs_doctype_config or equivalent)
+    to find the mapping row that matches doc.doctype.
+
+    Returns (mobile: str, email: str).
+    Both may be empty strings if not found — never raises on missing value,
+    only raises if no mapping row exists for this doctype at all.
+
+    Usage:
+        doc = frappe.get_doc("Sales Invoice", "SINV-2024-00123")
+        mobile, email = get_customer_contact(doc)
+    """
+    settings = frappe.get_single("Pinelabs Settings")
+    mapping  = None
+
+    # Find the child table row for this doctype
+    # Replace "pinelabs_doctype_config" with the actual child table fieldname
+    for row in settings.pinelabs_doctype_config:
+        if row.source_doctype == doc.doctype and row.enabled:
+            mapping = row
+            break
+
+    if not mapping:
+        frappe.throw(
+            f"Pinelabs Settings: No active configuration row found for DocType "
+            f"'{doc.doctype}'. Please open Pinelabs Settings and add a row for "
+            f"'{doc.doctype}' in the DocType configuration table.",
+            title="Pinelabs Configuration Missing"
+        )
+
+    mobile = _resolve_value(doc, mapping, "mobile")
+    email  = _resolve_value(doc, mapping, "email")
+
+    return mobile, email
+
+
+def _resolve_value(doc, row, field_type: str) -> str:
+    """
+    field_type = "mobile" or "email"
+
+    Reads the mapping row fields and fetches the value from:
+      - the source doc directly (Direct Field mode), or
+      - a linked doc (Linked DocType mode)
+
+    Returns empty string on any missing data — never throws for missing value.
+    """
+    fetch_from    = row.get(f"{field_type}_fetch_from") or ""
+    direct_field  = row.get(f"{field_type}_direct_field") or ""
+    link_field    = row.get(f"{field_type}_link_field") or ""
+    linked_dt     = row.get(f"{field_type}_linked_doctype") or ""
+    linked_field  = row.get(f"{field_type}_linked_field") or ""
+
+    if not fetch_from:
+        return ""   # Not configured — return blank silently
+
+    if fetch_from == "Direct Field":
+        if not direct_field:
+            return ""
+        return str(doc.get(direct_field) or "")
+
+    if fetch_from == "Linked DocType":
+        if not all([link_field, linked_dt, linked_field]):
+            return ""
+
+        linked_doc_name = doc.get(link_field)
+        if not linked_doc_name:
+            return ""
+
+        try:
+            linked_doc = frappe.get_doc(linked_dt, linked_doc_name)
+            return str(linked_doc.get(linked_field) or "")
+        except frappe.DoesNotExistError:
+            return ""
+
+    return ""
+```
+
+---
+
+## WHERE TO CALL IT
+
+In your Pay by Link button handler:
+
+```python
+# pinelabs_fin/api/payment_link.py
+
+from pinelabs_fin.utils.field_resolver import get_customer_contact
+
+@frappe.whitelist()
+def generate_pay_link(doctype, docname):
+    doc = frappe.get_doc(doctype, docname)
+
+    mobile, email = get_customer_contact(doc)
+
+    if not mobile:
+        frappe.throw(
+            "Customer mobile number could not be found. "
+            "Please check Pinelabs Settings — the field mapping for "
+            f"'{doctype}' may not be configured or the field is empty on this document.",
+            title="Mobile Number Missing"
+        )
+
+    payload = {
+        "merchant_payment_link_reference": doc.name,
+        "amount": {
+            "value":    int(doc.get(row.amount_field or "grand_total") * 100),
+            "currency": "INR"
+        },
+        "description": f"Payment for {doc.name}",
+        "send_sms":   True,
+        "send_email": bool(email),
+        "customer": {
+            "first_name":    _safe_first_name(doc),
+            "mobile_number": mobile,
+            "country_code":  "91",
+            "email_id":      email
+        }
+    }
+    # ... rest of Pine Labs API call
+
+
+def _safe_first_name(doc) -> str:
+    name = doc.get("customer_name") or doc.get("customer") or "Customer"
+    return name.split()[0]
+```
+
+---
+
+## VALIDATION TO ADD ON THE CHILD TABLE
+
+Add a `validate` hook on the child DocType (or in `Pinelabs Settings.validate()`)
+to catch incomplete configurations before saving:
+
+```python
+def validate_pinelabs_config_rows(settings):
+    for i, row in enumerate(settings.pinelabs_doctype_config, start=1):
+        if not row.enabled:
+            continue   # Skip disabled rows
+
+        # Validate mobile mapping
+        if row.mobile_fetch_from == "Direct Field" and not row.mobile_direct_field:
+            frappe.throw(
+                f"Row {i} ({row.source_doctype}): "
+                f"Mobile is set to 'Direct Field' but Field Name is empty."
+            )
+
+        if row.mobile_fetch_from == "Linked DocType":
+            missing = [f for f, v in [
+                ("Mobile Link Field",          row.mobile_link_field),
+                ("Mobile Linked DocType",       row.mobile_linked_doctype),
+                ("Mobile Field in Linked DocType", row.mobile_linked_field)
+            ] if not v]
+            if missing:
+                frappe.throw(
+                    f"Row {i} ({row.source_doctype}): "
+                    f"Mobile is set to 'Linked DocType' but these are empty: "
+                    f"{', '.join(missing)}"
+                )
+
+        # Same validation for email
+        if row.email_fetch_from == "Direct Field" and not row.email_direct_field:
+            frappe.throw(
+                f"Row {i} ({row.source_doctype}): "
+                f"Email is set to 'Direct Field' but Field Name is empty."
+            )
+
+        if row.email_fetch_from == "Linked DocType":
+            missing = [f for f, v in [
+                ("Email Link Field",              row.email_link_field),
+                ("Email Linked DocType",          row.email_linked_doctype),
+                ("Email Field in Linked DocType", row.email_linked_field)
+            ] if not v]
+            if missing:
+                frappe.throw(
+                    f"Row {i} ({row.source_doctype}): "
+                    f"Email is set to 'Linked DocType' but these are empty: "
+                    f"{', '.join(missing)}"
+                )
+```
+
+Call this from `Pinelabs Settings.validate()`:
+```python
+def validate(self):
+    validate_pinelabs_config_rows(self)
+```
+
+---
+
+## EXAMPLE CONFIGURATIONS (Show These in App Documentation)
+
+### Example 1 — Sales Invoice (Frappe default setup)
+```
+Mobile Fetch From       : Linked DocType
+Mobile Link Field       : contact_person
+Mobile Linked DocType   : Contact
+Mobile Linked Field     : mobile_no
+
+Email Fetch From        : Linked DocType
+Email Link Field        : contact_person
+Email Linked DocType    : Contact
+Email Linked Field      : email_id
+```
+
+### Example 2 — Sales Invoice (custom fields on the invoice itself)
+```
+Mobile Fetch From  : Direct Field
+Mobile Field Name  : custom_customer_mobile
+
+Email Fetch From   : Direct Field
+Email Field Name   : custom_customer_email
+```
+
+### Example 3 — POS Invoice (mobile on Customer doctype)
+```
+Mobile Fetch From       : Linked DocType
+Mobile Link Field       : customer
+Mobile Linked DocType   : Customer
+Mobile Linked Field     : mobile_no
+
+Email Fetch From        : Linked DocType
+Email Link Field        : customer
+Email Linked DocType    : Customer
+Email Linked Field      : email_id
+```
+
+### Example 4 — Only Mobile, No Email
+```
+Mobile Fetch From  : Direct Field
+Mobile Field Name  : contact_mobile
+
+Email Fetch From   : (blank — not configured)
+```
+Pine Labs will still create the link; `send_email` will be `false`.
+
+---
+
+## SUMMARY OF CHANGES
+
+| What | Action |
+|------|--------|
+| Existing child DocType fields | Keep all — no changes |
+| New fields added | 10 new fields (5 for mobile, 5 for email) under a new Section Break |
+| New file | `pinelabs_fin/utils/field_resolver.py` |
+| Modified file | `pinelabs_fin/api/payment_link.py` — call `get_customer_contact()` |
+| Modified file | `pinelabs_fin/doctype/pinelabs_settings/pinelabs_settings.py` — call validation |
+| Result | Any user can configure mobile/email mapping once per DocType in Settings |

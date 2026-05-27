@@ -1,0 +1,517 @@
+# Phase 2 — Terminal Routing via Mapping Doctype
+
+> Supersedes the Phase 1 build plan that previously lived in this file.
+> Phase 1 (Pinelabs Transaction state machine, two-button UI, webhook,
+> Settings rewrite) shipped on the `phase-1-rewrite` branch and migrated
+> cleanly to `payment.local`. The full Phase 1 plan also lives at
+> `PHASE_1_PLAN.md` in the repo for reference.
+>
+> This plan covers the next chunk: replacing the fixed `is_default` machine
+> selection with flexible routing via a new `Pinelabs Machine Mapping`
+> doctype.
+
+## Context
+
+Phase 1 routes every terminal payment to a single machine — the row marked
+`is_default = 1`. That works for single-terminal shops but breaks down at
+scale: per-cashier routing, per-warehouse routing, multi-company sites,
+and POS-profile-based routing all need to come out of a config table, not
+from hardcoded fields on the machine itself.
+
+The principle: separate device configuration (`Pinelabs Machine Config`)
+from routing logic (`Pinelabs Machine Mapping`). A mapping is a row that
+says *"when context X is present, use machine Y at priority Z"*. Multiple
+mappings can point to the same machine. The same context can resolve to
+multiple machines via priority for backup fallback. The machine doctype
+stays minimal and pure — no routing fields.
+
+This pass also removes the legacy `warehouse` field on Machine Config
+(rebuilt as Mapping rows via a migration patch) and the dead routing code
+in `pinelabs_client.py` (`_get_machine_for_warehouse`, the unused
+`warehouse` constructor param) that was placeholder logic never wired in.
+
+## In scope
+
+- New `Pinelabs Machine Mapping` doctype, mapping types `User` / `Warehouse` / `Company` / `POS Profile`.
+- New `terminal_routing_mode` Select on `Pinelabs Settings` (`Single Machine` / `Mapping`).
+- New `resolve_machine_for_context(...)` helper colocated with `get_default_machine_config` in `pinelabs_settings.py`.
+- Pre-model-sync migration: existing `Machine Config.warehouse` values become `Pinelabs Machine Mapping` rows, then the field is dropped.
+- Cleanup: drop `_get_machine_for_warehouse` and the `warehouse` `__init__` param from `pinelabs_client.py`.
+- Tests pinning Single mode, Mapping match, Mapping fallback, priority tie-breaking.
+
+## Out of scope (deferred to a later phase)
+
+- Conditional / amount-threshold rules ("Advanced mode") — most users don't need them.
+- Cost Center / custom-field mapping types.
+- Dynamic UI niceties beyond Frappe's built-in Dynamic Link behavior.
+- Per-machine Plural credentials.
+
+---
+
+## Architecture
+
+### `Pinelabs Machine Mapping` (new, standalone doctype)
+
+| Field | Type | Notes |
+|---|---|---|
+| `mapping_type` | Select: `User` / `Warehouse` / `Company` / `POS Profile` | reqd, in_list_view, in_standard_filter |
+| `reference_doctype` | Link → DocType | read_only; auto-set from `mapping_type` via form-JS (User → User, Warehouse → Warehouse, Company → Company, POS Profile → POS Profile) |
+| `reference_name` | Dynamic Link, options=`reference_doctype` | reqd, in_list_view, in_standard_filter |
+| `machine` | Link → Pinelabs Machine Config | reqd, in_list_view |
+| `priority` | Int | default `100`; lower = wins |
+| `is_enabled` | Check | default `1`, in_list_view |
+| `description` | Small Text | optional human note |
+
+- Standalone (not a child table) so that filters on `mapping_type` and `reference_name` use indexes.
+- `autoname = "hash"` — names are opaque, doesn't matter; users sort/filter by columns.
+- `title_field`: a small computed concat (`mapping_type` + " → " + `reference_name`) for the list-view subtitle.
+- No DB-level uniqueness on `(machine, mapping_type, reference_name)` — multiple identical rows would be silly but not destructive; we keep validation soft (warn duplicates, don't reject).
+
+### `Pinelabs Settings` update
+
+Add one field to the Basic Setup section, after the machines table:
+
+| Field | Type | Notes |
+|---|---|---|
+| `terminal_routing_mode` | Select: `Single Machine` / `Mapping` | default `Single Machine`. Description explains: *"Single Machine uses the row marked Is Default for every transaction. Mapping consults Pinelabs Machine Mapping rows by context (user / warehouse / company / POS profile), falling back to Is Default when no mapping matches."* |
+
+No additional validation — `Mapping` mode with zero mapping rows is allowed (it falls back to the default machine).
+
+### `Pinelabs Machine Config` update
+
+Drop the `warehouse` field. Keep everything else (`is_default` stays as the fallback signal).
+
+### Routing helper — `pinelabs_settings.py`
+
+Append two functions next to the existing `get_default_machine_config`:
+
+```python
+def resolve_machine_for_context(reference_doctype, reference_name, source_doc=None):
+    """Pick the machine for a transaction.
+
+    Mode = Single Machine     → return get_default_machine_config().
+    Mode = Mapping            → query Pinelabs Machine Mapping for any row
+                                whose (mapping_type, reference_name) matches
+                                a context extracted from the source doc and
+                                session, ordered by priority asc, machine asc;
+                                fall back to get_default_machine_config() on
+                                no match.
+    """
+
+def _extract_routing_contexts(source_doc):
+    """Return [(mapping_type, reference_name), ...] for the current request.
+
+    Always: ("User", frappe.session.user) when not Guest.
+    From doc:  ("Warehouse", set_warehouse or warehouse),
+               ("Company", company),
+               ("POS Profile", pos_profile).
+    From doc.items: each unique item.warehouse.
+    """
+```
+
+Frappe ORM for the lookup:
+
+```python
+or_filters = [{"mapping_type": t, "reference_name": n} for t, n in contexts]
+matches = frappe.get_all(
+    "Pinelabs Machine Mapping",
+    filters={"is_enabled": 1},
+    or_filters=or_filters,
+    fields=["machine", "priority"],
+    order_by="priority asc, machine asc",
+    limit=1,
+)
+```
+
+### Migration: `warehouse` → mapping rows
+
+New patch `pinelabs_fin/patches/migrate_machine_warehouse_to_mapping.py`,
+registered in `[pre_model_sync]` so it runs **before** the doctype JSON
+drops the column:
+
+```python
+def execute():
+    if not frappe.db.has_column("tabPinelabs Machine Config", "warehouse"):
+        return
+    rows = frappe.db.sql("""
+        SELECT machine_name, warehouse FROM `tabPinelabs Machine Config`
+        WHERE warehouse IS NOT NULL AND warehouse != ''
+    """, as_dict=True)
+    for r in rows:
+        if frappe.db.exists("Pinelabs Machine Mapping", {
+            "machine": r.machine_name,
+            "mapping_type": "Warehouse",
+            "reference_name": r.warehouse,
+        }):
+            continue
+        doc = frappe.new_doc("Pinelabs Machine Mapping")
+        doc.update({
+            "machine": r.machine_name,
+            "mapping_type": "Warehouse",
+            "reference_doctype": "Warehouse",
+            "reference_name": r.warehouse,
+            "priority": 100,
+            "is_enabled": 1,
+        })
+        doc.insert(ignore_permissions=True)
+    frappe.db.commit()
+```
+
+After this runs, the doctype JSON change drops the `warehouse` column on
+the same migrate; Frappe's schema sync handles it.
+
+### `terminal.py` wiring
+
+In `initiate_terminal_payment`, replace:
+
+```python
+machine = get_default_machine_config()
+```
+
+with:
+
+```python
+from pinelabs_fin.pinelabs_fin.doctype.pinelabs_settings.pinelabs_settings import (
+    resolve_machine_for_context,
+)
+machine = resolve_machine_for_context(
+    reference_doctype, reference_name, source_doc=source_doc,
+)
+```
+
+The "no machine resolved" error message updates to mention mappings as a
+configuration option.
+
+### `pinelabs_client.py` cleanup
+
+- Remove `_get_machine_for_warehouse` (lines ~149-174).
+- Remove the `warehouse` parameter on `PineLabsClient.__init__` and the `if warehouse: ...` branch (lines ~39-46).
+
+---
+
+## Critical files
+
+| File | Action |
+|---|---|
+| `pinelabs_fin/pinelabs_fin/doctype/pinelabs_machine_mapping/` (new) | New doctype: JSON, controller, `__init__.py`, optional form-JS for mapping_type → reference_doctype auto-set |
+| `pinelabs_fin/pinelabs_fin/doctype/pinelabs_settings/pinelabs_settings.json` | Add `terminal_routing_mode` Select |
+| `pinelabs_fin/pinelabs_fin/doctype/pinelabs_settings/pinelabs_settings.py` | Add `resolve_machine_for_context` and `_extract_routing_contexts` |
+| `pinelabs_fin/pinelabs_fin/doctype/pinelabs_machine_config/pinelabs_machine_config.json` | Drop `warehouse` field from `field_order` and `fields` |
+| `pinelabs_fin/api/terminal.py` | Replace the `get_default_machine_config()` call site |
+| `pinelabs_fin/api/pinelabs_client.py` | Remove `_get_machine_for_warehouse` + the `warehouse` `__init__` param |
+| `pinelabs_fin/patches/migrate_machine_warehouse_to_mapping.py` (new) | Pre-model-sync migration |
+| `pinelabs_fin/patches.txt` | Register the new patch under `[pre_model_sync]` |
+| `pinelabs_fin/api/test_phase1.py` | Add `TestRouting` covering Single mode, Mapping match, Mapping fallback, priority tie-breaking |
+
+## Reuses (do not duplicate)
+
+- `get_default_machine_config()` already in `pinelabs_settings.py:95-107` — `resolve_machine_for_context` calls it for both the Single mode path and the Mapping fallback. Don't reimplement default-machine resolution.
+- Frappe's `frappe.get_all(..., or_filters=[...])` natively builds `(mapping_type=A AND reference_name=A) OR (mapping_type=B AND reference_name=B) OR ...` — no raw SQL needed.
+- The existing fixture `_ensure_default_machine` in `test_phase1.py:261-274` — extend it for routing tests rather than building a new fixture.
+
+---
+
+## Build order
+
+Each step ends with a working state. Steps 1-4 are additive and reversible; step 5 is the only destructive one (data preserved by step 4 first).
+
+| # | Step | End state |
+|---|---|---|
+| 1 | Create `Pinelabs Machine Mapping` doctype (JSON + controller + __init__.py + optional form-JS). | Doctype is creatable in Frappe Desk; users can hand-create rows. |
+| 2 | Add `terminal_routing_mode` field to Settings JSON, default `Single Machine`. | Settings form shows the new field; no behavior change yet. |
+| 3 | Implement `resolve_machine_for_context` + `_extract_routing_contexts` in `pinelabs_settings.py`. Wire `terminal.py` to use it. | Single mode is identical to today; Mapping mode works against any rows the user has hand-created. |
+| 4 | Pre-model-sync patch `migrate_machine_warehouse_to_mapping.py` + register in `patches.txt`. | Existing warehouse data captured as Mapping rows. |
+| 5 | Drop `warehouse` field from Machine Config JSON. | Field is gone from the form and DB column on next migrate. |
+| 6 | Cleanup in `pinelabs_client.py` (`_get_machine_for_warehouse`, `warehouse` param). | Client is leaner; nothing else calls those methods. |
+| 7 | Tests: `TestRouting.test_single_mode_uses_default`, `test_mapping_match_uses_mapped_machine`, `test_mapping_no_match_falls_back_to_default`, `test_priority_tie_breaks_alphabetically`. | `bench run-tests` is green. |
+
+---
+
+## Verification
+
+1. **Migrate**: `bench --site payment.local migrate` runs the new patch; `tabPinelabs Machine Mapping` exists; rows present for any machine that previously had `warehouse` set; `tabPinelabs Machine Config` no longer has a `warehouse` column.
+2. **Settings UI**: open Pinelabs Settings → "Basic Setup" now shows a `Terminal Routing Mode` dropdown defaulting to `Single Machine`.
+3. **Regression — Single Machine mode**: with mode = `Single Machine`, run a terminal payment on a Sales Invoice → still routes to the `is_default = 1` machine. Phase 1 behavior preserved.
+4. **Mapping mode — User match**: switch mode to `Mapping`, create a Machine Mapping row (User = your-login, Machine = a non-default machine, priority 50), run a terminal payment → uses that machine, not the default.
+5. **Mapping mode — fallback**: with mode = `Mapping` and no matching mapping for the current context → uses `is_default` machine.
+6. **Priority tie-breaking**: two mappings with same priority for two different machines that both match → the alphabetically-first machine wins.
+7. **Tests**: `bench --site payment.local run-tests --app pinelabs_fin --module pinelabs_fin.api.test_phase1` is green, including the new `TestRouting` class.
+
+---
+
+## What I will not do without explicit confirmation
+
+- Touch `is_default` semantics — it stays exactly as today (fallback safety net).
+- Modify the Plural / webhook / Payment Entry creation paths — this pass is terminal-routing only.
+- Add tests requiring real terminal hardware.
+- Drop fields beyond `warehouse` from Machine Config (`auto_cancel_duration_in_minutes` is still device config; not routing).
+- Land any UI for Cost Center or amount-threshold routing.
+
+Once approved, Step 1 starts.
+
+---
+---
+
+# (Archived) Phase 1 — Pine Labs Integration Rewrite
+
+> Supersedes the prior "Direct Net Banking + Pay-by-Link API Hygiene" plan that
+> previously lived in this file. The Direct NB capability is preserved as one
+> option inside the unified payment-link flow; everything else from that plan is
+> rolled into the broader rewrite below.
+>
+> A duplicate of this plan also lives in the repo at `PHASE_1_PLAN.md` for the
+> user's reference.
+
+## Context
+
+`pinelabs_fin` has accreted three parallel transaction-tracking tables
+(`Pinelabs Transaction Log`, `Pinelabs Payment Link Log`, `Pinelabs Netbanking
+Log`), payment-method config duplicated between Settings and Mode of Payment,
+and custom fields bolted onto Sales Invoice. The user wants a clean-slate
+rewrite that:
+
+1. Stores **all** payment attempts (terminal + Plural + direct NB) in a single
+   polymorphic `Pine Labs Transaction` doctype keyed by Dynamic Link to the
+   source document.
+2. Holds **zero custom fields on `Sales Invoice`** (or any other ERPNext core
+   doctype) — marketplace-clean.
+3. Promotes `Mode of Payment` to the source of truth for which methods are
+   PineLabs-enabled and how they route (Terminal / Plural / Both).
+4. Reduces the surface to **two buttons** on payable docs: *Pay on Machine* and
+   *Send Payment Link*. Direct NB lives as one option inside the link button.
+5. Strictly creates `Payment Entry` only on terminal-success or Plural-webhook
+   `PROCESSED` — never on click, never on link generation. Idempotent under
+   webhook retries.
+
+Greenfield: **no backward compatibility** with the existing data model. Dev
+environment only; old data is acceptable to lose.
+
+---
+
+## Sign-off needed before any code is touched
+
+These are the open questions blocking Step 1.
+
+### 1. Kill list
+
+| Item | Action | Notes |
+|---|---|---|
+| `Pinelabs Transaction Log` doctype | DELETE | Replaced by `Pine Labs Transaction`. |
+| `Pinelabs Payment Link Log` doctype | DELETE | Same. |
+| `Pinelabs Netbanking Log` doctype | DELETE | Created in the prior NB pass; superseded. |
+| `Pinelabs Payment Mode` child doctype | DELETE | Mode of Payment is the new source. |
+| `Pinelabs Bank` doctype | KEEP | Used by Quick Net Banking. |
+| `pinelabs_fin/patches/add_payment_link_fields.py` | DELETE | Adds Sales Invoice custom fields — banned. |
+| `pinelabs_fin/patches/setup_pinelabs_payment_modes.py` | REPLACE | New patch seeds Mode of Payment with the 4 PineLabs modes. |
+| `pinelabs_fin/patches/seed_pinelabs_banks.py` | KEEP | Still needed for Quick NB. |
+| `pinelabs_fin/patches/dedupe_payment_link_logs.py` | DELETE | Pre-empts a unique index on a doctype that's going away. |
+| `pinelabs_fin/api/payment_link.py` | DELETE | Logic moves into new modules. |
+| `pinelabs_fin/api/netbanking.py` | DELETE → MERGE | Direct NB merges into the unified webhook + plural service. |
+| `pinelabs_fin/api/services.py` | KEEP, REWRITE | Trim to new shape. |
+| `pinelabs_fin/api/pinelabs_client.py` | KEEP, MOSTLY UNCHANGED | Recent helpers (`_plural_headers`, `_plural_request_timestamp`, `create_netbanking_payment`) stay. |
+| `pinelabs_fin/api/host_adapter.py` | KEEP, REWRITE | Updated for `Pine Labs Transaction`. |
+| `pinelabs_fin/api/webhooks.py` | REPLACE → `webhook.py` | Plural webhook lives here. |
+| `pinelabs_fin/public/js/payment_link_button.js` | REPLACE | New two-button + dialog model. |
+| `pinelabs_fin/public/js/form_button_injector.js` | KEEP, REVISIT | Generic injector probably stays. |
+
+### 2. Branch strategy
+
+- **(a)** Continue on `feature-MOP` — first commit is a destructive cleanup.
+- **(b)** New branch `phase-1-rewrite` cut from `main`, cherry-pick only the
+  bug fixes worth keeping (signature validation, idempotency, customer
+  extraction). **Recommended.**
+- **(c)** New branch from current HEAD.
+
+### 3. Settings validation timing
+
+Plan §13 says *"at least one machine must have Is Default checked."* On a
+fresh install with zero machines, that would block saving Settings entirely.
+Confirm the rule reads as: **if any machines exist, exactly one must be
+default.** Empty machines table is allowed.
+
+---
+
+## Architecture
+
+### `Pine Labs Transaction` (new — single source of truth)
+
+| Field | Type | Notes |
+|---|---|---|
+| `reference_doctype` | Link → DocType | Polymorphic. |
+| `reference_name` | Dynamic Link | Keyed on `reference_doctype`. |
+| `transaction_id` | Data, unique | App-generated (`PLT-…`). |
+| `flow_type` | Select: `Terminal` / `Plural` / `Direct NB` | Locked after creation. |
+| `payment_method` | Data | `CARD` / `UPI` / `NB` / `WALLET`. Filled when known. |
+| `amount` | Currency | |
+| `status` | Select: `INITIATED` / `PENDING` / `SUCCESS` / `FAILED` / `CANCELLED` | |
+| `machine` | Link → Pinelabs Machine Config | Terminal only. |
+| `bank_code` | Link → Pinelabs Bank | Direct NB only. |
+| `order_id` | Data | Plural's `order_id` / `payment_link_id`. |
+| `payment_id` | Data | Pine Labs payment reference; written to PE's `reference_no`. |
+| `mode_of_payment` | Link → Mode of Payment | Resolved at PE creation. |
+| `payment_entry` | Link → Payment Entry | Read-only; populated after success. |
+| `request_payload` / `response_payload` | Code | JSON for debugging. |
+| `error_message` | Small Text | |
+| `created_at` / `completed_at` | Datetime | |
+
+### `Mode of Payment` custom fields
+
+| Field | Type | Notes |
+|---|---|---|
+| `pinelabs_enabled` | Check | Master toggle. |
+| `pinelabs_flow_type` | Select: `Terminal` / `Plural` / `Both` | |
+| `pinelabs_terminal_code` | Int | `1` (Card) / `11` (UPI) / null. |
+| `pinelabs_plural_method` | Data | `CARD` / `UPI` / `NB` / `WALLET`. |
+
+Install patch seeds 4 records: PineLabs - Card (Both, 1, CARD), PineLabs - UPI
+(Both, 11, UPI), PineLabs - NetBanking (Plural, —, NB), PineLabs - Wallet
+(Plural, —, WALLET).
+
+### `Pinelabs Machine Config`
+
+Add `is_default` (Check). At most one row may have it; auto-default the only
+row when count = 1.
+
+### `Pinelabs Settings` (rewrite)
+
+Single page, collapsible sections (no tabs in Phase 1):
+
+- **Basic Setup** — master toggle, machine table with `is_default`, terminal
+  selection method (locked to "Single Machine").
+- **Plural Configuration** — credentials, sandbox toggle, webhook secret,
+  read-only webhook URL with copy button.
+- **Payable Documents** — existing `payable_doctypes` table; validation rejects
+  `Payment Entry`.
+- **Technical** — endpoint overrides, `verify_ssl`, debug toggle, auto-cancel
+  duration.
+
+Old `payment_modes` child table is gone.
+
+### Buttons
+
+**Pay on Machine** — visible iff submitted, outstanding > 0, in Payable
+DocTypes. Click → dialog listing Modes where `pinelabs_enabled = 1` AND
+`pinelabs_flow_type IN ('Terminal','Both')`. Polls every 3s.
+
+**Send Payment Link** — same eligibility plus customer has email/mobile. If any
+active `Pinelabs Bank` rows exist, a 4-option dialog appears (All Methods /
+Quick Net Banking / UPI Only / Card Only). Otherwise default to All Methods.
+No PE created here.
+
+### Webhook (`pinelabs_fin.api.webhook.handle_webhook`)
+
+1. Validate `X-Verify` HMAC against raw body **before** JSON parse (constant-time compare; refuse if secret missing).
+2. Find `Pine Labs Transaction` by `order_id`.
+3. If `status == SUCCESS`, return 200 (idempotent).
+4. `PROCESSED`/`SUCCESS`/`PAID` → mark success + create PE.
+   `FAILED`/`CANCELLED`/`EXPIRED` → mark failed.
+5. HTTP: 200 normal, 401 sig, 404 unknown ref, 500 system.
+
+### Payment Entry creation rules (in `transaction.create_payment_entry`)
+
+1. Only callable from terminal-success and webhook-success paths.
+2. Bail if PE with `reference_no = transaction.payment_id` exists.
+3. Bail if `transaction.payment_entry` already populated.
+4. Use `erpnext.accounts.doctype.payment_entry.payment_entry.get_payment_entry`.
+5. Set `mode_of_payment` from resolved Mode of Payment, `reference_no =
+   payment_id`, `reference_date = completed_at`.
+6. Write `payment_entry` back to transaction; flip status to `SUCCESS`.
+7. Whole step in one DB transaction; rollback on failure.
+
+---
+
+## Build order
+
+Each step ends with a working state. Steps 1–3 are destructive.
+
+| # | Step | End state |
+|---|---|---|
+| 1 | Delete the kill list. Strip `services.py` / `host_adapter.py` of references to gone doctypes. | App boots, no payment buttons, clean slate. |
+| 2 | Create `Pine Labs Transaction` doctype + Mode of Payment custom fields + install patch seeding 4 modes. | Transactions creatable via Frappe UI. |
+| 3 | Rewrite Settings + Machine Config (add `is_default`, drop `payment_modes`, add Plural section, validations). | Settings renders new shape. |
+| 4 | New `pinelabs_fin/api/transaction.py` — core logic (create/update/transition + PE creation guard rails). | Unit-testable. |
+| 5 | New `pinelabs_fin/api/webhook.py` — Plural webhook handler hitting `transaction.py`. | Webhooks E2E (terminal not yet wired). |
+| 6 | New `pinelabs_fin/api/terminal.py` — initiate/poll/cancel hitting `transaction.py`. | Terminal flow server-side. |
+| 7 | New `pinelabs_fin/api/plural.py` — link initiate (all-methods + per-method override). | Plural flow server-side. |
+| 8 | Quick NB option in `plural.py`: when `flow=quick_nb`, calls seamless API + `bank_code`. | All three button-paths server-side. |
+| 9 | Frontend: rewrite `payment_link_button.js` as `pinelabs_buttons.js` driven by Payable Doctype config + Mode of Payment query. | Full E2E from click to PE. |
+| 10 | Validations + Transaction record UI (color status, refresh, retry) + error catalog. | Polished. |
+| 11 | Tests: unit (transitions, signature, dedup) + integration (terminal, plural, webhook). | Green. |
+
+---
+
+## Critical files
+
+| File | Action |
+|---|---|
+| `pinelabs_fin/pinelabs_fin/doctype/pine_labs_transaction/` (new) | New doctype |
+| `pinelabs_fin/pinelabs_fin/doctype/pinelabs_settings/pinelabs_settings.json` | Rewrite |
+| `pinelabs_fin/pinelabs_fin/doctype/pinelabs_machine_config/pinelabs_machine_config.json` | Add `is_default` |
+| `pinelabs_fin/api/transaction.py` (new) | Core state machine + PE creation |
+| `pinelabs_fin/api/webhook.py` (new) | Replaces existing `webhooks.py` for Plural |
+| `pinelabs_fin/api/terminal.py` (new) | Terminal flow |
+| `pinelabs_fin/api/plural.py` (new) | Plural link + Quick NB |
+| `pinelabs_fin/api/services.py` | Trim |
+| `pinelabs_fin/api/host_adapter.py` | Rewrite for new transaction shape |
+| `pinelabs_fin/api/pinelabs_client.py` | Mostly intact; helpers stay |
+| `pinelabs_fin/public/js/payment_link_button.js` | Replace |
+| `pinelabs_fin/patches/install_pinelabs_modes.py` (new) | Seed 4 Modes of Payment |
+| `pinelabs_fin/patches/seed_pinelabs_banks.py` | Keep |
+| `pinelabs_fin/patches.txt` | Drop deleted patches; add new install patch |
+
+## Reuses (do not duplicate)
+
+- Plural HTTP plumbing in `pinelabs_client.py`: `_get_plural_access_token`,
+  `_get_plural_credentials`, `_get_plural_base_url`, `_plural_headers`,
+  `_plural_request_timestamp`. The recent `create_netbanking_payment` and
+  `create_payment_link` methods stay verbatim (callers move).
+- HMAC signature pattern from prior `_validate_webhook_signature` (constant-time
+  compare, refuse on missing secret) — recreated in new `webhook.py`.
+- Customer extraction logic from `payment_link._get_customer_details` — moves
+  into the new `plural.py`.
+- ERPNext `get_payment_entry` helper for PE creation.
+
+---
+
+## Out of Phase 1
+
+- Tabbed Settings UI (Phase 2).
+- Per-machine Plural credentials (Phase 2).
+- Warehouse / user / cost-center routing.
+- Auto-poll of Plural status — manual refresh only.
+- Migration patches preserving old data — greenfield.
+
+---
+
+## Verification
+
+1. **Migration**: `bench --site <site> migrate` runs the install patch; 4
+   PineLabs Modes of Payment exist; `Pine Labs Transaction` doctype exists;
+   old `*_log` doctypes are gone.
+2. **Settings UI**: no `payment_modes` section; machines table has `Is Default`
+   column; Plural section visible; Payable Documents validation rejects
+   `Payment Entry`.
+3. **Terminal flow** (against simulator): submit Sales Invoice → Pay on Machine
+   → method dialog shows Card and UPI only → Card → modal polls → simulator
+   approves → PE created with `reference_no = <transaction_id>`, mode
+   `PineLabs - Card`, status Submitted.
+4. **Plural flow — All Methods**: Send Payment Link → Plural URL returned →
+   transaction in `PENDING` → simulator fires `ORDER_PROCESSED` with
+   `payment_method = UPI` → PE created with mode `PineLabs - UPI`.
+5. **Plural flow — Quick NB**: Send Payment Link → Quick Net Banking dialog →
+   pick `NB1007 (HDFC)` → redirect → callback → PE created with mode
+   `PineLabs - NetBanking`.
+6. **Idempotency**: replay webhook twice → 2nd returns 200 with no 2nd PE.
+7. **Tests**: `bench --site <site> run-tests --app pinelabs_fin` is green.
+
+---
+
+## What I will not do without explicit confirmation
+
+- Delete files on the kill list.
+- Pick a branch (a / b / c).
+- Draft new doctype JSONs without confirming `request_payload` is `Code`,
+  section break ordering, and whether `flow_type` should be locked after
+  creation.
+
+Once those three are decided, Step 1 starts.

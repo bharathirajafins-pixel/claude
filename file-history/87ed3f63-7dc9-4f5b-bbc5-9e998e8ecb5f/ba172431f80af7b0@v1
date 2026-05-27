@@ -1,0 +1,348 @@
+import random
+import string
+from datetime import UTC, datetime
+
+from config import CLIENT_ID, MERCHANT_ID, STORE_ID, TERMINAL_ID
+
+
+class ResponseBuilder:
+    def __init__(self):
+        pass
+
+    def _generate_random_digits(self, length):
+        return "".join(random.choices(string.digits, k=length))
+
+    def _utc_now(self):
+        return datetime.now(UTC)
+
+    def _timestamp(self, dt=None):
+        dt = dt or self._utc_now()
+        return dt.isoformat().replace("+00:00", "Z")
+
+    def _get_value(self, request_data, *keys, default=None):
+        for key in keys:
+            value = request_data.get(key)
+            if value not in (None, ""):
+                return value
+        return default
+
+    def _generate_transaction_id(self):
+        return "TXN" + self._generate_random_digits(12)
+
+    def _generate_authorization_code(self):
+        return self._generate_random_digits(6)
+
+    def _generate_rrn(self):
+        return self._generate_random_digits(12)
+
+    def _generate_stan(self):
+        return self._generate_random_digits(6)
+
+    def _generate_batch_number(self):
+        return self._generate_random_digits(2)
+
+    def _generate_transaction_log_id(self):
+        return self._generate_random_digits(10)
+
+    def _mask_card_number(self, card_number):
+        if card_number and len(card_number) >= 4:
+            last_four = card_number[-4:]
+        else:
+            last_four = "0001"
+        return f"************{last_four}", last_four
+
+    def _get_bank_name(self, card_type):
+        card_type = (card_type or "VISA").upper()
+        bank_map = {
+            "VISA": "HDFC",
+            "MASTERCARD": "ICICI",
+            "RUPAY": "SBI",
+            "AMEX": "AXIS",
+            "UPI": "UPI",
+        }
+        return bank_map.get(card_type, "HDFC")
+
+    def _get_payment_mode(self, request_data):
+        payment_mode = self._get_value(request_data, "PaymentMode")
+        if payment_mode:
+            return str(payment_mode).upper()
+
+        allowed_mode = str(self._get_value(request_data, "AllowedPaymentMode", default="1")).upper()
+        if "UPI" in allowed_mode:
+            return "UPI"
+        if allowed_mode in {"10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "23", "24", "25", "26", "29", "30", "31", "52"}:
+            return "UPI"
+        return "CARD"
+
+    def _get_decline_details(self, request_data):
+        card_number = str(self._get_value(request_data, "CardNumber", default=""))
+        upi_vpa = str(self._get_value(request_data, "UPIVpa", default=""))
+
+        if card_number.endswith("0002"):
+            return ("51", "INSUFFICIENT FUNDS")
+        if card_number.endswith("0004"):
+            return ("05", "DO NOT HONOUR")
+        if card_number.endswith("0005"):
+            return ("14", "INVALID CARD NUMBER")
+        if card_number.endswith("0006"):
+            return ("61", "EXCEEDS WITHDRAWAL LIMIT")
+        if upi_vpa == "fail@upi":
+            return ("U16", "UPI COLLECT REJECTED")
+        return ("05", "TRANSACTION DECLINED")
+
+    def _build_cloud_transaction_data(self, request_data, outcome, ptrn):
+        now = self._utc_now()
+        timestamp = self._timestamp(now)
+        transaction_date = now.strftime("%d%m%Y")
+        transaction_time = now.strftime("%H%M%S")
+
+        merchant_id = str(self._get_value(request_data, "MerchantID", default=MERCHANT_ID))
+        terminal_id = str(
+            self._get_value(
+                request_data,
+                "TerminalID",
+                "DeviceNumber",
+                "IMEI",
+                "MerchantStorePosCode",
+                default=TERMINAL_ID,
+            )
+        )
+        client_id = str(self._get_value(request_data, "ClientID", "ClientId", default=CLIENT_ID))
+        store_id = str(self._get_value(request_data, "StoreID", "StoreId", default=STORE_ID))
+        payment_mode = self._get_payment_mode(request_data)
+        amount = str(self._get_value(request_data, "Amount", default=0))
+        invoice_number = str(
+            self._get_value(
+                request_data,
+                "invoicenumber",
+                "InvoiceNumber",
+                "MerchantReferenceNumber",
+                "TransactionNumber",
+                default="SIM-INV",
+            )
+        )
+        card_type = str(self._get_value(request_data, "CardType", default="VISA")).upper()
+        masked_card_number, _ = self._mask_card_number(str(self._get_value(request_data, "CardNumber", default="")))
+        bank_name = self._get_bank_name(card_type)
+
+        if payment_mode == "UPI":
+            card_type = "UPI"
+            masked_card_number = self._get_value(request_data, "UPIVpa", default="success@upi")
+
+        approval_code = self._generate_authorization_code() if outcome == "success" else ""
+        rrn = self._generate_rrn() if outcome != "timeout" else ""
+        batch_number = self._generate_batch_number() if outcome != "timeout" else ""
+
+        if outcome == "success":
+            status_value = "APPROVED"
+            host_code = "00"
+        elif outcome == "declined":
+            host_code, status_value = self._get_decline_details(request_data)
+        else:
+            host_code = "91"
+            status_value = "TIMEOUT"
+
+        transaction_data = [
+            {"Tag": "TID", "Value": terminal_id},
+            {"Tag": "MID", "Value": merchant_id},
+            {"Tag": "ClientID", "Value": client_id},
+            {"Tag": "StoreID", "Value": store_id},
+            {"Tag": "PaymentMode", "Value": payment_mode},
+            {"Tag": "Amount", "Value": str(int(int(amount) / 100)) if str(amount).isdigit() else str(amount)},
+            {"Tag": "AmountInPaisa", "Value": amount},
+            {"Tag": "OriginalAmount", "Value": amount},
+            {"Tag": "FinalAmount", "Value": amount},
+            {"Tag": "BatchNumber", "Value": batch_number},
+            {"Tag": "RRN", "Value": rrn},
+            {"Tag": "ApprovalCode", "Value": approval_code},
+            {"Tag": "InvoiceNumber", "Value": invoice_number},
+            {"Tag": "Invoice Number", "Value": invoice_number},
+            {"Tag": "CardNumber", "Value": masked_card_number},
+            {"Tag": "Card Number", "Value": masked_card_number},
+            {"Tag": "ExpiryDate", "Value": "XXXX"},
+            {"Tag": "Expiry Date", "Value": "XXXX"},
+            {"Tag": "CardType", "Value": card_type},
+            {"Tag": "Card Type", "Value": card_type},
+            {"Tag": "CardHolderName", "Value": "CARD HOLDER"},
+            {"Tag": "BankName", "Value": bank_name},
+            {"Tag": "Acquirer Id", "Value": "02"},
+            {"Tag": "Acquirer Name", "Value": bank_name},
+            {"Tag": "Transaction Date", "Value": transaction_date},
+            {"Tag": "Transaction Time", "Value": transaction_time},
+            {"Tag": "TransactionNumber", "Value": str(self._get_value(request_data, "TransactionNumber", default=invoice_number))},
+            {"Tag": "PlutusTransactionReferenceID", "Value": str(ptrn)},
+            {"Tag": "TransactionLogId", "Value": self._generate_transaction_log_id()},
+            {"Tag": "HostResponseCode", "Value": host_code},
+            {"Tag": "TransactionStatus", "Value": status_value},
+            {"Tag": "Timestamp", "Value": timestamp},
+        ]
+
+        return transaction_data
+
+    def build_cloud_upload_response(self, request_data, ptrn):
+        return {
+            "ResponseCode": 0,
+            "ResponseMessage": "TXN ACCEPTED FOR PROCESSING",
+            "PlutusTransactionReferenceID": ptrn,
+            "TransactionNumber": self._get_value(
+                request_data,
+                "TransactionNumber",
+                "MerchantReferenceNumber",
+                "invoicenumber",
+                default=str(ptrn),
+            ),
+            "AdditionalInfo": request_data.get("AdditionalInfo"),
+        }
+
+    def build_cloud_pending_response(self, ptrn):
+        return {
+            "ResponseCode": 1001,
+            "ResponseMessage": "TXN UPLOADED",
+            "PlutusTransactionReferenceID": ptrn,
+            "TransactionData": None,
+        }
+
+    def build_cloud_invalid_ptrn_response(self, ptrn=None):
+        response = {
+            "ResponseCode": 1,
+            "ResponseMessage": "INVALID PLUTUS TXN REF ID",
+            "TransactionData": None,
+        }
+        if ptrn is not None:
+            response["PlutusTransactionReferenceID"] = ptrn
+        return response
+
+    def build_cloud_cancel_response(self, ptrn):
+        return {
+            "ResponseCode": 0,
+            "ResponseMessage": "APPROVED",
+            "PlutusTransactionReferenceID": ptrn,
+        }
+
+    def build_cloud_cancel_error_response(self, ptrn, message):
+        return {
+            "ResponseCode": 1,
+            "ResponseMessage": message,
+            "PlutusTransactionReferenceID": ptrn,
+            "TransactionData": None,
+        }
+
+    def build_cloud_cancelled_status_response(self, request_data, ptrn):
+        response = self.build_cloud_status_response(request_data, "declined", ptrn)
+        response["ResponseCode"] = 1008
+        response["ResponseMessage"] = "TXN VOIDED"
+        if response.get("TransactionData"):
+            for item in response["TransactionData"]:
+                if item["Tag"] == "TransactionStatus":
+                    item["Value"] = "CANCELLED"
+                elif item["Tag"] == "HostResponseCode":
+                    item["Value"] = "1008"
+        return response
+
+    def build_cloud_status_response(self, request_data, outcome, ptrn):
+        if outcome == "success":
+            response_code = 0
+            response_message = "TXN APPROVED"
+        elif outcome == "declined":
+            _, decline_message = self._get_decline_details(request_data)
+            response_code = 1
+            response_message = decline_message
+        else:
+            response_code = 1
+            response_message = "NO RESPONSE FROM TERMINAL"
+
+        return {
+            "ResponseCode": response_code,
+            "ResponseMessage": response_message,
+            "PlutusTransactionReferenceID": ptrn,
+            "TransactionData": self._build_cloud_transaction_data(request_data, outcome, ptrn),
+        }
+
+    def build(self, request_data, outcome):
+        merchant_id = self._get_value(request_data, "MerchantID", default=MERCHANT_ID)
+        terminal_id = self._get_value(request_data, "TerminalID", default=TERMINAL_ID)
+        transaction_type = self._get_value(request_data, "TransactionType", default="SALE")
+        payment_mode = self._get_payment_mode(request_data)
+        amount = self._get_value(request_data, "Amount", default=0)
+        merchant_reference_number = self._get_value(
+            request_data,
+            "MerchantReferenceNumber",
+            "TransactionNumber",
+            default="",
+        )
+        timestamp = self._timestamp()
+
+        card_number = str(self._get_value(request_data, "CardNumber", default=""))
+        card_type = str(self._get_value(request_data, "CardType", default="VISA")).upper()
+        masked_card_number, _ = self._mask_card_number(card_number)
+
+        if outcome == "success":
+            response = {
+                "ResponseCode": "00",
+                "Status": "APPROVED",
+                "TransactionID": self._generate_transaction_id(),
+                "MerchantID": merchant_id,
+                "TerminalID": terminal_id,
+                "TransactionType": transaction_type,
+                "PaymentMode": payment_mode,
+                "Amount": amount,
+                "CurrencyCode": "356",
+                "AuthorizationCode": self._generate_authorization_code(),
+                "RRN": self._generate_rrn(),
+                "MerchantReferenceNumber": merchant_reference_number,
+                "CardNumber": masked_card_number.replace("************", "XXXX XXXX XXXX "),
+                "CardType": card_type,
+                "CardholderName": "CARD HOLDER",
+                "BankName": self._get_bank_name(card_type),
+                "AcquirerName": "HDFC Merchant Services",
+                "STAN": self._generate_stan(),
+                "Timestamp": timestamp,
+                "Message": "Transaction Approved Successfully",
+            }
+            if payment_mode == "UPI":
+                response["UPITransactionID"] = "UPI" + self._generate_random_digits(12)
+                response["NPCITransactionID"] = "NPCI" + self._generate_random_digits(12)
+                response["PayerVpa"] = self._get_value(request_data, "UPIVpa", default="")
+            return response
+
+        if outcome == "declined":
+            decline_code, decline_message = self._get_decline_details(request_data)
+            response = {
+                "ResponseCode": decline_code,
+                "Status": "DECLINED",
+                "TransactionID": self._generate_transaction_id(),
+                "MerchantID": merchant_id,
+                "TerminalID": terminal_id,
+                "TransactionType": transaction_type,
+                "PaymentMode": payment_mode,
+                "Amount": amount,
+                "CurrencyCode": "356",
+                "AuthorizationCode": None,
+                "RRN": self._generate_rrn(),
+                "MerchantReferenceNumber": merchant_reference_number,
+                "CardNumber": masked_card_number.replace("************", "XXXX XXXX XXXX "),
+                "CardType": card_type,
+                "CardholderName": "CARD HOLDER",
+                "BankName": self._get_bank_name(card_type),
+                "AcquirerName": "HDFC Merchant Services",
+                "STAN": self._generate_stan(),
+                "Timestamp": timestamp,
+                "Message": decline_message.title(),
+            }
+            if payment_mode == "UPI":
+                response["UPITransactionID"] = "UPI" + self._generate_random_digits(12)
+                response["NPCITransactionID"] = "NPCI" + self._generate_random_digits(12)
+                response["PayerVpa"] = self._get_value(request_data, "UPIVpa", default="")
+            return response
+
+        return {
+            "ResponseCode": "91",
+            "Status": "TIMEOUT",
+            "TransactionID": self._generate_transaction_id(),
+            "Message": "Host Unreachable - No Response Received",
+            "ErrorCode": "ERR_GATEWAY_TIMEOUT",
+            "RetryAllowed": True,
+            "AuthorizationCode": None,
+            "RRN": None,
+            "Timestamp": timestamp,
+        }

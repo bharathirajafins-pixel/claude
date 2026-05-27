@@ -1,0 +1,72 @@
+### App Versions
+```
+{
+    "erpnext": "15.95.2",
+    "frappe": "15.98.1",
+    "pinelabs_fin": "0.0.1"
+}
+```
+### Route
+```
+Workspaces/Home
+```
+### Traceback
+```
+Traceback (most recent call last):
+  File "apps/frappe/frappe/app.py", line 120, in application
+    response = frappe.api.handle(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/api/__init__.py", line 52, in handle
+    data = endpoint(**arguments)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/api/v1.py", line 40, in handle_rpc_call
+    return frappe.handler.handle()
+           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/handler.py", line 53, in handle
+    data = execute_cmd(cmd)
+           ^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/handler.py", line 86, in execute_cmd
+    return frappe.call(method, **frappe.form_dict)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/__init__.py", line 1754, in call
+    return fn(*args, **newargs)
+           ^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/utils/typing_validations.py", line 32, in wrapper
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/__init__.py", line 891, in wrapper_fn
+    retval = fn(*args, **get_newargs(fn, kwargs))
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/desk/reportview.py", line 48, in get_list
+    data = execute(**args)
+           ^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/desk/reportview.py", line 76, in execute
+    return DatabaseQuery(doctype).execute(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: DatabaseQuery.execute() got an unexpected keyword argument 'parent'
+
+```
+### Request Data
+```
+{
+    "type": "GET",
+    "args": {
+        "fields": "[\"doctype_name\"]",
+        "filters": "{\"is_enabled\":1}",
+        "parent": "Pinelabs Settings",
+        "limit": 100,
+        "doctype": "Pinelabs Payable Doctype"
+    },
+    "headers": {},
+    "error_handlers": {},
+    "url": "/api/method/frappe.desk.reportview.get_list",
+    "request_id": null
+}
+```
+### Response Data
+```
+{
+    "exception": "TypeError: DatabaseQuery.execute() got an unexpected keyword argument 'parent'",
+    "exc_type": "TypeError"
+}
+```

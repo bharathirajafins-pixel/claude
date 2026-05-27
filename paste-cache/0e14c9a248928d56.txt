@@ -1,0 +1,35 @@
+In the pinelabs_fin app, add detailed console logging to the 
+Pay by Link flow so we can trace each API call step by step.
+
+Add logging at these exact points:
+
+1. Before and after the token generation API call
+   - Log: what is being sent (client_id, grant_type, base_url)
+   - Log: what is received (access_token exists or not, expires_at)
+
+2. Before and after the Create Payment Link API call
+   - Log: full request payload being sent to Pine Labs
+   - Log: full response received from Pine Labs
+   - Log: HTTP status code of the response
+
+3. If any exception or error occurs at any step
+   - Log: the exact error message and which step failed
+
+Use frappe.logger() for all logs so they appear in 
+the Frappe log file and also print() so they appear 
+in the bench console (bench --site <site> console or 
+bench --site <site> tail-logs).
+
+Format each log clearly like:
+[PineLabs PayByLink] STEP 1 - Token Request: ...
+[PineLabs PayByLink] STEP 1 - Token Response: ...
+[PineLabs PayByLink] STEP 2 - Link Request: ...
+[PineLabs PayByLink] STEP 2 - Link Response: ...
+[PineLabs PayByLink] ERROR - Step 2 failed: ...
+
+Do not log the full client_secret or webhook_secret values.
+Only log first 4 characters + "****" for security.
+
+Files to modify:
+- pinelabs_fin/api/payment_link.py
+- pinelabs_fin/api/services.py (if token logic is here)

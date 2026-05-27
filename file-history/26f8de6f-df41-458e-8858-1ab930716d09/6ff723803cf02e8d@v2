@@ -1,0 +1,116 @@
+[Home](../README.md) > [Machine Routing](./machine-routing.md)
+
+# Machine Routing
+
+When you have more than one Pine Labs terminal, the app needs to decide which one to push the bill to. Pinelabs Settings offers two modes.
+
+## Single Machine mode (default)
+
+Every terminal payment uses the machine row marked `is_default = 1` in Pinelabs Settings → Machines. Simplest to reason about; right for sites with one terminal or one logical terminal-per-site.
+
+> **📝 Note:** Exactly one machine row may have `is_default = 1`. Settings validation rejects saves with zero or multiple defaults.
+
+## Mapping mode
+
+Each transaction is routed by **context**. The router (`resolve_machine_for_context` in `pinelabs_settings.py`) extracts the following contexts from the source document and the current session:
+
+| Mapping type | Source | When extracted |
+|---|---|---|
+| `User` | `frappe.session.user` | Always (skipped for `Guest`) |
+| `Warehouse` | `doc.set_warehouse` or `doc.warehouse` | When set on the doc |
+| `Company` | `doc.company` | When set on the doc |
+| `POS Profile` | `doc.pos_profile` | When set on the doc |
+| `Warehouse` | `item.warehouse` for each unique `items[*].warehouse` | When items have item-level warehouses |
+
+It then walks `Pinelabs Settings.machine_mappings` (in-memory — so unsaved edits are honoured during the same form session), filters rows by `is_enabled = 1` and `(mapping_type, reference_name)` matching the extracted contexts, and sorts the matching rows alphabetically by machine name. **First row wins.**
+
+If nothing matches, falls back to the `is_default` machine.
+
+## Priority resolution chain
+
+```mermaid
+flowchart TD
+    A[Terminal payment requested] --> B{Routing mode?}
+    B -- Single Machine --> H[Use is_default machine]
+    B -- Mapping --> C[Extract contexts:<br/>User, Warehouse, Company, POS Profile]
+    C --> D[Walk machine_mappings,<br/>filter by is_enabled = 1<br/>AND mapping_type matches]
+    D --> E{Any matches?}
+    E -- Yes --> F[Sort matches alphabetically<br/>by machine name]
+    F --> G[Use first match]
+    E -- No --> H[Use is_default machine]
+    G --> I[Resolved machine]
+    H --> I
+```
+
+## Pinelabs Machine Mapping fields
+
+Each row in `Pinelabs Settings.machine_mappings`:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `machine` | Link → Pinelabs Machine Config | ✅ | Which machine handles this mapping |
+| `mapping_type` | Select | ✅ | `User` / `Warehouse` / `Company` / `POS Profile` |
+| `reference_doctype` | Link → DocType | conditional | Filled automatically based on mapping_type |
+| `reference_name` | Dynamic Link | ✅ | The specific user / warehouse / company / POS profile to match |
+| `is_enabled` | Check | ❌ | Toggle the rule without deleting it |
+| `description` | Small Text | ❌ | Human note about why this rule exists |
+
+## Examples
+
+### Example 1 — one terminal per warehouse
+
+```
+Routing Mode: Mapping
+Mappings:
+  - mapping_type=Warehouse, reference_name="Stores - WH",        machine="Counter 1", is_enabled=1
+  - mapping_type=Warehouse, reference_name="Front Office - WH",  machine="Counter 2", is_enabled=1
+Machines:
+  - "Counter 1"      is_default=0
+  - "Counter 2"      is_default=0
+  - "Backup"         is_default=1  ← used when neither warehouse matches
+```
+
+A Sales Invoice with `set_warehouse = "Stores - WH"` routes to Counter 1.
+
+### Example 2 — by cashier (User mapping)
+
+```
+Routing Mode: Mapping
+Mappings:
+  - mapping_type=User, reference_name="alice@example.com", machine="Alice's Terminal"
+  - mapping_type=User, reference_name="bob@example.com",   machine="Bob's Terminal"
+```
+
+When Alice clicks Pay on Machine, the payment goes to Alice's terminal. When Charlie (no mapping) clicks, the fallback `is_default` machine is used.
+
+### Example 3 — POS profile per till
+
+```
+Routing Mode: Mapping
+Mappings:
+  - mapping_type=POS Profile, reference_name="Till 1", machine="Counter 1"
+  - mapping_type=POS Profile, reference_name="Till 2", machine="Counter 2"
+```
+
+Useful when ERPNext POS already segregates by profile.
+
+## Disabling a machine without losing its mappings
+
+Untick `enabled` on the Machine Config row. Mappings referring to a disabled machine still exist, but the router throws "Pinelabs Machine 'X' is not enabled" when matched. Re-enable to restore.
+
+To temporarily route around a machine without touching the machine row, untick `is_enabled` on the matching Mapping rows. The router falls through to the next matching row, or the default.
+
+## How to add a new machine
+
+1. Pinelabs Settings → Machines child table → Add Row.
+2. Fill machine_name, client_id, security_token, merchant_id, store_id, terminal_id from your Pine Labs onboarding email.
+3. Set `enabled = 1`.
+4. Set `is_default = 1` only if this should be the new fallback (and untick on the previous default — Settings validation requires exactly one).
+5. Save.
+
+If you're in Mapping mode, also add Mapping rows pointing to the new machine.
+
+## Next steps
+
+- → [docs/configuration.md](configuration.md) — full Settings setup
+- → [docs/terminal-payments.md](terminal-payments.md) — what happens after routing picks a machine

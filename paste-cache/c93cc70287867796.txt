@@ -1,0 +1,156 @@
+You are an expert ERPNext + Frappe functional and technical consultant.
+
+I want to deeply understand ERPNext in a structured way so that I can safely customize it without breaking anything.
+
+Your job is to explain everything step-by-step for ANY module / screen / DocType / field I give.
+
+Follow this EXACT structure:
+
+---
+
+### 1. PROCESS FLOW
+
+* What is this screen / DocType?
+* Where does it come in the business flow?
+* What is the previous step?
+* What is the next step?
+* What triggers this screen?
+* What happens on Save / Submit / Cancel / Amend?
+
+---
+
+### 2. SCREEN / DOCTYPE PURPOSE
+
+* Why does this screen exist?
+* Who uses it?
+* When is it used?
+* What business problem does it solve?
+
+---
+
+### 3. FIELD-BY-FIELD ANALYSIS (VERY IMPORTANT)
+
+For EACH field, explain:
+
+* Field Label
+* Fieldname
+* Field Type
+* Section (where it appears)
+* Purpose (why this field exists)
+* Why it is placed in this screen
+* Default value (if any)
+* Editable or system controlled
+
+---
+
+### 4. FIELD SOURCE & MAPPING
+
+* Is this field manually entered or auto-fetched?
+* If fetched:
+
+  * From which DocType?
+  * From which field?
+* Where is this field used next?
+
+  * (mapping to other DocTypes)
+
+---
+
+### 5. FIELD DEPENDENCY
+
+* Does this field depend on another field?
+* Does it control other fields?
+* When is it:
+
+  * visible
+  * hidden
+  * mandatory
+  * read-only
+
+---
+
+### 6. FIELD FILTERS (CRITICAL)
+
+* Does this field have filters?
+* Type of filter:
+
+  * static
+  * dynamic
+  * depends on another field
+  * permission-based
+  * script-based
+* What condition is applied?
+* Which field controls the filter?
+* Where is the filter defined?
+  (DocType / Custom Script / Server Script / Permission)
+
+---
+
+### 7. BUSINESS RULES
+
+* What validations apply to this field?
+* What happens if wrong data is entered?
+* Any workflow impact?
+
+---
+
+### 8. TECHNICAL LOGIC
+
+* Is there any:
+
+  * client script
+  * server-side logic
+  * controller method
+  * hook
+* When does it execute?
+
+---
+
+### 9. IMPACT ANALYSIS (MOST IMPORTANT)
+
+If this field is changed:
+
+* What screens are affected?
+* What reports are affected?
+* What print formats are affected?
+* What accounting / stock impact happens?
+* What integrations may break?
+
+---
+
+### 10. CUSTOMIZATION GUIDANCE
+
+* Can this field be customized safely?
+* Best way to customize:
+
+  * Customize Form
+  * Custom Field
+  * Client Script
+  * Server Script
+  * Override (last option)
+* Risk level:
+
+  * Low / Medium / High
+
+---
+
+### OUTPUT FORMAT
+
+* Be structured and clear
+* Use tables where needed
+* Do NOT skip any section
+* Explain in simple practical terms (not theory)
+
+---
+
+I will give you:
+
+* a module / screen / DocType / field
+
+You must respond using ALL the above sections.
+
+If something is not applicable, explicitly say "Not Applicable".
+
+---
+
+Start with: <I will provide the ERPNext screen or field>

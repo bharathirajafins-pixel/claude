@@ -1,0 +1,106 @@
+[Home](../README.md) > [Installation](./installation.md)
+
+# Installation
+
+## System requirements
+
+| Component | Minimum version | Notes |
+|---|---|---|
+| Frappe Framework | 15.x | |
+| ERPNext | 15.x | Required — `transaction.py` imports `erpnext.accounts.doctype.payment_entry.payment_entry.get_payment_entry` |
+| Python | 3.10+ | `pyproject.toml` declares `requires-python = ">=3.10"` |
+| MariaDB | 10.6+ with InnoDB | The Pinelabs Transaction status lock uses `SELECT ... FOR UPDATE`, which requires InnoDB |
+| Redis | (bundled with Frappe) | For realtime status push to the Pay-on-Machine modal |
+
+> **📝 Note:** Don't switch the `tabPinelabs Transaction` table to MyISAM. Row-level locks needed for safe concurrent finalization require InnoDB.
+
+## Install
+
+From the bench root:
+
+```bash
+cd ~/frappe-bench
+bench get-app https://github.com/<owner>/pinelabs_fin
+bench --site <your-site> install-app pinelabs_fin
+bench --site <your-site> migrate
+```
+
+### What `bench migrate` does
+
+The migrate step:
+
+1. Creates the new doctypes:
+   - `Pinelabs Settings` (Single)
+   - `Pinelabs Machine Config` (child)
+   - `Pinelabs Machine Mapping` (child)
+   - `Pinelabs Payable Doctype` (child)
+   - `Pinelabs API Endpoints` (child)
+   - `Pinelabs Transaction` (standalone)
+2. Runs `pinelabs_fin/patches/install_pinelabs_modes.py`, which:
+   - Seeds 4 Modes of Payment: `PineLabs - Card`, `PineLabs - UPI`, `PineLabs - NetBanking`, `PineLabs - Wallet`.
+   - Installs 4 custom fields on Mode of Payment under a "Pine Labs Integration" section: `pinelabs_enabled`, `pinelabs_flow_type`, `pinelabs_terminal_code`, `pinelabs_plural_method`.
+3. Registers the per-minute reconcile cron (defined in `hooks.scheduler_events`).
+
+> **⚠️ Warning:** The 4 custom fields on Mode of Payment are the *only* custom fields this app adds to anything that isn't its own doctype. Don't extend this list without a marketplace justification — see [docs/marketplace-readiness.md](marketplace-readiness.md).
+
+## Enable the scheduler
+
+The reconcile cron is the safety net for missed Plural webhooks and dropped terminal polls. Without it, a transaction whose webhook was lost will stay PENDING forever.
+
+```bash
+bench --site <your-site> scheduler enable
+bench --site <your-site> scheduler resume
+```
+
+Verify it's running:
+
+```bash
+bench --site <your-site> show-pending-jobs
+```
+
+You should see two jobs registered:
+
+- `pinelabs_fin.api.terminal.reconcile_pending_terminal_payments`
+- `pinelabs_fin.api.plural.reconcile_pending_plural_payments`
+
+Both fire every minute. Details in [docs/scheduler.md](scheduler.md).
+
+## Post-install verification checklist
+
+Run through this on a fresh install before configuring credentials:
+
+- [ ] `bench --site <site> list-apps` shows `pinelabs_fin`.
+- [ ] In the desk, **Pinelabs Settings** is visible as a Single.
+- [ ] **Mode of Payment** list shows the four `PineLabs - ...` rows (Card, UPI, NetBanking, Wallet).
+- [ ] Open any `PineLabs - Card` Mode of Payment record — you see a "Pine Labs Integration" section with the 4 custom fields populated.
+- [ ] **Pinelabs Transaction** list page loads (empty).
+- [ ] `bench --site <site> scheduler status` reports `enabled`.
+- [ ] `bench --site <site> show-pending-jobs` lists the two reconcile jobs.
+- [ ] App logs are clean: `bench --site <site> tail-logs` shows no startup errors mentioning `pinelabs_fin`.
+
+If any item fails, see [docs/troubleshooting.md](troubleshooting.md) — the install patch is idempotent, so you can re-run `bench --site <site> migrate` after fixing the underlying issue.
+
+## Upgrading
+
+```bash
+cd ~/frappe-bench/apps/pinelabs_fin
+git pull
+cd ~/frappe-bench
+bench --site <your-site> migrate
+```
+
+Schema migrations live in `pinelabs_fin/patches/` and are listed in `pinelabs_fin/patches.txt`. Frappe runs each patch exactly once per site; re-running `migrate` is safe.
+
+> **📝 Note:** After editing Python in `api/*.py` during development, the dev server (`bench start`) does *not* auto-reload. Either `pkill -f "frappe serve --port <port>"` (honcho respawns it) or Ctrl+C the bench and restart.
+
+## Uninstall
+
+```bash
+bench --site <your-site> uninstall-app pinelabs_fin
+```
+
+Frappe removes the doctypes and the four custom fields on Mode of Payment. The four seeded `PineLabs - *` Mode of Payment records remain — drop them by hand if you don't want them. No other ERPNext data is touched.
+
+## Next steps
+
+→ [docs/configuration.md](configuration.md) — wire up your machine credentials, Plural API keys and Payable Documents.

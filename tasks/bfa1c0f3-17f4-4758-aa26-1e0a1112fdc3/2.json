@@ -1,0 +1,8 @@
+{
+  "id": "2",
+  "subject": "Create Workflow Email Log doctype",
+  "description": "Create the Workflow Email Log doctype with fields for tracking email notifications including reference_doctype, reference_name, recipient, subject, status, retry_count, error_message, created_on, sent_on, workflow, and workflow_state.",
+  "status": "completed",
+  "blocks": [],
+  "blockedBy": []
+}

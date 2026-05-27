@@ -1,0 +1,9 @@
+{
+  "id": "1",
+  "subject": "Add server/simulator.py with payment resolution and webhook dispatch",
+  "description": "Create new module server/simulator.py implementing resolve_plural_payment and dispatch_webhook functions, handling payment method routing, outcome determination, and webhook sending with HMAC signature.",
+  "activeForm": "Creating simulator module",
+  "status": "in_progress",
+  "blocks": [],
+  "blockedBy": []
+}

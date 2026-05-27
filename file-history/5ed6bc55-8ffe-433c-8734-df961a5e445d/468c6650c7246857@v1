@@ -1,0 +1,31 @@
+# Configuration for Pine Labs Simulator
+PORT = 5000
+OUTCOME_MODE = "manual"  # manual | card_rules | random
+MANUAL_OUTCOME = "success"  # success | declined | timeout
+SUCCESS_DELAY_MIN = 2.0  # seconds
+SUCCESS_DELAY_MAX = 3.5
+DECLINE_DELAY_MIN = 1.5
+DECLINE_DELAY_MAX = 3.0
+TIMEOUT_DELAY = 30.0
+RANDOM_WEIGHTS = {"success": 0.85, "declined": 0.12, "timeout": 0.03}
+MERCHANT_ID = "MID20241001"
+STORE_ID = "1221255000"
+CLIENT_ID = "307639"
+TERMINAL_ID = "TID00700007"
+DEVICE_NUMBER = "PLSIM-DEVICE-001"
+MAX_TRANSACTION_LOG = 50
+
+# --- Pay by Link / Plural API Auth ---
+PINE_CLIENT_ID = "SIM_CLIENT_ID_DEMO"
+PINE_CLIENT_SECRET = "SIM_CLIENT_SECRET_DEMO"
+
+# --- Webhook ---
+WEBHOOK_CALLBACK_URL = "http://localhost:8000/api/method/pinelabs_fin.api.payment_li"
+WEBHOOK_SECRET = "SIM_WEBHOOK_SECRET_DEMO"
+WEBHOOK_ENABLED = True
+WEBHOOK_MAX_RETRIES = 3
+WEBHOOK_RETRY_DELAY = 5 # seconds between retries
+
+# --- UAT vs Production base URLs (for reference only — simulator always uses localhost)
+PINE_UAT_BASE_URL = "https://pluraluat.v2.pinepg.in"
+PINE_PROD_BASE_URL = "https://api.pluralpay.in"

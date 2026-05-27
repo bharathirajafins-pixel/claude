@@ -1,0 +1,159 @@
+[Home](../README.md) > [Webhooks](./webhooks.md)
+
+# Webhooks
+
+Pine Labs Plural delivers settlement confirmation via webhook. The app handles webhooks at one endpoint, with HMAC-SHA256 signature validation, fail-closed semantics, and idempotent processing.
+
+## Endpoint
+
+| Property | Value |
+|---|---|
+| URL | `https://<your-host>/api/method/pinelabs_fin.api.webhook.handle_webhook` |
+| Method | `POST` |
+| Auth | Whitelisted as `allow_guest=True` (Pine Labs is unauthenticated; HMAC is the auth) |
+| Content-Type | `application/json` |
+| Validation | HMAC-SHA256 in `X-Verify` header over the **raw** request body |
+
+Implementation: [pinelabs_fin/api/webhook.py](../pinelabs_fin/api/webhook.py).
+
+## Register the endpoint with Pine Labs
+
+In the **Plural dashboard** (sandbox first, then production):
+
+1. Navigate to your merchant's Webhook configuration page.
+2. Set the **Webhook URL** to the endpoint above (with your real hostname).
+3. Set the **Webhook Secret** to the same value as `Pinelabs Settings → Plural API → Webhook Secret (HMAC)`. Minimum 16 characters.
+4. Save. Plural will start signing every outbound webhook with this secret.
+
+> **⚠️ Warning:** If the dashboard secret and the Settings secret disagree by even one character, **every webhook will return 401** and your transactions will stay PENDING until the cron picks them up. Test against the sandbox before going live.
+
+## HMAC validation
+
+```
+X-Verify = hex(HMAC-SHA256(raw_request_body, webhook_secret))
+```
+
+The handler:
+
+1. Reads `request.data` (the **raw** body, before Frappe parses the JSON).
+2. Reads the `X-Verify` header.
+3. Computes `hmac.new(webhook_secret.encode(), raw_body, hashlib.sha256).hexdigest()`.
+4. Compares using `hmac.compare_digest` (constant-time, prevents timing side-channels).
+5. On mismatch or missing header → HTTP 401.
+
+> **⚠️ Warning:** HMAC must be computed over the **raw** body, not a re-serialised dict. Any middleware that rewrites JSON (e.g. reformatting indentation) will break verification. Frappe's request layer preserves the raw body — don't introduce a custom request hook that rewrites.
+
+## Fail-closed semantics
+
+The handler refuses every request that doesn't pass HMAC verification. Specifically:
+
+| Condition | HTTP response |
+|---|---|
+| `payment_link_webhook_secret` is unset in Pinelabs Settings | 401 Unauthorized — "Webhook secret not configured" |
+| `X-Verify` header is missing | 401 Unauthorized |
+| `X-Verify` doesn't match computed HMAC | 401 Unauthorized |
+
+This is intentional. The endpoint is a public guest URL with no other auth — silently accepting unsigned webhooks would let any actor on the public internet create Payment Entries in your ERPNext.
+
+> **📝 Note:** First-time setup will see 401s in the bench-start log until you save the secret in Settings. This is expected. If you see 401s after secret config, your dashboard secret and Settings secret disagree.
+
+## Retry behavior
+
+Pine Labs retries the webhook on any non-200 response. The retry budget is typically 3 attempts, but is controlled on the Pine Labs side — consult their integration docs for the current schedule. The handler is **idempotent**, so retries are safe:
+
+- A replayed webhook for a transaction already in SUCCESS returns 200 (no second Payment Entry).
+- A replayed webhook for a transaction already in FAILED returns 200 (no state change).
+- A webhook for an unknown `order_id` returns **404** intentionally — Plural will give up after 404 retries; the cron will pick up the missing transaction if it exists.
+
+## Idempotency
+
+Three guards apply in order. See [docs/transaction-lifecycle.md](transaction-lifecycle.md#idempotency-guarantees) for the full details. The summary:
+
+1. **Status lock** — terminal-state transactions are no-ops on subsequent finalize attempts.
+2. **PE link check** — if the transaction already has a `payment_entry`, return that PE.
+3. **PE reference check** — if a PE with `reference_no = payment_id` exists, return it.
+
+## Event classification
+
+Plural sends multiple event types. The handler classifies them coarsely:
+
+| Plural event / status | Mapped action |
+|---|---|
+| `ORDER_PROCESSED`, `PAYMENT_SUCCESS`, status `PAID`, status `PROCESSED` | → `mark_success` (creates Payment Entry) |
+| `PAYMENT_FAILED`, status `FAILED`, status `EXPIRED` | → `mark_failed` |
+| Anything else | Recorded in `Pinelabs Transaction.response_payload` for debugging, no status change |
+
+Unknown event types are logged but never silently treated as success. If Plural adds a new event type, the transaction stays PENDING and the cron-driven status-poll path handles it (the cron uses the authoritative `/payment-links/...` endpoint, not the webhook event type).
+
+## Routing the webhook to a transaction
+
+Lookup order:
+
+1. By `order_id` (Plural's payment_link_id or seamless txn id).
+2. By `payment_id`.
+3. By transaction `name` (when the webhook payload includes the merchant reference we set on initiate).
+
+First match wins. If none match → HTTP 404 (Plural will not retry indefinitely on 404, by design).
+
+## Payload structure
+
+```json
+{
+  "event": "ORDER_PROCESSED",
+  "data": {
+    "order_id": "PL-LNK-2026-00054-xyz",
+    "merchant_payment_link_reference": "PLT-2026-00123",
+    "payment_id": "PINELABS-PAY-987654321",
+    "status": "PAID",
+    "amount": {
+      "value": 25000,
+      "currency": "INR"
+    },
+    "payment_method": "UPI",
+    "completed_at": "2026-05-11T10:53:27+05:30"
+  }
+}
+```
+
+> **📝 Note:** `amount.value` is in **paise** (smallest currency unit). The app converts to rupees before persisting to `Pinelabs Transaction.amount`. Don't store paise as the document amount — Payment Entry expects rupees.
+
+## HTTP response codes
+
+| Code | When | Plural retry behavior |
+|---|---|---|
+| 200 OK | Processed, or already-processed (idempotent retry) | Stops retrying |
+| 400 Bad Request | Missing reference fields / unparseable JSON | Stops retrying |
+| 401 Unauthorized | Missing/invalid `X-Verify`, or webhook secret unconfigured | Stops retrying |
+| 404 Not Found | `order_id` doesn't match any Pinelabs Transaction | Stops retrying (intentional) |
+| 405 Method Not Allowed | GET (or any non-POST) | Stops retrying — sanity check |
+| 500 Internal Server Error | System error in handler | Retries per Plural's schedule |
+
+## Debugging
+
+Every webhook prints a labelled block to the bench-start terminal:
+
+```
+[PineLabs PayByLink] Webhook Received: { payload: {...}, x_verify: "ab12..." }
+[PineLabs PayByLink] Webhook Decision: paid / failed / unknown / idempotent
+```
+
+To capture and grep:
+
+```bash
+bench start 2>&1 | tee /tmp/bench-start.log
+grep "PineLabs PayByLink" /tmp/bench-start.log
+```
+
+Inside Frappe, the Pinelabs Transaction record stores the full webhook payload in `response_payload` — open the doc to inspect what Plural actually sent.
+
+## Pine Labs IP whitelisting
+
+If you operate behind a firewall, restrict webhook traffic to Pine Labs' published IP ranges. The IPs differ per environment (sandbox vs production) and are subject to change. Consult Pine Labs' integration docs for the current list and update your firewall when Pine Labs announces changes.
+
+> **✅ Tip:** Don't rely solely on IP whitelisting — the HMAC signature is the primary auth. IP whitelisting is defence-in-depth.
+
+## Next steps
+
+- → [docs/security.md](security.md) — HMAC, secret handling, OAuth tokens
+- → [docs/scheduler.md](scheduler.md) — the cron backstop for missed webhooks
+- → [docs/api-reference.md](api-reference.md) — webhook payload schema reference

@@ -1,0 +1,75 @@
+[Home](../README.md) > [Quick Net Banking](./quick-netbanking.md)
+
+# Quick Net Banking
+
+Quick Net Banking is a Plural **seamless** flow: instead of generating a hosted checkout link and letting the customer pick a method, the merchant pre-selects "Net Banking" and a specific bank, and the customer is redirected straight to that bank's login page.
+
+> **📝 Note:** This flow is implemented in [api/plural.py](../pinelabs_fin/api/plural.py) and [api/plural_client.py](../pinelabs_fin/api/plural_client.py). The current release ships the back-end orchestration; the front-end bank-picker UI is not part of `pinelabs_buttons.js` and a `Pinelabs Bank` doctype with the master bank list is not currently shipped. Treat this page as a developer reference for the seamless-NB path until a UI is added in a future release.
+
+## What it is vs. regular Pay-by-Link
+
+| Aspect | Regular Pay-by-Link | Quick Net Banking |
+|---|---|---|
+| Customer picks payment method | On the Plural checkout page | Merchant pre-selects "Net Banking" |
+| Customer picks the bank | On the Plural checkout page | Either pre-selected by merchant or shown on a slim Plural page |
+| API call | `POST /api/pay/v1/payment-links` | `POST /api/pay/v1/seamless` (Plural seamless endpoint) |
+| Result | Hosted URL, delivered via SMS/email | Redirect URL into the bank's online banking portal |
+| Best for | "Pay however you like" | "Pay from your SBI account specifically" |
+
+## When to use it
+
+- Customer explicitly wants a bank redirect (large enterprise transactions where corporate net-banking is the only enabled method).
+- Higher-value B2B invoices where UPI / card limits don't apply.
+- Customer experience: skip the method-picker, land directly on the bank login.
+
+## Flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Cashier
+    participant Frappe
+    participant API as api/plural.py
+    participant Plural
+    actor Customer
+    participant Bank
+
+    Cashier->>Frappe: Trigger Quick NB (with bank code)
+    Frappe->>API: initiate_quick_nb(reference_doctype, reference_name, bank_code)
+    API->>API: Create Pinelabs Transaction (INITIATED, flow=Plural, payment_method=NB)
+    API->>Plural: POST /api/pay/v1/seamless (bank_code, amount, ref)
+    Plural-->>API: 200 + redirect_url
+    API->>API: Pinelabs Transaction → PENDING
+    API-->>Frappe: redirect_url
+    Frappe-->>Customer: Redirect (open in new tab)
+    Customer->>Bank: Authenticate, authorise payment
+    Bank-->>Plural: Settlement
+    Plural->>API: Webhook (same handler as Pay-by-Link)
+    API->>API: Pinelabs Transaction → SUCCESS, create Payment Entry
+```
+
+## Architecture
+
+The merchant-facing endpoint is `pinelabs_fin.api.plural.handle_quick_nb_callback` — invoked when the customer returns from the bank to a Plural-hosted callback URL. The callback is metadata-only; the authoritative settlement signal is still the webhook. The two paths converge in `transaction.mark_success`, which means **the same idempotency guards** as Pay-by-Link apply (no duplicate PEs).
+
+## Supported banks
+
+In the current release, the bank list isn't shipped as a Frappe doctype. The supported bank codes are whatever Plural's `/api/pay/v1/seamless` endpoint accepts — typically a 3–5 letter bank code (`HDFC`, `SBI`, `ICICI`, etc.). Consult Pine Labs Plural's integration docs for the authoritative list per environment.
+
+> **🔧 Developer:** If you want a Frappe UI to pick banks (rather than a raw bank_code), the lightest implementation is a `Pinelabs Bank` doctype with two fields (`bank_name`, `bank_code`) and a small dialog wired into `pinelabs_buttons.js` to call `initiate_quick_nb`. The webhook handler already supports this flow — no backend changes needed.
+
+## Webhook reconciliation
+
+The Plural webhook delivered after a Quick NB completes is **the same webhook endpoint** and the same handler as Pay-by-Link. `webhook.py` looks up the matching Pinelabs Transaction by `order_id` (Plural's seamless transaction id), classifies the event, and finalizes via `mark_success` / `mark_failed`. There is no separate webhook URL for Quick NB.
+
+## What this flow does NOT do
+
+- Does **not** support refunds (no flow does in current release).
+- Does **not** include a fallback when the customer never returns from the bank. The cron picks it up: `reconcile_pending_plural_payments` polls Plural status every minute for every PENDING transaction regardless of flow.
+- Does **not** assume bank codes are stable across Plural environments — sandbox bank codes may differ from production. Test before going live.
+
+## Next steps
+
+- → [docs/payment-links.md](payment-links.md) — the standard Pay-by-Link flow
+- → [docs/webhooks.md](webhooks.md) — webhook validation details
+- → [docs/transaction-lifecycle.md](transaction-lifecycle.md) — Pinelabs Transaction states

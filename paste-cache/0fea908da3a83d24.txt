@@ -1,0 +1,224 @@
+You are a senior Frappe/ERPNext backend developer with deep knowledge of workflow internals, background jobs, and hooks.
+
+I am building a Frappe app called **Workflow Pro Engine**.
+
+Your task is to design and implement the **first stage (MVP)** of the system.
+
+---
+
+## 🎯 OBJECTIVE (READ CAREFULLY)
+
+Frappe’s default workflow email system has 3 major problems:
+
+1. Emails are sent to ALL users in a role (spam issue)
+2. Emails fail silently in background jobs
+3. No logging or retry mechanism exists
+
+I want to completely BYPASS Frappe’s default email system and implement a custom solution.
+
+---
+
+## 📦 MVP FEATURE SCOPE (STRICT LIMIT)
+
+Implement ONLY these two features:
+
+1. Reliable Email Delivery System
+2. Targeted Approver Notification (basic version)
+
+Do NOT implement:
+
+* SLA tracking
+* escalation logic
+* complex assignment rules
+* UI components
+* workflow redesign
+
+This is a backend-only MVP.
+
+---
+
+## 🏗️ SYSTEM DESIGN REQUIREMENTS
+
+You must design this as a clean, modular Frappe app.
+
+The system must include:
+
+### 1. Custom Email Engine
+
+* Use frappe.enqueue() for async execution
+* Implement retry mechanism (max 3 attempts)
+* Capture failures properly
+* Do NOT use frappe.send_workflow_action_email
+
+Instead, build a custom function:
+send_workflow_email()
+
+---
+
+### 2. Email Logging System
+
+Create a Doctype:
+
+Workflow Email Log
+
+Purpose:
+Track every email attempt and prevent silent failures.
+
+Fields:
+
+* reference_doctype
+* reference_name
+* recipient (User)
+* subject
+* status (Queued / Sent / Failed)
+* retry_count
+* error_message
+* timestamp
+
+Behavior:
+
+* When email is triggered → log as "Queued"
+* On success → mark "Sent"
+* On failure → retry and update retry_count
+* After max retries → mark "Failed"
+
+---
+
+### 3. Basic Assignment System (for targeted email)
+
+Create a Doctype:
+
+Workflow State Log
+
+Purpose:
+Store who is the CURRENT approver for a document.
+
+Fields:
+
+* reference_doctype
+* reference_name
+* workflow_state
+* assigned_to (User)
+* timestamp
+
+Behavior:
+
+* On every workflow transition:
+  → determine next approver
+  → store in this log
+  → send email ONLY to this user
+
+---
+
+### 4. Approver Resolution Logic
+
+Keep it SIMPLE (MVP only):
+
+Create function:
+get_next_approver(doc)
+
+Logic can be:
+
+* first user from role OR
+* document owner fallback OR
+* simple hardcoded logic
+
+Do NOT build dynamic assignment engine yet.
+
+---
+
+### 5. Workflow Hook Integration
+
+You must hook into workflow transitions.
+
+Options:
+
+* doc_events (on_update)
+* workflow event hook (if applicable)
+
+Explain:
+
+* which hook you choose
+* why it is reliable
+
+On trigger:
+
+* detect workflow_state change
+* call assignment logic
+* trigger email engine
+
+---
+
+### 6. File Structure
+
+Organize code properly:
+
+workflow_pro_engine/
+notification/
+email_engine.py
+assignment.py
+doctype/
+workflow_email_log/
+workflow_state_log/
+
+---
+
+### 7. Required Functions
+
+Provide FULL implementation for:
+
+* send_workflow_email()
+* enqueue_email()
+* process_email_queue()
+* get_next_approver()
+* create_email_log()
+* update_email_log()
+
+Include error handling.
+
+---
+
+### 8. Demo Flow (MANDATORY)
+
+Explain step-by-step:
+
+Example:
+
+* Expense Claim created
+* Submitted
+* Workflow moves to "Pending Approval"
+
+System should:
+
+1. Detect state change
+2. Identify approver
+3. Store assignment
+4. Send email to ONE user
+5. Log success/failure
+
+---
+
+### 9. Code Quality Rules
+
+* Do NOT modify Frappe core
+* Follow best practices
+* Keep it upgrade-safe
+* Use clear modular functions
+
+---
+
+### 10. OUTPUT FORMAT
+
+Give structured output:
+
+1. Architecture Overview
+2. Doctype Definitions
+3. hooks.py configuration
+4. Python Code (complete)
+5. Flow explanation
+
+---
+
+IMPORTANT:
+Do NOT give high-level explanation only.
+Provide real, usable Frappe code.

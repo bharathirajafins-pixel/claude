@@ -1,0 +1,1399 @@
+# Claude Prompt: Pine Labs Pay by Link — Simulator Implementation
+
+> Paste this entire file as your prompt. It contains everything Claude needs
+> to build the Pay by Link feature in the Flask simulator from scratch.
+
+---
+
+## WHO THIS IS FOR
+
+You are extending an existing Flask-based **Pine Labs POS Simulator**.
+The simulator already handles CARD and UPI via the Cloud-Based Integration API.
+You must now add **Pay by Link** — simulating the Pine Labs Plural API exactly
+so that Frappe integration code can be developed and tested without a real Pine Labs account.
+
+---
+
+## SECTION 1 — HOW THE REAL SYSTEM WORKS (READ CAREFULLY)
+
+Before writing any code, understand these facts about the real Pine Labs Pay by Link API.
+The simulator must mirror all of them.
+
+---
+
+### FACT 1 — There Are 4 Actors in Every Transaction
+
+Every step happens at one of these 4 places:
+
+```
+┌──────────────────┐   ┌─────────────────────┐   ┌────────────────────┐   ┌──────────────────┐
+│   FRAPPE APP     │   │  PINE LABS CLOUD    │   │     CUSTOMER       │   │   BANK / UPI     │
+│  (Your Server)   │   │  (Plural Platform)  │   │  (Phone/Browser)   │   │ (Payment Side)   │
+│                  │   │                     │   │                    │   │                  │
+│ Sales Invoice    │   │ Creates Orders      │   │ Opens link         │   │ Debits amount    │
+│ Python code      │   │ Generates links     │   │ Picks method       │   │ Sends OTP        │
+│ Webhook handler  │   │ Sends SMS/email     │   │ Enters OTP         │   │ Auth confirm     │
+│ Payment Entry    │   │ Fires webhooks      │   │ Pays               │   │ Returns RRN      │
+└──────────────────┘   └─────────────────────┘   └────────────────────┘   └──────────────────┘
+```
+
+---
+
+### FACT 2 — Two Separate Objects Are Created in One API Call
+
+Pine Labs has two distinct concepts:
+
+| Object | What It Is | Key Fields |
+|--------|-----------|------------|
+| **Order** | The purchase record | `order_id`, `merchant_order_reference` |
+| **Payment Link** | Short URL tied to that Order | `payment_link_id`, `payment_link_url` |
+
+When Frappe calls `POST /api/pay/v1/payment-links`, Pine Labs:
+1. Creates an **Order** internally
+2. Generates a **Payment Link** URL for that Order
+3. Returns both IDs in the response
+
+The simulator must also create and store **both records** linked to each other.
+
+---
+
+### FACT 3 — Bearer Token Auth (Not a Static API Key)
+
+Every API call needs a fresh OAuth2 Bearer token.
+
+**Frappe must call this first:**
+```
+POST /api/auth/v1/token
+Body:
+{
+  "client_id": "a17ce30e-f88e-4f81-ada1-c3b4909ed232",
+  "client_secret": "fgwei7egyhuggwp39w8rh",
+  "grant_type": "client_credentials"
+}
+
+Response:
+{
+  "access_token": "eyJhbGci...",
+  "token_type": "Bearer",
+  "expires_in": 3600
+}
+```
+
+**Frappe caches this token** and uses it for all subsequent calls:
+```python
+frappe.cache().set_value("pine_token", token, 3500)
+# Header on every call:
+Authorization: Bearer eyJhbGci...
+```
+
+**Simulator rule:** Accept any non-empty `client_id` + `client_secret`.
+Return a predictable fake token (`SIM_BEARER_<timestamp>`).
+All other simulator endpoints must reject requests missing a valid `Authorization: Bearer` header with HTTP 401.
+
+---
+
+### FACT 4 — Amounts Are in Paise (NEVER Rupees)
+
+```
+₹2,500  →  send as  250000
+₹1,000  →  send as  100000
+```
+
+If you send `2500` instead of `250000`, the customer sees ₹25 — not ₹2,500.
+The simulator must store `amount.value` as paise and display as ₹ in the UI (divide by 100 for display only).
+
+---
+
+### FACT 5 — Webhook URL Is Registered Once, Not Per Request
+
+The real Pine Labs webhook URL is registered once with the Pine Labs support team.
+Pine Labs stores it permanently and calls it for every event.
+**You cannot pass a different callback URL per payment link request.**
+
+In the simulator:
+- Webhook URL is set in `config.py` as `WEBHOOK_CALLBACK_URL`
+- If any request body contains a `callback_url` field, the simulator must **ignore it**
+- The simulator always uses the configured `WEBHOOK_CALLBACK_URL`
+
+---
+
+### FACT 6 — Pine Labs Sends SMS and Email Automatically
+
+When `send_sms: true` and `send_email: true` are in the request, Pine Labs sends
+the link to the customer automatically. Frappe does not need to write any email/SMS code.
+
+In the simulator: acknowledge these fields, log `"sms_sent": true, "email_sent": true`
+in the transaction record, do not actually send anything.
+
+---
+
+### FACT 7 — Webhook Signature Uses Raw Request Body
+
+This is the most common integration mistake. Frappe must use the **raw bytes** of the
+request body for HMAC verification — not the parsed JSON.
+
+```python
+# CORRECT:
+body = frappe.request.get_data(as_text=True)  # ← raw body string
+
+# WRONG (breaks HMAC):
+payload = frappe.request.get_json()            # ← do NOT use this first
+```
+
+The simulator must sign the webhook payload with `json.dumps(payload, separators=(",", ":"))` —
+compact JSON with no extra spaces — and put the HMAC in the `x-verify` header.
+
+---
+
+### FACT 8 — Webhook Retry Policy
+
+If Frappe returns anything other than HTTP 200, Pine Labs retries up to 3 times.
+After 3 failed retries, Frappe must use `GET /api/pay/v1/payment-links/merchant/{ref}` to poll.
+
+The simulator must implement this retry: 3 attempts, 5-second delay, logged per attempt.
+
+---
+
+## SECTION 2 — THE FULL FLOW (13 STEPS)
+
+The complete Pay by Link flow has 7 phases and 13 steps. The simulator must enable
+testing every step.
+
+---
+
+### PHASE 1 — Initiation
+
+**STEP 1 — Frappe UI (Cashier's Screen)**
+- Cashier opens a submitted Sales Invoice
+- Clicks **"Generate Pay Link"** button in the form toolbar
+- Frappe client script calls the backend whitelisted method
+
+**STEP 2 — Frappe Backend Python**
+- Checks if a valid Bearer token is cached; if not, calls `POST /api/auth/v1/token`
+- Reads the following fields from the Sales Invoice to build the payload:
+
+```
+Sales Invoice Field         → Pine Labs Payload Field
+─────────────────────────────────────────────────────
+doc.name                    → merchant_payment_link_reference  (e.g. "SINV-2024-00123")
+doc.outstanding_amount × 100→ amount.value                     (in paise)
+"Payment for " + doc.name   → description
+doc.customer_name           → customer.first_name (split on space)
+doc.contact_mobile          → customer.mobile_number
+doc.contact_email           → customer.email_id
+(from Pine Labs Settings)   → expiry_date
+```
+
+Payload sent to Pine Labs:
+```json
+{
+  "merchant_payment_link_reference": "SINV-2024-00123",
+  "amount": {
+    "value": 250000,
+    "currency": "INR"
+  },
+  "description": "Payment for SINV-2024-00123",
+  "expiry_date": "2025-05-06T23:59:59Z",
+  "send_sms": true,
+  "send_email": true,
+  "customer": {
+    "first_name": "Rajesh",
+    "mobile_number": "9876543210",
+    "country_code": "91",
+    "email_id": "customer@email.com"
+  }
+}
+```
+
+---
+
+### PHASE 2 — Pine Labs Creates the Link
+
+**STEP 3 — Frappe calls Pine Labs API**
+
+```
+POST https://api.pluralpay.in/api/pay/v1/payment-links
+
+Required Headers:
+  Authorization: Bearer eyJhbGci...
+  Content-Type: application/json
+  Request-ID: <unique UUID per request>
+  Request-Timestamp: <ISO 8601 timestamp>
+```
+
+Pine Labs responds:
+```json
+{
+  "payment_link_id": "v1-pl-xxxx-xxxx",
+  "payment_link_url": "https://pay.pinelabs.com/link/XYZ123",
+  "status": "CREATED",
+  "expiry_date": "2025-05-06T23:59:59Z"
+}
+```
+
+**STEP 4 — Pine Labs Cloud (Automatic, No Frappe Code Needed)**
+
+Pine Labs immediately:
+1. Creates an internal Order linked to this Payment Link
+2. Sends SMS to customer mobile with the link
+3. Sends email to customer email with the link
+
+Sample SMS: `"Pay ₹2,500 for SINV-2024-00123: https://pay.pinelabs.com/link/XYZ123. Link expires 06 May 2025"`
+
+---
+
+### PHASE 3 — Frappe Saves the Response
+
+**STEP 5 — Frappe Backend Saves to Sales Invoice**
+
+```python
+doc.db_set("custom_payment_link_url", "https://pay.pinelabs.com/link/XYZ123")
+doc.db_set("custom_pine_link_id",     "v1-pl-xxxx-xxxx")
+doc.db_set("custom_payment_status",   "Pending")
+doc.db_set("custom_link_expiry",      "2025-05-06T23:59:59Z")
+```
+
+Also creates a record in **Pinelabs Payment Link Log** DocType:
+```json
+{
+  "merchant_ref":   "SINV-2024-00123",
+  "pine_link_id":   "v1-pl-xxxx-xxxx",
+  "payment_link":   "https://pay.pinelabs.com/link/XYZ123",
+  "amount":         2500.00,
+  "status":         "Pending",
+  "source_doctype": "Sales Invoice",
+  "source_docname": "SINV-2024-00123",
+  "expiry_date":    "2025-05-06T23:59:59Z"
+}
+```
+
+The cashier can copy the link and share it via WhatsApp if needed.
+
+**STEP 6 — Customer Opens the Link**
+- Customer receives SMS/email from Pine Labs
+- Clicks the link
+- Pine Labs hosted checkout page opens in browser
+- **Link status changes: `CREATED → CLICKED`**
+
+Customer sees:
+- Merchant name, Amount (₹2,500), Description, Payment methods (UPI / Card / Net Banking / Wallet)
+
+---
+
+### PHASE 4 — Payment Execution
+
+**STEP 7 — Customer Selects Payment Method**
+- **Link status: `CLICKED → PAYMENT_INITIATED`**
+- **Order status: `CREATED → PENDING`**
+
+**STEP 8a — If Customer Chooses UPI:**
+- Pine Labs shows QR code or deep link
+- Customer opens GPay/PhonePe, scans/taps
+- NPCI routes the UPI transaction
+- Customer's bank debits the amount
+- **Order status: `PENDING → PROCESSED`**
+- **Link status: `PAYMENT_INITIATED → PROCESSED`**
+
+**STEP 8b — If Customer Chooses Card:**
+- Customer enters card number, expiry, CVV on Pine Labs secure page
+- Pine Labs → acquiring bank → card network → issuing bank
+- Issuing bank sends OTP to customer's mobile
+- Customer enters OTP
+- Bank returns `approval_code` + `RRN` (Reference Retrieval Number)
+- **Order status: `PENDING → AUTHORIZED → PROCESSED`**
+- **Link status: → PROCESSED`**
+
+**STEP 8c — If Customer Chooses Net Banking:**
+- Pine Labs redirects customer to their bank's internet banking portal
+- Customer logs in and confirms payment
+- Bank returns `approval_code` + `acquirer_reference`
+- **Order status: `PENDING → PROCESSED`**
+
+**STEP 8d — If Customer Chooses Wallet (Paytm, PhonePe, etc.):**
+- Pine Labs sends request to wallet provider
+- Customer is redirected to wallet app or deep link
+- Customer approves in their wallet app
+- Wallet provider confirms payment to Pine Labs
+- **Order status: `PENDING → PROCESSED`**
+
+---
+
+### PHASE 5 — Pine Labs Fires the Webhook
+
+**STEP 9 — Pine Labs → Frappe (Asynchronous)**
+
+```
+POST https://yourdomain.com/api/method/pinelabs_fin.api.payment_link.handle_webhook
+
+Headers:
+  x-verify: <SHA256 HMAC of raw body using webhook_secret>
+  Content-Type: application/json
+```
+
+**SUCCESS Webhook (event_type = ORDER_PROCESSED):**
+```json
+{
+  "event_type": "ORDER_PROCESSED",
+  "data": {
+    "order_id": "v1-240909-aa-O2oJwd",
+    "merchant_order_reference": "SINV-2024-00123",
+    "status": "PROCESSED",
+    "order_amount": { "value": 250000, "currency": "INR" },
+    "payments": [{
+      "id": "v1-...-up-s",
+      "status": "PROCESSED",
+      "payment_method": "UPI",
+      "payment_option": {
+        "upi_data": {
+          "payer": { "vpa": "customer@okicici" }
+        }
+      },
+      "acquirer_data": {
+        "approval_code": "00",
+        "acquirer_reference": "462274903205",
+        "rrn": "425308234545"
+      }
+    }]
+  }
+}
+```
+
+**FAILURE Webhook (event_type = PAYMENT_FAILED):**
+```json
+{
+  "event_type": "PAYMENT_FAILED",
+  "data": {
+    "order_id": "v1-...",
+    "merchant_order_reference": "SINV-2024-00123",
+    "status": "ATTEMPTED",
+    "payments": [{
+      "id": "v1-...",
+      "status": "FAILED",
+      "payment_method": "UPI",
+      "error_detail": {
+        "code": "USER_AUTHENTICATION_FAILED",
+        "message": "Consumer Authentication failed"
+      }
+    }]
+  }
+}
+```
+
+**Retry Policy:** If Frappe returns anything other than HTTP 200:
+- Pine Labs retries the webhook up to 3 times
+- If still failing: Frappe must use `GET .../merchant/{ref}` to poll manually
+
+---
+
+### PHASE 6 — Frappe Processes the Webhook
+
+**STEP 10 — Validate Signature (CRITICAL)**
+```python
+import hmac, hashlib
+
+secret = frappe.conf.get("pine_webhook_secret")
+body   = frappe.request.get_data(as_text=True)   # ← RAW body — do NOT use get_json() first
+sig    = frappe.request.headers.get("x-verify")
+expected = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+
+if sig != expected:
+    frappe.throw("Invalid signature", frappe.AuthenticationError)
+    # Returns HTTP 400 — Pine Labs will retry
+```
+
+**STEP 11 — Find the Linked Frappe Document**
+```python
+payload  = frappe.request.get_json()
+ref      = payload["data"]["merchant_order_reference"]   # "SINV-2024-00123"
+log      = frappe.get_doc("Pinelabs Payment Link Log", {"merchant_ref": ref})
+payment  = payload["data"]["payments"][0]
+pay_method = payment.get("payment_method")   # UPI / CARD / NETBANKING / WALLET
+rrn        = payment.get("acquirer_data", {}).get("rrn", "")
+approval   = payment.get("acquirer_data", {}).get("approval_code", "")
+```
+
+**STEP 12 — Handle Each Event**
+```python
+if event_type == "ORDER_PROCESSED":
+    log.db_set("status",       "Paid")
+    log.db_set("payment_mode", pay_method)
+    log.db_set("rrn",          rrn)
+
+    invoice = frappe.get_doc("Sales Invoice", ref)
+    # invoice.docstatus == 1 (already submitted) — DO NOT call invoice.submit()
+
+    pe = frappe.new_doc("Payment Entry")
+    pe.payment_type    = "Receive"
+    pe.party_type      = "Customer"
+    pe.party           = invoice.customer
+    pe.paid_amount     = invoice.outstanding_amount
+    pe.received_amount = invoice.outstanding_amount
+    pe.reference_no    = rrn or log.pine_link_id
+    pe.reference_date  = frappe.utils.today()
+    pe.mode_of_payment = "Pine Labs - " + pay_method
+    pe.append("references", {
+        "reference_doctype": "Sales Invoice",
+        "reference_name":    invoice.name,
+        "allocated_amount":  invoice.outstanding_amount
+    })
+    pe.insert()
+    pe.submit()
+    # ↑ This reduces invoice.outstanding_amount to 0
+    # ↑ Sales Invoice status becomes "Paid" automatically
+
+    invoice.db_set("custom_payment_status", "Paid")
+    frappe.db.commit()
+    return {"status": "ok"}   # ← HTTP 200, stops Pine Labs retrying
+
+elif event_type == "PAYMENT_FAILED":
+    # Do NOT create a Payment Entry
+    # Do NOT cancel the link — it stays alive for customer to retry
+    log.db_set("status", "Failed")
+    invoice = frappe.get_doc("Sales Invoice", ref)
+    invoice.db_set("custom_payment_status", "Failed")
+    frappe.db.commit()
+    return {"status": "ok"}
+```
+
+---
+
+### PHASE 7 — Settlement (Automatic, No Frappe Action)
+
+**STEP 13 — Bank Side + Pine Labs Cloud**
+- T+0: Payment confirmed, funds in Pine Labs nodal account
+- T+1: Pine Labs settles to merchant's bank account
+- T+2: For wallets only
+- Pine Labs may fire `REFUND_PROCESSED` webhook later if any refund is initiated
+
+---
+
+## SECTION 3 — STATUS LIFECYCLE (Track All Three Independently)
+
+### Pine Labs Link Status
+```
+CREATED  →  CLICKED  →  PAYMENT_INITIATED  →  PROCESSED
+                                            ↘  ATTEMPTED  (failed but retryable — link stays alive)
+          ↘  CANCELLED  (merchant cancelled)
+          ↘  EXPIRED    (past expiry_date — automatic)
+```
+
+### Pine Labs Order Status
+```
+CREATED  →  PENDING  →  AUTHORIZED  →  PROCESSED
+                     ↘  ATTEMPTED   (failed attempt)
+                     ↘  FAILED      (permanent failure)
+                     ↘  CANCELLED
+```
+
+### Frappe Payment Status (tracked by Frappe, not simulator)
+```
+Pending  →  Paid | Failed | Cancelled | Expired
+```
+
+### Combined Status Table
+| Link Status | Order Status | Frappe Status | Meaning |
+|-------------|-------------|---------------|---------|
+| CREATED | — | Pending | Link created, SMS/email sent |
+| CLICKED | — | Pending | Customer opened link |
+| PAYMENT_INITIATED | PENDING | Pending | Customer started checkout |
+| PROCESSED | PROCESSED | Paid | Payment successful ✅ |
+| ATTEMPTED | ATTEMPTED | Failed | Payment failed — retryable |
+| — | FAILED | Failed | Payment permanently failed |
+| CANCELLED | CANCELLED | Cancelled | Merchant cancelled link |
+| EXPIRED | — | Expired | Link past expiry_date |
+
+---
+
+## SECTION 4 — WEBHOOK EVENTS FRAPPE MUST HANDLE
+
+| Event Type | When Fired | Frappe Action |
+|-----------|-----------|---------------|
+| `ORDER_PROCESSED` | Payment successful | Create Payment Entry + mark Paid |
+| `PAYMENT_FAILED` | Payment attempt failed | Mark Failed — keep link alive |
+| `ORDER_CANCELLED` | Order cancelled by merchant | Mark Cancelled |
+| `ORDER_FAILED` | Order permanently failed | Mark Failed |
+| `REFUND_PROCESSED` | Refund successful | Cancel Payment Entry or create credit note |
+| `REFUND_FAILED` | Refund failed | Notify admin |
+
+---
+
+## SECTION 5 — ALL AVAILABLE API ENDPOINTS
+
+| API | Method | Endpoint | Used When |
+|-----|--------|----------|-----------|
+| Get Token | POST | `/api/auth/v1/token` | Before every API call batch |
+| Create Payment Link | POST | `/api/pay/v1/payment-links` | Button clicked |
+| Get Link by Link ID | GET | `/api/pay/v1/payment-links/{id}` | Check status |
+| Get Link by Merchant Ref | GET | `/api/pay/v1/payment-links/merchant/{ref}` | Fallback polling |
+| Cancel Payment Link | DELETE | `/api/pay/v1/payment-links/{id}` | Invoice cancelled |
+| Resend Notification | POST | `/api/pay/v1/payment-links/{id}/resend` | Customer didn't receive |
+
+---
+
+## SECTION 6 — SIMULATOR IMPLEMENTATION SPECIFICATION
+
+Now implement all of the above in the Flask simulator.
+
+---
+
+### 6.1 — New File: `server/pay_link_store.py`
+
+In-memory store for all Pay by Link transactions.
+Thread-safe using a `threading.Lock()`.
+
+Each record must store:
+```python
+{
+    # Identity
+    "payment_link_id":               "v1-pl-SIM-<uuid4>",
+    "order_id":                       "v1-SIM-O-<uuid4>",
+    "merchant_payment_link_reference": "SINV-2024-00123",
+
+    # Amount
+    "amount_paise": 250000,
+    "currency":     "INR",
+
+    # Content
+    "description": "Payment for SINV-2024-00123",
+    "expiry_date": "2025-05-06T23:59:59Z",
+
+    # Customer
+    "customer_first_name":  "Rajesh",
+    "customer_mobile":      "9876543210",
+    "customer_email":       "customer@email.com",
+
+    # Status (tracked separately)
+    "link_status":  "CREATED",   # CREATED|CLICKED|PAYMENT_INITIATED|PROCESSED|ATTEMPTED|CANCELLED|EXPIRED
+    "order_status": "CREATED",   # CREATED|PENDING|AUTHORIZED|PROCESSED|ATTEMPTED|FAILED|CANCELLED
+
+    # Payment result
+    "payment_method": None,      # UPI|CARD|NETBANKING|WALLET — set when customer picks
+    "rrn":            None,      # Set on SUCCESS
+    "approval_code":  None,
+
+    # SMS/Email
+    "send_sms":   True,
+    "send_email": True,
+    "sms_sent":   True,          # Simulator always marks True (does not actually send)
+    "email_sent": True,
+
+    # Webhook tracking
+    "webhook_status":            None,    # None|FIRED|RETRY_EXHAUSTED
+    "webhook_attempts":          0,
+    "webhook_last_response_code": None,
+    "webhook_last_attempted_at":  None,
+
+    # Timestamps
+    "created_at":  "<ISO timestamp>",
+    "clicked_at":  None,
+    "resolved_at": None
+}
+```
+
+Lookup methods needed:
+- `get_by_link_id(payment_link_id)`
+- `get_by_merchant_ref(merchant_ref)`
+- `get_all()` — for UI terminal
+
+---
+
+### 6.2 — New File: `server/token_store.py`
+
+In-memory Bearer token store. Thread-safe.
+
+```python
+import secrets, time, threading
+
+_tokens = {}   # { token_string: expiry_timestamp }
+_lock   = threading.Lock()
+
+def issue_token() -> dict:
+    token   = "SIM_BEARER_" + secrets.token_hex(16)
+    expiry  = time.time() + 3600
+    with _lock:
+        _tokens[token] = expiry
+    return {"access_token": token, "token_type": "Bearer", "expires_in": 3600}
+
+def is_valid(token: str) -> bool:
+    with _lock:
+        exp = _tokens.get(token)
+    return exp is not None and time.time() < exp
+```
+
+---
+
+### 6.3 — New Routes in `server/app.py`
+
+Add ALL of the following routes. Keep all existing routes unchanged.
+
+---
+
+#### Route A — Get Bearer Token
+
+```
+POST /api/auth/v1/token
+```
+
+Validation:
+- `client_id` must be non-empty string
+- `client_secret` must be non-empty string
+- `grant_type` must equal `"client_credentials"` exactly
+
+Success response (HTTP 200):
+```json
+{
+  "access_token": "SIM_BEARER_abc123...",
+  "token_type": "Bearer",
+  "expires_in": 3600
+}
+```
+
+Error response (HTTP 400):
+```json
+{ "error": "invalid_request", "error_description": "grant_type must be client_credentials" }
+```
+
+---
+
+#### Route B — Bearer Token Middleware
+
+Create a helper function `require_bearer()` that:
+1. Reads `Authorization` header
+2. Checks it starts with `"Bearer "`
+3. Validates the token using `token_store.is_valid()`
+4. Returns HTTP 401 with `{"error": "unauthorized"}` if invalid
+
+Call `require_bearer()` at the start of every new Pay by Link route.
+
+---
+
+#### Route C — Create Payment Link
+
+```
+POST /api/pay/v1/payment-links
+```
+
+Required fields in body: `merchant_payment_link_reference`, `amount.value`, `amount.currency`, `customer.mobile_number`
+
+Actions:
+1. Call `require_bearer()`
+2. Validate required fields; return HTTP 400 with `{"error": "...", "field": "..."}` if missing
+3. Generate `payment_link_id = "v1-pl-SIM-" + str(uuid4())`
+4. Generate `order_id = "v1-SIM-O-" + str(uuid4())`
+5. Store the full record in `pay_link_store`
+6. Return HTTP 200:
+
+```json
+{
+  "payment_link_id": "v1-pl-SIM-xxxx",
+  "payment_link_url": "http://127.0.0.1:5000/sim/pay-link/v1-pl-SIM-xxxx",
+  "status": "CREATED",
+  "expiry_date": "<from request>",
+  "merchant_payment_link_reference": "SINV-2024-00123"
+}
+```
+
+---
+
+#### Route D — Get Payment Link by Link ID
+
+```
+GET /api/pay/v1/payment-links/<payment_link_id>
+```
+
+1. Call `require_bearer()`
+2. Look up by `payment_link_id`; return HTTP 404 if not found
+3. Auto-expire: if `expiry_date` has passed and `link_status` is not PROCESSED/CANCELLED, set `link_status = "EXPIRED"`
+4. Return HTTP 200:
+
+```json
+{
+  "payment_link_id": "v1-pl-SIM-xxxx",
+  "payment_link_url": "http://127.0.0.1:5000/sim/pay-link/v1-pl-SIM-xxxx",
+  "status": "<link_status>",
+  "order_id": "v1-SIM-O-xxxx",
+  "merchant_payment_link_reference": "SINV-2024-00123",
+  "amount": { "value": 250000, "currency": "INR" },
+  "expiry_date": "2025-05-06T23:59:59Z",
+  "order_status": "<order_status>",
+  "payment_method": null
+}
+```
+
+---
+
+#### Route E — Get Payment Link by Merchant Reference (Fallback Polling)
+
+```
+GET /api/pay/v1/payment-links/merchant/<merchant_ref>
+```
+
+**IMPORTANT:** This route must be registered BEFORE Route D in `app.py`.
+Flask matches routes top-to-bottom; if Route D is first, `merchant` will be
+treated as a `payment_link_id`.
+
+1. Call `require_bearer()`
+2. Look up by `merchant_payment_link_reference`; return HTTP 404 if not found
+3. Same auto-expiry logic as Route D
+4. Return same shape as Route D
+
+---
+
+#### Route F — Cancel Payment Link
+
+```
+DELETE /api/pay/v1/payment-links/<payment_link_id>
+```
+
+1. Call `require_bearer()`
+2. Return HTTP 404 if not found
+3. Return HTTP 400 with `{"error": "Cannot cancel a link that is PROCESSED or already CANCELLED"}` if status is PROCESSED or CANCELLED
+4. Set `link_status = "CANCELLED"`, `order_status = "CANCELLED"`
+5. Return HTTP 200:
+
+```json
+{ "payment_link_id": "v1-pl-SIM-xxxx", "status": "CANCELLED" }
+```
+
+---
+
+#### Route G — Resend Notification
+
+```
+POST /api/pay/v1/payment-links/<payment_link_id>/resend
+```
+
+1. Call `require_bearer()`
+2. Return HTTP 404 if not found
+3. Return HTTP 400 if link is CANCELLED or EXPIRED
+4. Log a resend attempt with timestamp in the transaction record
+5. Return HTTP 200:
+
+```json
+{ "payment_link_id": "v1-pl-SIM-xxxx", "message": "Notification resend simulated successfully" }
+```
+
+---
+
+#### Route H — Simulator-Only Resolve (Approve / Decline)
+
+```
+POST /api/pay/v1/payment-links/<payment_link_id>/sim-resolve
+```
+
+This route does NOT exist in the real Pine Labs API.
+It is used by: (a) the `/sim/pay-link/` HTML page buttons, and (b) the UI terminal.
+
+Request body:
+```json
+{
+  "outcome": "SUCCESS",
+  "payment_method": "UPI",
+  "vpa": "customer@okicici"
+}
+```
+
+`outcome` must be `"SUCCESS"` or `"FAILED"`.
+`payment_method` must be one of: `UPI`, `CARD`, `NETBANKING`, `WALLET`.
+
+Actions on `SUCCESS`:
+1. Set `link_status = "PROCESSED"`, `order_status = "PROCESSED"`
+2. Set `payment_method`, `rrn = "SIM" + 12 random digits`, `approval_code = "00"`, `resolved_at = now()`
+3. Build and fire `ORDER_PROCESSED` webhook in background thread (see Section 6.4)
+4. Return HTTP 200: `{"status": "PROCESSED", "rrn": "SIM..."}`
+
+Actions on `FAILED`:
+1. Set `link_status = "ATTEMPTED"`, `order_status = "ATTEMPTED"` (**NOT CANCELLED — link stays alive for retry**)
+2. Set `resolved_at = now()`
+3. Build and fire `PAYMENT_FAILED` webhook in background thread
+4. Return HTTP 200: `{"status": "ATTEMPTED", "error": "USER_AUTHENTICATION_FAILED"}`
+
+---
+
+#### Route I — Simulator Customer Page (Clickable Payment Portal)
+
+```
+GET /sim/pay-link/<payment_link_id>
+```
+
+This route does NOT require Bearer auth — it is a customer-facing URL.
+
+Rendered as a Flask `render_template_string` HTML page.
+
+**On page load:**
+1. Look up the transaction
+2. If not found: show "Link not found" error page
+3. If PROCESSED: show "Payment already completed" page
+4. If CANCELLED: show "This link has been cancelled" page
+5. If EXPIRED: show "This link has expired" page
+6. If CREATED: update `link_status = "CLICKED"`, `clicked_at = now()`
+7. Render the payment page
+
+**Payment page must show:**
+- Merchant name (from `config.py`)
+- Amount: ₹{amount_paise / 100:.2f}
+- Description
+- Expires: {expiry_date formatted as "06 May 2025, 11:59 PM"}
+- Four payment method buttons: **UPI**, **Card**, **Net Banking**, **Wallet**
+
+**When payment method button is clicked (JavaScript):**
+1. Update `link_status = "PAYMENT_INITIATED"`, `order_status = "PENDING"` (via hidden AJAX call to `/api/pay/v1/payment-links/<id>/sim-initiate`)
+2. Hide method buttons
+3. Show a minimal simulated form depending on method:
+   - UPI: text input "Enter UPI VPA (e.g. yourname@okicici)" 
+   - Card: inputs for card number, expiry, CVV + OTP field
+   - Net Banking: dropdown of banks (HDFC, ICICI, SBI, AXIS, KOTAK)
+   - Wallet: dropdown (Paytm, PhonePe, Amazon Pay)
+4. Show **Pay Now** and **Cancel** buttons
+
+**When Pay Now is clicked:**
+- POST to `/api/pay/v1/payment-links/<id>/sim-resolve` with `outcome: SUCCESS` and `payment_method`
+- Show success screen: green checkmark, "Payment of ₹X successful", RRN number
+
+**When Cancel is clicked:**
+- POST with `outcome: FAILED`
+- Show failure screen: red X, "Payment was not completed. You can try again."
+- Show "Try Again" button that reloads the page from the method selection step
+
+**Page style:** Keep it simple. Use inline CSS only. Mobile-friendly. No external libraries.
+
+---
+
+#### Route J — Simulator Initiate (Update Status on Method Selection)
+
+```
+POST /api/pay/v1/payment-links/<payment_link_id>/sim-initiate
+```
+
+Request body: `{ "payment_method": "UPI" }`
+
+Actions:
+1. Set `link_status = "PAYMENT_INITIATED"`, `order_status = "PENDING"`
+2. Set `payment_method` on the record
+3. Return HTTP 200: `{"status": "PAYMENT_INITIATED"}`
+
+---
+
+### 6.4 — Webhook Dispatch (in `server/pay_link_store.py` or `server/webhook.py`)
+
+```python
+import threading, json, hmac, hashlib, time, requests as req
+from server.config import WEBHOOK_CALLBACK_URL, WEBHOOK_SECRET, WEBHOOK_ENABLED, WEBHOOK_MAX_RETRIES, WEBHOOK_RETRY_DELAY
+
+def fire_webhook(record: dict, event_type: str):
+    """Build and send webhook to Frappe. Retries up to WEBHOOK_MAX_RETRIES times."""
+    if not WEBHOOK_ENABLED:
+        return
+
+    payment = record.get("payment_method", "UPI")
+    rrn     = record.get("rrn", "")
+
+    if event_type == "ORDER_PROCESSED":
+        payload = {
+            "event_type": "ORDER_PROCESSED",
+            "data": {
+                "order_id":                  record["order_id"],
+                "merchant_order_reference":  record["merchant_payment_link_reference"],
+                "status":                    "PROCESSED",
+                "order_amount":              {"value": record["amount_paise"], "currency": "INR"},
+                "payments": [{
+                    "id":             "v1-SIM-PAY-" + record["payment_link_id"][-8:],
+                    "status":         "PROCESSED",
+                    "payment_method": payment,
+                    "payment_option": _build_payment_option(record),
+                    "acquirer_data":  {
+                        "approval_code":      "00",
+                        "acquirer_reference": "SIM" + rrn[3:] if rrn else "SIM000000000000",
+                        "rrn":                rrn
+                    }
+                }]
+            }
+        }
+    else:  # PAYMENT_FAILED
+        payload = {
+            "event_type": "PAYMENT_FAILED",
+            "data": {
+                "order_id":                 record["order_id"],
+                "merchant_order_reference": record["merchant_payment_link_reference"],
+                "status":                   "ATTEMPTED",
+                "payments": [{
+                    "id":             "v1-SIM-PAY-" + record["payment_link_id"][-8:],
+                    "status":         "FAILED",
+                    "payment_method": payment,
+                    "error_detail": {
+                        "code":    "USER_AUTHENTICATION_FAILED",
+                        "message": "Consumer Authentication failed (simulated)"
+                    }
+                }]
+            }
+        }
+
+    # CRITICAL: Use compact JSON (no extra spaces) for HMAC signing
+    raw_body  = json.dumps(payload, separators=(",", ":"))
+    signature = hmac.new(
+        WEBHOOK_SECRET.encode("utf-8"),
+        raw_body.encode("utf-8"),
+        hashlib.sha256
+    ).hexdigest()
+
+    headers = {
+        "Content-Type": "application/json",
+        "x-verify":     signature
+    }
+
+    def _send():
+        for attempt in range(1, WEBHOOK_MAX_RETRIES + 1):
+            try:
+                resp = req.post(
+                    WEBHOOK_CALLBACK_URL,
+                    data=raw_body,     # ← Send raw_body string, NOT re-serialized JSON
+                    headers=headers,
+                    timeout=10
+                )
+                # Log attempt
+                record["webhook_attempts"]          = attempt
+                record["webhook_last_response_code"] = resp.status_code
+                record["webhook_last_attempted_at"]  = _now()
+
+                if resp.status_code == 200:
+                    record["webhook_status"] = "FIRED"
+                    return
+            except Exception as e:
+                record["webhook_last_response_code"] = f"ERROR: {e}"
+                record["webhook_last_attempted_at"]  = _now()
+
+            if attempt < WEBHOOK_MAX_RETRIES:
+                time.sleep(WEBHOOK_RETRY_DELAY)
+
+        record["webhook_status"] = "RETRY_EXHAUSTED"
+
+    threading.Thread(target=_send, daemon=True).start()
+
+
+def _build_payment_option(record: dict) -> dict:
+    m = record.get("payment_method", "UPI")
+    if m == "UPI":
+        return {"upi_data": {"payer": {"vpa": record.get("customer_mobile", "") + "@okicici"}}}
+    elif m == "CARD":
+        return {"card_data": {"masked_card_number": "XXXX-XXXX-XXXX-1234"}}
+    elif m == "NETBANKING":
+        return {"netbanking_data": {"bank_name": "Simulated Bank"}}
+    elif m == "WALLET":
+        return {"wallet_data": {"wallet_name": "Simulated Wallet"}}
+    return {}
+
+
+def _now() -> str:
+    import datetime
+    return datetime.datetime.utcnow().isoformat() + "Z"
+```
+
+---
+
+### 6.5 — Config Updates (`server/config.py`)
+
+Add these keys:
+
+```python
+# --- Pay by Link / Plural API Auth ---
+PINE_CLIENT_ID     = "SIM_CLIENT_ID_DEMO"
+PINE_CLIENT_SECRET = "SIM_CLIENT_SECRET_DEMO"
+
+# --- Webhook ---
+WEBHOOK_CALLBACK_URL = "http://localhost:8000/api/method/pinelabs_fin.api.payment_link.handle_webhook"
+WEBHOOK_SECRET       = "SIM_WEBHOOK_SECRET_DEMO"
+WEBHOOK_ENABLED      = True
+WEBHOOK_MAX_RETRIES  = 3
+WEBHOOK_RETRY_DELAY  = 5   # seconds between retries
+
+# --- Reference environment URLs (simulator always uses localhost) ---
+PINE_UAT_BASE_URL  = "https://pluraluat.v2.pinepg.in"
+PINE_PROD_BASE_URL = "https://api.pluralpay.in"
+```
+
+Update `GET /api/integration-config` to return:
+```json
+{
+  "base_url": "http://127.0.0.1:5000",
+  "token_endpoint": "/api/auth/v1/token",
+  "create_link_endpoint": "/api/pay/v1/payment-links",
+  "webhook_callback_url": "...",
+  "webhook_enabled": true,
+  "webhook_secret_configured": true,
+  "simulator_mode": "manual",
+  "client_id": "SIM_CLIENT_ID_DEMO"
+}
+```
+
+---
+
+### 6.6 — UI Terminal Extension (`ui/index.html`)
+
+Add a **"Pay by Link"** tab to the existing terminal. The tab must show:
+
+**Table columns:**
+```
+Link ID | Merchant Ref | Amount (₹) | Link Status | Order Status | Webhook | Created | Actions
+```
+
+**Status badge colours:**
+
+| Status | Badge Colour |
+|--------|-------------|
+| CREATED | Blue |
+| CLICKED | Amber |
+| PAYMENT_INITIATED | Amber |
+| PROCESSED | Green |
+| ATTEMPTED | Orange |
+| FAILED | Red |
+| CANCELLED | Grey |
+| EXPIRED | Grey |
+
+| Webhook Status | Badge Colour |
+|----------------|-------------|
+| FIRED | Green |
+| RETRY_EXHAUSTED | Red |
+| (none) | — |
+
+**Per-row action buttons:**
+
+| Button | Action |
+|--------|--------|
+| Open Link | Opens `/sim/pay-link/<id>` in new tab |
+| ✓ Approve | POSTs to `/api/pay/v1/payment-links/<id>/sim-resolve` with `outcome: SUCCESS, payment_method: UPI` |
+| ✗ Decline | POSTs to `/api/pay/v1/payment-links/<id>/sim-resolve` with `outcome: FAILED, payment_method: UPI` |
+| Cancel | Calls `DELETE /api/pay/v1/payment-links/<id>` |
+| Resend | POSTs to `/api/pay/v1/payment-links/<id>/resend` |
+| Copy URL | Copies `payment_link_url` to clipboard |
+
+Only show Approve/Decline when `link_status == "PAYMENT_INITIATED"`.
+Only show Cancel when `link_status` is CREATED or CLICKED.
+Show Open Link always.
+
+**Payment Link Generator form (at the top of the tab):**
+
+Fields:
+- Merchant Ref (text, e.g. `SINV-2024-00123`)
+- Amount in ₹ (number — simulator converts ×100 to paise)
+- Customer Mobile (text)
+- Customer Email (text)
+- Description (text, auto-fills as "Payment for <ref>" if blank)
+- Expiry Hours (number, default 24)
+
+On submit:
+1. `POST /api/auth/v1/token` → get token
+2. `POST /api/pay/v1/payment-links` with correct payload
+3. Show returned `payment_link_url` as a copyable, clickable link
+4. Refresh the table
+
+Auto-refresh toggle (every 3 seconds, same as existing Cloud tab).
+
+---
+
+### 6.7 — Connector Class (`frappe_integration/connector.py`)
+
+Add these methods to the existing `PineLabsConnector` class.
+The connector must handle token caching automatically — callers should never need to
+call `_get_token()` directly.
+
+```python
+def __init__(self, base_url: str, client_id: str, client_secret: str):
+    self.base_url       = base_url.rstrip("/")
+    self.client_id      = client_id
+    self.client_secret  = client_secret
+    self._token         = None
+    self._token_expiry  = 0
+
+def _get_token(self) -> str:
+    import time
+    if self._token and time.time() < self._token_expiry - 60:
+        return self._token
+    resp = requests.post(
+        f"{self.base_url}/api/auth/v1/token",
+        json={"client_id": self.client_id, "client_secret": self.client_secret,
+              "grant_type": "client_credentials"},
+        timeout=10
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    self._token        = data["access_token"]
+    self._token_expiry = time.time() + data.get("expires_in", 3600)
+    return self._token
+
+def _headers(self) -> dict:
+    import uuid, datetime
+    return {
+        "Authorization":     f"Bearer {self._get_token()}",
+        "Content-Type":      "application/json",
+        "Request-ID":        str(uuid.uuid4()),
+        "Request-Timestamp": datetime.datetime.utcnow().isoformat() + "Z"
+    }
+
+def create_payment_link(self, merchant_ref: str, amount_paise: int,
+                         customer_first_name: str, customer_mobile: str,
+                         customer_email: str, description: str = None,
+                         expiry_date: str = None,
+                         send_sms: bool = True, send_email: bool = True) -> dict:
+    payload = {
+        "merchant_payment_link_reference": merchant_ref,
+        "amount": {"value": amount_paise, "currency": "INR"},
+        "description": description or f"Payment for {merchant_ref}",
+        "expiry_date": expiry_date,
+        "send_sms": send_sms,
+        "send_email": send_email,
+        "customer": {
+            "first_name":    customer_first_name,
+            "mobile_number": customer_mobile,
+            "country_code":  "91",
+            "email_id":      customer_email
+        }
+    }
+    resp = requests.post(f"{self.base_url}/api/pay/v1/payment-links",
+                         json=payload, headers=self._headers(), timeout=15)
+    resp.raise_for_status()
+    return resp.json()
+    # Returns: { payment_link_id, payment_link_url, status, expiry_date,
+    #            merchant_payment_link_reference }
+
+def get_payment_link_by_id(self, payment_link_id: str) -> dict:
+    resp = requests.get(f"{self.base_url}/api/pay/v1/payment-links/{payment_link_id}",
+                        headers=self._headers(), timeout=10)
+    resp.raise_for_status()
+    return resp.json()
+
+def get_payment_link_by_merchant_ref(self, merchant_ref: str) -> dict:
+    """Use this when webhook was not received — poll for current status."""
+    resp = requests.get(f"{self.base_url}/api/pay/v1/payment-links/merchant/{merchant_ref}",
+                        headers=self._headers(), timeout=10)
+    resp.raise_for_status()
+    return resp.json()
+
+def cancel_payment_link(self, payment_link_id: str) -> dict:
+    resp = requests.delete(f"{self.base_url}/api/pay/v1/payment-links/{payment_link_id}",
+                           headers=self._headers(), timeout=10)
+    resp.raise_for_status()
+    return resp.json()
+
+def resend_notification(self, payment_link_id: str) -> dict:
+    resp = requests.post(f"{self.base_url}/api/pay/v1/payment-links/{payment_link_id}/resend",
+                         headers=self._headers(), timeout=10)
+    resp.raise_for_status()
+    return resp.json()
+```
+
+---
+
+### 6.8 — Integration Tests (`frappe_integration/test_integration.py`)
+
+```python
+# ── Token Tests ──────────────────────────────────────────────────────────────
+def test_token_returns_access_token():
+    """Valid credentials return a Bearer token."""
+
+def test_token_invalid_grant_type():
+    """grant_type != client_credentials → HTTP 400."""
+
+def test_token_missing_client_secret():
+    """Missing client_secret → HTTP 400."""
+
+def test_api_call_without_bearer_returns_401():
+    """Any payment link endpoint without Authorization header → HTTP 401."""
+
+def test_token_is_reused_within_expiry():
+    """Connector does not fetch a new token if current one is still valid."""
+
+# ── Create Link Tests ─────────────────────────────────────────────────────────
+def test_create_payment_link_success():
+    """Returns payment_link_id, payment_link_url, status=CREATED."""
+
+def test_create_link_returns_both_ids():
+    """Response contains both payment_link_id and order_id (via GET)."""
+
+def test_amount_stored_in_paise():
+    """Send 250000 → GET returns amount.value == 250000."""
+
+def test_missing_merchant_ref_returns_400():
+    """No merchant_payment_link_reference → HTTP 400."""
+
+def test_sms_email_logged_as_sent():
+    """send_sms=true → record shows sms_sent=true."""
+
+# ── Status Lifecycle Tests ─────────────────────────────────────────────────────
+def test_get_link_by_id():
+    """GET /api/pay/v1/payment-links/{id} returns correct record."""
+
+def test_get_link_by_merchant_ref():
+    """GET /api/pay/v1/payment-links/merchant/{ref} returns correct record."""
+
+def test_open_sim_page_changes_status_to_clicked():
+    """GET /sim/pay-link/{id} changes link_status from CREATED to CLICKED."""
+
+def test_approve_changes_both_statuses_to_processed():
+    """sim-resolve SUCCESS → link_status=PROCESSED, order_status=PROCESSED."""
+
+def test_decline_sets_attempted_not_cancelled():
+    """sim-resolve FAILED → link_status=ATTEMPTED (NOT CANCELLED)."""
+
+def test_link_still_resolvable_after_failure():
+    """After FAILED, link can be resolved again → PROCESSED."""
+
+def test_link_auto_expires_after_expiry_date():
+    """Create link with past expiry_date → GET returns EXPIRED."""
+
+# ── Cancel Tests ──────────────────────────────────────────────────────────────
+def test_cancel_active_link():
+    """DELETE on CREATED link → status=CANCELLED."""
+
+def test_cancel_processed_link_returns_400():
+    """DELETE on PROCESSED link → HTTP 400."""
+
+def test_cancel_already_cancelled_returns_400():
+    """DELETE on CANCELLED link → HTTP 400."""
+
+# ── Webhook Tests ─────────────────────────────────────────────────────────────
+def test_webhook_fires_on_success():
+    """Approving → ORDER_PROCESSED webhook posted to WEBHOOK_CALLBACK_URL."""
+
+def test_webhook_fires_on_failure():
+    """Declining → PAYMENT_FAILED webhook posted."""
+
+def test_webhook_has_correct_x_verify_header():
+    """x-verify header is valid SHA256 HMAC of raw body using WEBHOOK_SECRET."""
+
+def test_webhook_uses_compact_json_for_signing():
+    """Webhook body is compact JSON (no extra spaces) — HMAC verifiable."""
+
+def test_webhook_payload_has_merchant_order_reference():
+    """data.merchant_order_reference matches the merchant_ref used to create."""
+
+def test_webhook_payload_has_rrn_on_success():
+    """ORDER_PROCESSED payload has acquirer_data.rrn set."""
+
+def test_webhook_retries_on_non_200(mock_webhook_server):
+    """If Frappe returns 500, simulator retries up to WEBHOOK_MAX_RETRIES times."""
+
+def test_webhook_status_set_to_retry_exhausted():
+    """After max retries all fail → record shows webhook_status=RETRY_EXHAUSTED."""
+
+# ── Resend Test ───────────────────────────────────────────────────────────────
+def test_resend_notification():
+    """POST /resend → HTTP 200 + resend attempt logged."""
+
+# ── Fallback Polling Test ─────────────────────────────────────────────────────
+def test_fallback_polling_after_success():
+    """After approval, GET /merchant/{ref} returns status=PROCESSED."""
+
+# ── Edge Case Tests ───────────────────────────────────────────────────────────
+def test_cash_payment_method_rejected():
+    """payment_method=CASH in any endpoint → HTTP 400."""
+
+def test_multiple_links_for_same_merchant_ref():
+    """Two links with same merchant_ref are both stored and retrievable."""
+```
+
+---
+
+## SECTION 7 — IMPLEMENTATION ORDER
+
+Build in this order. After each step, run the server and confirm no existing routes break.
+
+1. `server/token_store.py` — token issue and validate
+2. `server/pay_link_store.py` — full in-memory record store
+3. `server/config.py` — add new config keys
+4. `server/webhook.py` (or add to existing) — `fire_webhook()` with HMAC and retry
+5. `server/app.py` — add routes A through J (in order listed in Section 6.3)
+6. `frappe_integration/connector.py` — add all new methods from Section 6.7
+7. `ui/index.html` — add Pay by Link tab from Section 6.6
+8. `frappe_integration/test_integration.py` — add all tests from Section 6.8
+
+---
+
+## SECTION 8 — WHAT MUST NOT CHANGE
+
+Do not modify or break any of the following:
+
+- `POST /API/CloudBasedIntegration/V1/UploadBilledTransaction`
+- `POST /API/CloudBasedIntegration/V1/GetCloudBasedTxnStatus`
+- `POST /API/CloudBasedIntegration/V1/CancelTransaction`
+- Test card rules (`4111111111110001` through `4111111111110006`)
+- UPI VPA test rules (`success@okaxis`, `fail@upi`, `timeout@upi`, etc.)
+- `GET /api/status`, `GET /api/transactions`, `POST /api/config`, `POST /api/reset`
+- `GET /api/integration-config` (extend it, do not replace it)
+- CASH rejection rule: any request with `payment_method: "CASH"` → HTTP 400
+
+---
+
+## SECTION 9 — QUICK MANUAL VERIFICATION (Run After Implementation)
+
+```bash
+# Step 1 — Start simulator
+cd server && python3 app.py
+
+# Step 2 — Get token
+curl -s -X POST http://127.0.0.1:5000/api/auth/v1/token \
+  -H "Content-Type: application/json" \
+  -d '{"client_id":"SIM_CLIENT_ID_DEMO","client_secret":"SIM_CLIENT_SECRET_DEMO","grant_type":"client_credentials"}'
+# Expected: { "access_token": "SIM_BEARER_...", "expires_in": 3600 }
+
+# Step 3 — Create payment link (replace TOKEN with value from Step 2)
+curl -s -X POST http://127.0.0.1:5000/api/pay/v1/payment-links \
+  -H "Authorization: Bearer TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Request-ID: test-001" \
+  -H "Request-Timestamp: 2025-05-06T10:00:00Z" \
+  -d '{
+    "merchant_payment_link_reference": "SINV-TEST-001",
+    "amount": {"value": 250000, "currency": "INR"},
+    "description": "Payment for SINV-TEST-001",
+    "expiry_date": "2026-12-31T23:59:59Z",
+    "send_sms": true,
+    "send_email": true,
+    "customer": {
+      "first_name": "Rajesh",
+      "mobile_number": "9876543210",
+      "country_code": "91",
+      "email_id": "test@test.com"
+    }
+  }'
+# Expected: { "payment_link_id": "v1-pl-SIM-...", "payment_link_url": "http://127.0.0.1:5000/sim/pay-link/...", "status": "CREATED" }
+
+# Step 4 — Open the payment_link_url in a browser
+# Expected: Payment page with UPI / Card / Net Banking / Wallet buttons
+
+# Step 5 — Click UPI → Pay Now → should show success screen
+# Expected: Webhook fires to WEBHOOK_CALLBACK_URL (check server logs)
+
+# Step 6 — Get link status
+curl -s http://127.0.0.1:5000/api/pay/v1/payment-links/LINK_ID \
+  -H "Authorization: Bearer TOKEN"
+# Expected: { "status": "PROCESSED", "order_status": "PROCESSED" }
+
+# Step 7 — Get by merchant ref (fallback polling)
+curl -s http://127.0.0.1:5000/api/pay/v1/payment-links/merchant/SINV-TEST-001 \
+  -H "Authorization: Bearer TOKEN"
+# Expected: same record with status PROCESSED
+```
+
+---
+
+## SECTION 10 — ENVIRONMENTS (For Reference)
+
+| | UAT / Sandbox | Production |
+|--|--------------|------------|
+| Base URL | `https://pluraluat.v2.pinepg.in` | `https://api.pluralpay.in` |
+| Dashboard | dashboardv2.pluralonline.com | dashboardv2.pluralonline.com |
+| Test Cards | Available in Pine Labs docs | Real cards only |
+
+**`site_config.json` keys required by Frappe** (connector reads these):
+```json
+{
+  "pine_client_id":      "a17ce30e-f88e-4f81-ada1-c3b4909ed232",
+  "pine_client_secret":  "fgwei7egyhuggwp39w8rh",
+  "pine_webhook_secret": "your_hmac_secret_from_pinelabs",
+  "pine_base_url":       "https://api.pluralpay.in",
+  "pine_env":            "production"
+}
+```
+
+Note: Fields are `client_id` / `client_secret` (OAuth2 credential grant) —
+NOT `api_key` / `api_secret`.

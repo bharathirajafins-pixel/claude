@@ -1,0 +1,141 @@
+pinelabs_buttons.js:19 [Pinelabs] registering form handler for Sales Invoice
+pinelabs_buttons.js:19 [Pinelabs] registering form handler for POS Invoice
+pinelabs_buttons.js:19 [Pinelabs] registering form handler for Payment Request
+pinelabs_buttons.js:19 [Pinelabs] pinelabs_buttons.js loaded
+assets.js:77 localStorage cleared
+desk.js:116 Using this console may allow attackers to impersonate you and steal your information. Do not enter or paste code that you do not understand.
+pinelabs_buttons.js:19 [Pinelabs] payable doctypes from Settings: []
+pinelabs_buttons.js:19 [Pinelabs] rendering Pine Labs buttons on Sales Invoice ACC-SINV-2026-00019 amount= 33
+ACC-SINV-2026-00019:1 Blocked aria-hidden on an element because its descendant retained focus. The focus must not be hidden from assistive technology users. Avoid using aria-hidden on a focused element or its ancestor. Consider using the inert attribute instead, which will also prevent focus. For more details, see the aria-hidden section of the WAI-ARIA specification at https://w3c.github.io/aria/#aria-hidden.
+Element with focus: <button.btn btn-modal-close btn-link>
+Ancestor with aria-hidden: <div.modal fade> <div class=​"modal fade" style=​"overflow:​ auto;​ padding-right:​ 10px;​" tabindex=​"-1" aria-hidden=​"true">​…​</div>​
+ACC-SINV-2026-00019:1 Blocked aria-hidden on an element because its descendant retained focus. The focus must not be hidden from assistive technology users. Avoid using aria-hidden on a focused element or its ancestor. Consider using the inert attribute instead, which will also prevent focus. For more details, see the aria-hidden section of the WAI-ARIA specification at https://w3c.github.io/aria/#aria-hidden.
+Element with focus: <button.btn btn-primary btn-sm btn-modal-primary>
+Ancestor with aria-hidden: <div.modal fade> <div class=​"modal fade" style=​"overflow:​ auto;​ padding-right:​ 10px;​ display:​ block;​" tabindex=​"-1" aria-hidden=​"true">​…​</div>​
+pinelabs_buttons.js:19 [Pinelabs] +0ms polling modal opened for PLT-2026-00010
+pinelabs_buttons.js:19 [Pinelabs] +36ms realtime subscribed to pinelabs_txn_update
+pinelabs_buttons.js:19 [Pinelabs] +40ms polling armed (interval=3000ms)
+pinelabs_buttons.js:19 [Pinelabs] +711ms poll #1 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +1404ms poll #1 <- response (round-trip 693ms) {success: true, status: 'PENDING', response_code: 1001, message: 'Waiting on terminal'}
+pinelabs_buttons.js:19 [Pinelabs] +3040ms poll #2 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +3315ms poll #2 <- response (round-trip 275ms) {success: true, status: 'PENDING', response_code: 1001, message: 'Waiting on terminal'}
+pinelabs_buttons.js:19 [Pinelabs] +6040ms poll #3 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +6422ms poll #3 <- response (round-trip 382ms) {success: true, status: 'PENDING', response_code: 1001, message: 'Waiting on terminal'}
+pinelabs_buttons.js:19 [Pinelabs] +9040ms poll #4 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +9474ms poll #4 <- response (round-trip 434ms) {success: true, status: 'PENDING', response_code: 1001, message: 'Waiting on terminal'}
+pinelabs_buttons.js:19 [Pinelabs] +12040ms poll #5 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +15043ms poll #6 -> check_terminal_status
+pinelabs_buttons.js:19 [Pinelabs] +17138ms realtime event received {error_message: null, payment_entry: 'ACC-PAY-2026-00029', payment_id: '230001', reference_doctype: 'Sales Invoice', reference_name: 'ACC-SINV-2026-00019', …}
+pinelabs_buttons.js:19 [Pinelabs] +17140ms finalize called {status: 'SUCCESS', source: 'realtime', already_settled: false}
+pinelabs_buttons.js:19 [Pinelabs] +17140ms finalize: cleanup() start
+pinelabs_buttons.js:19 [Pinelabs] +17141ms cleanup: detaching realtime + clearing interval
+pinelabs_buttons.js:19 [Pinelabs] +17142ms cleanup: done
+pinelabs_buttons.js:19 [Pinelabs] +17143ms finalize: cleanup() done, hiding modal
+pinelabs_buttons.js:19 [Pinelabs] +17147ms finalize: modal.hide() returned
+pinelabs_buttons.js:19 [Pinelabs] +17153ms finalize: calling frm.reload_doc()
+pinelabs_buttons.js:19 [Pinelabs] +17194ms poll #5 <- response (round-trip 5154ms) {success: true, status: 'SUCCESS', response_code: 0, message: 'Approved'}
+pinelabs_buttons.js:19 [Pinelabs] +17194ms poll #5 dropped (already settled)
+ACC-SINV-2026-00019:1 Blocked aria-hidden on an element because its descendant retained focus. The focus must not be hidden from assistive technology users. Avoid using aria-hidden on a focused element or its ancestor. Consider using the inert attribute instead, which will also prevent focus. For more details, see the aria-hidden section of the WAI-ARIA specification at https://w3c.github.io/aria/#aria-hidden.
+Element with focus: <div.modal fade>
+Ancestor with aria-hidden: <div.modal fade> <div class=​"modal fade" style=​"overflow-x:​ auto;​ padding-right:​ 10px;​ display:​ block;​" tabindex=​"-1" aria-hidden=​"true">​…​</div>​
+pinelabs_buttons.js:19 [Pinelabs] +18464ms finalize: frm.reload_doc() resolved
+pinelabs_buttons.js:19 [Pinelabs] skip: no outstanding amount on Sales Invoice ACC-SINV-2026-00019
+pinelabs_buttons.js:19 [Pinelabs] skip: no outstanding amount on Sales Invoice ACC-SINV-2026-00019
+request.js:279  POST http://127.0.0.1:8006/api/method/pinelabs_fin.api.terminal.check_terminal_status 417 (EXPECTATION FAILED)
+send @ jquery.js:9930
+ajax @ jquery.js:9511
+frappe.request.call @ request.js:279
+frappe.call @ request.js:107
+tick @ pinelabs_buttons.js:304
+setInterval
+open_polling_modal @ pinelabs_buttons.js:326
+callback @ pinelabs_buttons.js:193
+callback @ request.js:83
+200 @ request.js:131
+(anonymous) @ request.js:305
+fire @ jquery.js:3213
+fireWith @ jquery.js:3343
+done @ jquery.js:9617
+(anonymous) @ jquery.js:9878
+XMLHttpRequest.send
+send @ jquery.js:9930
+ajax @ jquery.js:9511
+frappe.request.call @ request.js:279
+frappe.call @ request.js:107
+start_terminal_payment @ pinelabs_buttons.js:177
+primary_action @ pinelabs_buttons.js:170
+(anonymous) @ dialog.js:192
+dispatch @ jquery.js:5135
+elemData.handle @ jquery.js:4939
+request.js:473 Traceback (most recent call last):
+  File "apps/frappe/frappe/app.py", line 120, in application
+    response = frappe.api.handle(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/api/__init__.py", line 52, in handle
+    data = endpoint(**arguments)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/api/v1.py", line 40, in handle_rpc_call
+    return frappe.handler.handle()
+           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/handler.py", line 53, in handle
+    data = execute_cmd(cmd)
+           ^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/handler.py", line 86, in execute_cmd
+    return frappe.call(method, **frappe.form_dict)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/__init__.py", line 1754, in call
+    return fn(*args, **newargs)
+           ^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/utils/typing_validations.py", line 32, in wrapper
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "apps/pinelabs_fin/pinelabs_fin/api/terminal.py", line 151, in check_terminal_status
+    txn_service.mark_success(
+  File "apps/pinelabs_fin/pinelabs_fin/api/transaction.py", line 187, in mark_success
+    transaction.save(ignore_permissions=True)
+  File "apps/frappe/frappe/model/document.py", line 378, in save
+    return self._save(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "apps/frappe/frappe/model/document.py", line 408, in _save
+    self.check_if_latest()
+  File "apps/frappe/frappe/model/document.py", line 867, in check_if_latest
+    frappe.msgprint(
+  File "apps/frappe/frappe/__init__.py", line 574, in msgprint
+    _raise_exception()
+  File "apps/frappe/frappe/__init__.py", line 525, in _raise_exception
+    raise exc
+frappe.exceptions.TimestampMismatchError: Error: Document has been modified after you have opened it (2026-05-07 15:30:36.241400, 2026-05-07 15:30:39.135628). Please refresh to get the latest document.
+
+(anonymous) @ request.js:473
+frappe.request.cleanup @ request.js:471
+(anonymous) @ request.js:325
+fire @ jquery.js:3213
+fireWith @ jquery.js:3343
+done @ jquery.js:9619
+(anonymous) @ jquery.js:9878
+XMLHttpRequest.send
+send @ jquery.js:9930
+ajax @ jquery.js:9511
+frappe.request.call @ request.js:279
+frappe.call @ request.js:107
+tick @ pinelabs_buttons.js:304
+setInterval
+open_polling_modal @ pinelabs_buttons.js:326
+callback @ pinelabs_buttons.js:193
+callback @ request.js:83
+200 @ request.js:131
+(anonymous) @ request.js:305
+fire @ jquery.js:3213
+fireWith @ jquery.js:3343
+done @ jquery.js:9617
+(anonymous) @ jquery.js:9878
+XMLHttpRequest.send
+send @ jquery.js:9930
+ajax @ jquery.js:9511
+frappe.request.call @ request.js:279
+frappe.call @ request.js:107
+start_terminal_payment @ pinelabs_buttons.js:177
+primary_action @ pinelabs_buttons.js:170
+(anonymous) @ dialog.js:192
+dispatch @ jquery.js:5135
+elemData.handle @ jquery.js:4939

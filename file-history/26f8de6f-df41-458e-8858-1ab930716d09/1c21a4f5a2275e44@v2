@@ -1,0 +1,98 @@
+![ERPNext 15](https://img.shields.io/badge/ERPNext-15-blue) ![Frappe 15](https://img.shields.io/badge/Frappe-15-orange) ![Version 0.0.1](https://img.shields.io/badge/version-0.0.1-green) ![License MIT](https://img.shields.io/badge/license-MIT-lightgrey)
+
+# pinelabs_fin
+
+Pine Labs payment integration for ERPNext: collect on a physical Pine Labs Cloud terminal or send a Plural hosted payment link, then let the app create the matching Payment Entry automatically. Designed marketplace-clean — **zero custom fields on Sales Invoice or any ERPNext core doctype**.
+
+## Features
+
+- **Pay on Machine** — push the bill to a Pine Labs Cloud terminal; the customer taps Card or scans UPI on the physical device.
+- **Send Payment Link** — generate a Plural hosted checkout link covering every method enabled in your Plural dashboard (Card, UPI, Net Banking, Wallet). Pine Labs delivers the link to the customer via SMS + email.
+- **Quick Net Banking** — direct bank redirect via Plural seamless API for customers who already know which bank they want to pay from.
+- **Unified Pinelabs Transaction record** — every attempt, every flow, one polymorphic record. Status machine: `INITIATED → PENDING → SUCCESS / FAILED / CANCELLED`.
+- **Automatic Payment Entry creation** — uses ERPNext's own `get_payment_entry` helper. Idempotent: a webhook replay never produces a second PE.
+- **Fail-closed webhook handler** — HMAC-SHA256 over the raw request body. Refuses every request without a valid `X-Verify`.
+- **Per-minute reconcile cron** — backstop for missed webhooks and dropped terminal polls. Idempotent on terminal states.
+- **Per-row button gating** — Payable Doctype rows control which doctypes show the buttons, on which docstatus, and which of the two buttons render.
+- **Machine routing** — pick the terminal by user / warehouse / company / POS profile context, or pin to a single default machine.
+
+## Architecture overview
+
+```mermaid
+flowchart LR
+    A[ERPNext doc] -- click button --> B[pinelabs_buttons.js]
+    B --> C{flow?}
+    C -- Pay on Machine --> D[api/terminal.py]
+    C -- Send Payment Link --> E[api/plural.py]
+    D --> F[api/pinelabs_client.py<br/>Pine Labs Cloud REST]
+    E --> G[api/plural_client.py<br/>Plural OAuth + REST]
+    F --> H[Physical terminal]
+    G --> I[Plural hosted checkout]
+    H -- 3s poll + 1-min cron --> J[api/transaction.py]
+    I -- webhook + 1-min cron --> K[api/webhook.py]
+    K --> J
+    J -- idempotent --> L[ERPNext Payment Entry]
+```
+
+## Quick install
+
+```bash
+cd ~/frappe-bench
+bench get-app https://github.com/<owner>/pinelabs_fin
+bench --site <your-site> install-app pinelabs_fin
+bench --site <your-site> migrate
+bench --site <your-site> scheduler enable
+```
+
+## Quick setup (5 steps)
+
+1. Open **Pinelabs Settings** in the desk and tick **Enabled**.
+2. Under **Machines**, add a row with your Pine Labs Cloud credentials (`merchant_id`, `security_token`, `client_id`, `store_id`, `terminal_id`); mark it **Is Default**.
+3. Under **Plural API Configuration**, paste your Plural Client ID + Client Secret + Webhook Secret (≥ 16 chars). Click **Test Plural Connection**.
+4. Under **Payable Documents**, add a row for each ERPNext doctype that should show the buttons (e.g. Sales Invoice, POS Invoice). Set `amount_field` (`outstanding_amount` for Sales Invoice).
+5. In your Plural dashboard, set the webhook URL to `https://<your-host>/api/method/pinelabs_fin.api.webhook.handle_webhook` and the secret to match step 3.
+
+Open a submitted Sales Invoice with outstanding > 0 — you'll see **Pay on Machine** and **Send Payment Link** buttons. Detailed walkthrough in [docs/configuration.md](docs/configuration.md).
+
+## Documentation
+
+| Audience | Start here |
+|---|---|
+| New users | [docs/introduction.md](docs/introduction.md) |
+| Implementers | [docs/installation.md](docs/installation.md) → [docs/configuration.md](docs/configuration.md) |
+| Cashiers | [docs/terminal-payments.md](docs/terminal-payments.md), [docs/payment-links.md](docs/payment-links.md) |
+| Developers | [docs/developer-guide.md](docs/developer-guide.md), [docs/api-reference.md](docs/api-reference.md) |
+| Marketplace reviewers | [docs/marketplace-readiness.md](docs/marketplace-readiness.md), [docs/security.md](docs/security.md) |
+
+Full index: [docs/SUMMARY.md](docs/SUMMARY.md).
+
+## Screenshots
+
+![Pinelabs Settings — Basic Setup](docs/assets/screenshots/01-settings-basic.png)
+*Caption: Pinelabs Settings showing the Machines table and the Terminal Routing Mode.*
+
+![Pay on Machine dialog](docs/assets/screenshots/02-pay-on-machine.png)
+*Caption: The Mode of Payment selector restricts choices to `pinelabs_enabled=1` modes.*
+
+![Polling modal](docs/assets/screenshots/03-polling-modal.png)
+*Caption: Foreground 3-second poll on the Pay on Machine flow.*
+
+![Sales Invoice buttons](docs/assets/screenshots/04-invoice-buttons.png)
+*Caption: Both buttons inserted on a submitted Sales Invoice with outstanding > 0.*
+
+## Marketplace highlights
+
+- Zero custom fields on Sales Invoice, POS Invoice, Payment Entry, Customer or any other ERPNext core doctype.
+- All configuration lives in one Single (`Pinelabs Settings`). All transactional state lives in one new doctype (`Pinelabs Transaction`).
+- The only custom fields shipped are 4 fields on Mode of Payment, used to mark which Modes are PineLabs-enabled — and Mode of Payment is itself a configuration doctype, not a transactional one.
+- Fully idempotent — webhook replays, cron retries, and foreground polls never produce duplicate Payment Entries.
+- Fail-closed webhook security: HMAC validation refuses unsigned / mis-signed requests with HTTP 401.
+
+## License
+
+MIT. See [license.txt](license.txt).
+
+## Support
+
+- Bug reports: open a GitHub issue with the bench-start log lines prefixed `[PineLabs PayByLink]` and the affected Pinelabs Transaction id.
+- Questions: see [docs/troubleshooting.md](docs/troubleshooting.md) before filing.

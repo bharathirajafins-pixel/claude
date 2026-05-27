@@ -1,0 +1,25 @@
+import frappe
+from frappe import _
+
+
+class WorkflowProError(frappe.ValidationError):
+	pass
+
+
+class BulkActionConfigurationError(WorkflowProError):
+	pass
+
+
+class MaxRecordsExceededError(WorkflowProError):
+	pass
+
+
+def sanitize_document_error(exc: Exception) -> str:
+	if isinstance(exc, frappe.PermissionError):
+		return _("You do not have permission to update this document.")
+
+	if isinstance(exc, (frappe.DoesNotExistError, frappe.ValidationError)):
+		return str(exc)
+
+	frappe.log_error(frappe.get_traceback(), "Workflow Pro Engine document processing error")
+	return _("An unexpected error occurred while processing this document.")
